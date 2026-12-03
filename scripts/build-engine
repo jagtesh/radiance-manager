@@ -1,0 +1,34 @@
+#!/bin/sh
+# build-engine -- upstream at the submodule's commit, plus patches/series, built in build/.
+#
+# upstream/ is never edited: its commit is exported as a git worktree at build/src, the series is
+# applied there with git am (a patch that does not apply stops the build), and the engine is built
+# in build/engine. Plugins are built afterwards by scripts/build-plugins against that tree.
+#
+#   scripts/build-engine          apply and build
+#   scripts/build-engine --fresh  recreate build/src from the submodule first (after a sync)
+set -eu
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+SRC="$ROOT/build/src"
+OUT="$ROOT/build/engine"
+BASE=$(git -C "$ROOT/upstream" rev-parse HEAD)
+
+if [ "${1:-}" = "--fresh" ] && [ -d "$SRC" ]; then
+    git -C "$ROOT/upstream" worktree remove --force "$SRC"
+fi
+if [ ! -d "$SRC" ]; then
+    mkdir -p "$ROOT/build"
+    git -C "$ROOT/upstream" worktree add --detach "$SRC" "$BASE" >/dev/null
+fi
+# Back to the pinned commit, then the series, so a patch that was removed or edited is not left in.
+git -C "$SRC" am --abort 2>/dev/null || true
+git -C "$SRC" reset -q --hard "$BASE"
+if [ -s "$ROOT/patches/series" ]; then
+    grep -vE '^[[:space:]]*(#|$)' "$ROOT/patches/series" | while read -r p; do
+        git -C "$SRC" -c user.name=radman -c user.email=radman@localhost am -q --3way "$ROOT/patches/$p" \
+            || { echo "build-engine: patches/$p does not apply to $BASE" >&2; exit 1; }
+    done
+fi
+cmake -S "$SRC" -B "$OUT" -G Ninja ${CMAKE_ARGS:-} >/dev/null
+flock /tmp/radiance-gpu-experiments.lock nice cmake --build "$OUT" -j"$(nproc)"
+echo "build-engine: $(git -C "$SRC" describe --tags --always) + $(grep -cvE '^[[:space:]]*(#|$)' "$ROOT/patches/series" 2>/dev/null || echo 0) patches -> $OUT"
