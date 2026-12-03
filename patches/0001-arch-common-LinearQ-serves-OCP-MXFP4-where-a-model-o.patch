@@ -1,0 +1,107 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Jagtesh Chadha <radman@localhost>
+Date: Thu, 3 Dec 2026 18:31:33 +0000
+Subject: [PATCH] arch/common: LinearQ serves OCP MXFP4 where a model opts in
+ (Geom::mxfp4)
+
+The dense MXFP4 kernels are still libr4d rows (gemm_mxfp4a8_*), read today only through DenseQ
+for drafter projections. A generator whose container is Quark MXFP4 sets Geom::mxfp4 and its
+linears declare gemm_nt_q at mxfp4a8 against the E4M3 activation pair, as LinearQ did before
+2.0. Without the flag the format is refused by name as before.
+
+Radman: carry
+---
+ arch/common/rad_arch.h   |  4 +++
+ arch/common/rad_linear.h | 54 ++++++++++++++++++++++++++++++++++++++++
+ 2 files changed, 58 insertions(+)
+
+diff --git a/arch/common/rad_arch.h b/arch/common/rad_arch.h
+index 417f0ee6..f82c68a5 100644
+--- a/arch/common/rad_arch.h
++++ b/arch/common/rad_arch.h
+@@ -940,6 +940,10 @@ struct Geom {
+     /* True when serving a block-FP8 trunk container (e.g. ERNIE-5.5 native FP8+MXFP4 release)
+      * rather than IQ8R. */
+     bool    native_fp = false;
++    /* True when this model's linears may be OCP MXFP4 (e2m1 codes, an E8M0 exponent per
++     * [1 x 32]) read against the E4M3 activation pair, as the generators' Quark containers are.
++     * Off, LinearQ refuses the format by name (linear_retired). */
++    bool    mxfp4 = false;
+ 
+     int64_t q_dim()   const { return n_head * head_dim; }
+     int64_t kv_dim()  const { return n_head_kv * head_dim; }
+diff --git a/arch/common/rad_linear.h b/arch/common/rad_linear.h
+index 04e8cf4f..a61ad0a6 100644
+--- a/arch/common/rad_linear.h
++++ b/arch/common/rad_linear.h
+@@ -918,6 +918,10 @@ struct RowParts {
+ /* ================================================================== one block-scaled linear */
+ struct LinearQ {
+     rad_weight w = 0, ws = 0;
++    /* An MXFP4 weight (Geom::mxfp4): `ws` is its exponent plane and `wref` the same plane as the
++     * GEMM's per-row reference. */
++    rad_weight wref = 0;
++    bool       mx = false;
+     rad_op     op = 0;
+     int64_t    N = 0, K = 0;
+     /* Weight rows per scale-plane row: RAD_SCALE_GROUP for block fp8, 1 otherwise. Row spans on
+@@ -1464,6 +1468,56 @@ inline int LinearQ::declare(RadBuilder* b, Names& nm, const Geom& g, const char*
+         return op ? RAD_OK : RAD_E_INVAL;
+     }
+ 
++    /* ---- OCP MXFP4 for a model that takes it (Geom::mxfp4): `gemm_nt_q` at mxfp4a8 over three
++     * views, the codes, the exponents as `b_scale` and the same plane as `b_ref`, against the
++     * producer's E4M3 pair. Row parts are whole 16-row tiles (the exponent grid is one row tall);
++     * K is whole 128s, the activation's scale block. */
++    if (known && g.mxfp4 && linear_is_mxfp4(enc)) {
++        if (stored) {
++            fprintf(stderr, "radiance: '%s' views '%s', which only a block-fp8 linear may\n", wn,
++                    stored);
++            return RAD_E_INVAL;
++        }
++        if (!a.q || !a.s) {
++            fprintf(stderr, "radiance: '%s' is an MXFP4 weight read against its input's E4M3 "
++                            "pair, and its input has none\n", wn);
++            return RAD_E_DTYPE;
++        }
++        if (N % 16 || K % RAD_SCALE_GROUP) {
++            fprintf(stderr, "radiance: '%s' is %lldx%lld per rank; an MXFP4 weight takes rows in "
++                            "16s and K in whole %d-column activation scale blocks\n", base,
++                    (long long)N, (long long)K, RAD_SCALE_GROUP);
++            return RAD_E_INVAL;
++        }
++        RowParts rp;
++        RAD_ARCH_TRY(rp.set(row_parts, 16, 1, base, "MXFP4 tiles"));
++        w    = decl_view(b, wn, nullptr, "codes", RAD_FP4E2M1, { N, K }, access, shard, grp, rp.w,
++                         rp.n);
++        ws   = decl_view(b, nm.f("%s.scale", base), wn, "scale", RAD_E8M0, { N, K / RAD_MX_GROUP },
++                         access, shard, grp, rp.w, rp.n);
++        wref = decl_view(b, nm.f("%s.ref", base), wn, "scale", RAD_E8M0, { N, K / RAD_MX_GROUP },
++                         access, shard, grp, rp.w, rp.n);
++        if (!w || !ws || !wref) return RAD_E_INVAL;
++        if (span_hi > 0) {
++            const bool col = shard == RAD_SHARD_COL;
++            if (col && (span_lo % RAD_SCALE_GROUP || span_hi % RAD_SCALE_GROUP)) {
++                fprintf(stderr, "radiance: '%s' is sliced [%lld, %lld) on this rank, which cuts a "
++                                "%d-column activation scale block\n", base, (long long)span_lo,
++                        (long long)span_hi, RAD_SCALE_GROUP);
++                return RAD_E_INVAL;
++            }
++            const int64_t lo = col ? span_lo / RAD_MX_GROUP : span_lo;
++            const int64_t hi = col ? span_hi / RAD_MX_GROUP : span_hi;
++            RAD_ARCH_TRY(rad_weight_shard_span(b, w, span_lo, span_hi));
++            RAD_ARCH_TRY(rad_weight_shard_span(b, ws, lo, hi));
++            RAD_ARCH_TRY(rad_weight_shard_span(b, wref, lo, hi));
++        }
++        mx = true;
++        op = decl_gemm_q(b, 1, max_rows > 0 ? max_rows : g.max_tok, RAD_MX_GROUP, "mxfp4a8",
++                         { w, ws, wref }, { a.q, a.s }, y);
++        return op ? RAD_OK : RAD_E_INVAL;
++    }
++
+     if (known && !plain)
+         if (const char* gone = linear_retired(enc);
+             gone && !(g.native_fp && std::strcmp(gone, "block fp8") == 0))
+-- 
+2.53.0
+
