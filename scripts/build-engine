@@ -8,6 +8,12 @@
 #   scripts/build-engine          apply and build
 #   scripts/build-engine --fresh  recreate build/src from the submodule first (after a sync)
 set -eu
+# The device kernels need ROCm's hipcc; without it on the PATH upstream builds the host backend
+# only, which cannot serve a model on the card. Refuse that rather than build it quietly.
+ROCM_BIN=${ROCM_BIN:-/opt/rocm/core-10.0/bin}
+PATH="$ROCM_BIN:$PATH"; export PATH
+ROCM_PATH=${ROCM_PATH:-$(dirname "$ROCM_BIN")}; export ROCM_PATH   # its lib/ holds amdhip64 and hsa-runtime64 (passed as CMAKE_PREFIX_PATH)
+command -v hipcc >/dev/null || { echo "build-engine: no hipcc in $ROCM_BIN (set ROCM_BIN)" >&2; exit 1; }
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 SRC="$ROOT/build/src"
 OUT="$ROOT/build/engine"
@@ -29,6 +35,6 @@ if [ -s "$ROOT/patches/series" ]; then
             || { echo "build-engine: patches/$p does not apply to $BASE" >&2; exit 1; }
     done
 fi
-cmake -S "$SRC" -B "$OUT" -G Ninja ${CMAKE_ARGS:-} >/dev/null
+cmake -S "$SRC" -B "$OUT" -G Ninja -DRAD_WITH_HIP=ON -DCMAKE_PREFIX_PATH="$ROCM_PATH" ${CMAKE_ARGS:-} >/dev/null
 flock /tmp/radiance-gpu-experiments.lock nice cmake --build "$OUT" -j"$(nproc)"
 echo "build-engine: $(git -C "$SRC" describe --tags --always) + $(grep -cvE '^[[:space:]]*(#|$)' "$ROOT/patches/series" 2>/dev/null || echo 0) patches -> $OUT"
