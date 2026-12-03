@@ -1,0 +1,857 @@
+//! The gateway end to end against the fake engine (src/bin/fake_engine.rs): no GPU. Ported from
+//! radiance-manager's router_ported.rs and e2e.rs (the behaviours llama-swap's tests checked, and
+//! the manager's own), minus everything about per-model workers and memory.
+
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpStream;
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+const KEY: &str = "ported-key-456";
+
+/// Two free loopback ports: the gateway's and the engine's. Kept clear of the production ports
+/// (8000, 8001) and of the kernel's ephemeral range.
+fn ports() -> (u16, u16) {
+    use std::sync::atomic::{AtomicU16, Ordering};
+    static NEXT: AtomicU16 = AtomicU16::new(0);
+    let base = 23000 + (std::process::id() % 400) as u16 * 16;
+    loop {
+        let p = 23000 + (base - 23000 + NEXT.fetch_add(2, Ordering::SeqCst)) % 8000;
+        if std::net::TcpListener::bind(("127.0.0.1", p)).is_ok() && std::net::TcpListener::bind(("127.0.0.1", p + 1)).is_ok() {
+            return (p, p + 1);
+        }
+    }
+}
+
+struct Resp {
+    status: u16,
+    headers: HashMap<String, String>,
+    body: Vec<u8>,
+}
+
+impl Resp {
+    fn json(&self) -> Value {
+        serde_json::from_slice(&self.body).unwrap_or_else(|_| panic!("not JSON ({}): {}", self.status, String::from_utf8_lossy(&self.body)))
+    }
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.body).to_string()
+    }
+}
+
+fn dechunk(b: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut at = 0;
+    while at < b.len() {
+        let Some(nl) = b[at..].windows(2).position(|w| w == b"\r\n") else { break };
+        let n = usize::from_str_radix(std::str::from_utf8(&b[at..at + nl]).unwrap().trim(), 16).unwrap_or(0);
+        at += nl + 2;
+        if n == 0 {
+            break;
+        }
+        out.extend_from_slice(&b[at..at + n]);
+        at += n + 2;
+    }
+    out
+}
+
+fn request(port: u16, method: &str, path: &str, headers: &[(&str, &str)], body: &[u8]) -> Resp {
+    let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap_or_else(|e| panic!("connect {path}: {e}"));
+    let host = if headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("host")) { String::new() } else { "Host: x\r\n".into() };
+    let mut req = format!("{method} {path} HTTP/1.1\r\n{host}Connection: close\r\nContent-Length: {}\r\n", body.len());
+    for (k, v) in headers {
+        req += &format!("{k}: {v}\r\n");
+    }
+    req += "\r\n";
+    s.write_all(req.as_bytes()).unwrap();
+    // The gateway may answer (413) and close before the whole body is sent.
+    let _ = s.write_all(body);
+    let mut out = Vec::new();
+    s.read_to_end(&mut out).unwrap();
+    let split = out.windows(4).position(|w| w == b"\r\n\r\n").expect("a response head");
+    let head = String::from_utf8_lossy(&out[..split]).to_string();
+    let mut lines = head.split("\r\n");
+    let status: u16 = lines.next().unwrap().split(' ').nth(1).unwrap().parse().unwrap();
+    let mut h = HashMap::new();
+    for l in lines {
+        if let Some((k, v)) = l.split_once(':') {
+            h.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+        }
+    }
+    let raw = out[split + 4..].to_vec();
+    let body = if h.get("transfer-encoding").is_some_and(|v| v.contains("chunked")) { dechunk(&raw) } else { raw };
+    Resp { status, headers: h, body }
+}
+
+fn auth() -> String {
+    format!("Bearer {KEY}")
+}
+
+/// The deployed shape in small: two text models (one with an adapter), three image models.
+fn engine_models() -> Value {
+    json!([
+        {"id": "swift", "max_model_len": 8192, "state": "resident"},
+        {"id": "swift:pi", "parent": "swift", "state": "resident"},
+        {"id": "example-moe", "max_model_len": 4096},
+        {"id": "krea2", "state": "parked"},
+        {"id": "krea2-hq"},
+        {"id": "qwen-image"},
+    ])
+}
+
+const ROUTES: &str = "[\"krea2-{profile}\"]\nmodel = \"krea2\"\nfor-each = \"lora-profile\"\nskip = [\"default\", \"base\", \"edit\"]\n\
+                      name = \"Krea 2 · {profile}\"\ndefaults = { lora_profile = \"{profile}\" }\n\
+                      [krea2-edit]\nmodel = \"krea2\"\nset = { mode = \"identity_edit\" }\ndefaults = { lora_profile = \"edit\" }\n\
+                      [krea2-dual]\nmodel = \"krea2\"\nset = { sampler = \"euler_dpmpp_2m\" }\n\
+                      [swift-fixed]\nmodel = \"swift\"\nset = { temperature = 0.7, chat_template_kwargs = { enable_thinking = false } }\n\
+                      [text-adapter]\nmodel = \"swift\"\nset = { model = \"swift:pi\" }\n\
+                      [qwen-edit]\nmodel = \"qwen-image\"\n\
+                      [ghost-alias]\nmodel = \"ghost\"\n";
+
+const LORAS: &str = "[krea2]\nrealism = example_style_v1.safetensors\nskye = example-style-a.safetensors\nedit = example_edit_v2.safetensors\n\
+                     [krea2:default]\nrealism = 0.9\n[krea2:aster]\nrealism = 1.0\nskye = 0.8\n[krea2:base]\n[krea2:edit]\nrealism = 0.8\nedit = 1\n";
+
+const MODELS: &str = "[models.swift]\ndisplay-name = \"Swift\"\ncapabilities-in = [\"text\", \"image\"]\ncapabilities-out = [\"text\"]\nsupports-function-calling = true\n\
+                      [models.krea2]\ncapabilities-in = [\"text\", \"image\"]\ncapabilities-out = [\"image\"]\nhigh-quality = \"krea2-hq\"\nlora-profile = \"default\"\n\
+                      [models.krea2-hq]\nlisted = false\nlora-section = \"krea2\"\nlora-profile = \"default\"\n\
+                      [models.qwen-image]\ncapabilities-in = [\"text\", \"image\"]\ncapabilities-out = [\"image\"]\ndescription = \"Qwen\"\n\
+                      [models.hidden]\nlisted = false\n";
+
+/// A gateway's directory: gateway.toml, keys, routes, LoRA profiles and the fake engine's file.
+struct Setup {
+    dir: PathBuf,
+    port: u16,
+    engine_port: u16,
+    engine: Value,
+    extra: String,
+    engine_section: String,
+}
+
+impl Setup {
+    fn new(tag: &str) -> Setup {
+        let (port, engine_port) = ports();
+        let dir = std::env::temp_dir().join(format!("gw-e2e-{tag}-{}-{port}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("loras")).unwrap();
+        for f in ["example_style_v1", "example-style-a", "example_edit_v2"] {
+            std::fs::write(dir.join("loras").join(format!("{f}.safetensors")), "x").unwrap();
+        }
+        std::fs::write(dir.join("keys"), format!("{KEY}\n")).unwrap();
+        std::fs::write(dir.join("routes.toml"), ROUTES).unwrap();
+        std::fs::write(dir.join("lora.conf"), LORAS).unwrap();
+        Setup {
+            dir,
+            port,
+            engine_port,
+            engine: json!({"models": engine_models()}),
+            extra: String::new(),
+            engine_section: String::new(),
+        }
+    }
+
+    fn write(&self) {
+        let mut e = self.engine.clone();
+        e["port"] = json!(self.engine_port);
+        std::fs::write(self.dir.join("engine.json"), e.to_string()).unwrap();
+        let conf = format!(
+            "listen = \"127.0.0.1:{port}\"\nkeys-file = \"keys\"\nroutes-file = \"routes.toml\"\nlora-profiles = \"lora.conf\"\n\
+             lora-dir = \"loras\"\n{extra}\n[engine]\nbinary = \"{fake}\"\nconfig = \"engine.json\"\nurl = \"http://127.0.0.1:{ep}\"\n\
+             health-poll-ms = 50\nstop-timeout-s = 5\nrestart-backoff-s = 1\n{es}\n[mcp]\nstore = \"mcp\"\npublic-url = \"http://localhost:8000\"\n\
+             default-image = \"krea2\"\ndefault-edit = \"krea2\"\n{MODELS}",
+            port = self.port,
+            ep = self.engine_port,
+            extra = self.extra,
+            es = self.engine_section,
+            fake = env!("CARGO_BIN_EXE_radman-fake-engine"),
+        );
+        std::fs::write(self.dir.join("gateway.toml"), conf).unwrap();
+    }
+
+    fn start(&self) -> Gw {
+        self.write();
+        let log = self.dir.join(format!("gateway-{}.log", tag()));
+        let child = Command::new(env!("CARGO_BIN_EXE_radman-gateway"))
+            .arg("--config")
+            .arg(self.dir.join("gateway.toml"))
+            .stdout(Stdio::from(std::fs::File::create(&log).unwrap()))
+            .stderr(Stdio::from(std::fs::File::create(log.with_extension("err")).unwrap()))
+            .spawn()
+            .unwrap();
+        let g = Gw { child: Some(child), port: self.port, log };
+        let t0 = Instant::now();
+        while !g.logs().contains("listening on") {
+            assert!(t0.elapsed() < Duration::from_secs(10), "the gateway did not listen: {}", g.logs());
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        g
+    }
+}
+
+fn tag() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static N: AtomicU64 = AtomicU64::new(1);
+    N.fetch_add(1, Ordering::SeqCst)
+}
+
+impl Drop for Setup {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+struct Gw {
+    child: Option<Child>,
+    port: u16,
+    log: PathBuf,
+}
+
+impl Gw {
+    fn logs(&self) -> String {
+        std::fs::read_to_string(&self.log).unwrap_or_default() + &std::fs::read_to_string(self.log.with_extension("err")).unwrap_or_default()
+    }
+    fn req(&self, method: &str, path: &str, headers: &[(&str, &str)], body: &[u8]) -> Resp {
+        request(self.port, method, path, headers, body)
+    }
+    fn post(&self, path: &str, v: Value) -> Resp {
+        self.req("POST", path, &[("Authorization", &auth()), ("Content-Type", "application/json")], v.to_string().as_bytes())
+    }
+    fn get(&self, path: &str) -> Resp {
+        self.req("GET", path, &[("Authorization", &auth())], b"")
+    }
+    fn control(&self, path: &str) -> Resp {
+        self.req("POST", path, &[], b"")
+    }
+    fn engine(&self) -> Value {
+        self.get("/manager/status").json()["engine"].clone()
+    }
+    fn fake(&self) -> Value {
+        self.get("/upstream/engine/fake/state").json()
+    }
+    fn cards(&self) -> Vec<Value> {
+        self.get("/v1/models").json()["data"].as_array().unwrap().clone()
+    }
+    fn card(&self, id: &str) -> Option<Value> {
+        self.cards().into_iter().find(|c| c["id"] == id)
+    }
+    fn mcp(&self, v: Value) -> Resp {
+        self.req("POST", "/mcp", &[("Authorization", &auth()), ("Content-Type", "application/json"), ("Accept", "application/json, text/event-stream")],
+                 v.to_string().as_bytes())
+    }
+    fn wait_for(&self, what: &str, f: impl Fn(&Gw) -> bool) {
+        let t0 = Instant::now();
+        while !f(self) {
+            assert!(t0.elapsed() < Duration::from_secs(15), "timed out waiting for {what}\n{}", self.logs());
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+    fn ready(&self) {
+        self.wait_for("the engine to be ready", |g| g.engine()["state"] == "ready");
+    }
+    fn stop(&mut self) {
+        if let Some(mut c) = self.child.take() {
+            unsafe { libc::kill(c.id() as i32, libc::SIGTERM) };
+            let t0 = Instant::now();
+            while c.try_wait().unwrap().is_none() {
+                if t0.elapsed() > Duration::from_secs(20) {
+                    let _ = c.kill();
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+    }
+}
+
+impl Drop for Gw {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+fn alive(pid: i64) -> bool {
+    unsafe { libc::kill(pid as i32, 0) == 0 }
+}
+
+#[test]
+fn auth_models_aliases_presets_and_health() {
+    let s = Setup::new("auth");
+    let g = s.start();
+    let h = g.req("GET", "/health", &[], b"");
+    assert_eq!((h.status, h.body.as_slice()), (200, b"OK".as_slice()));
+    assert_eq!(g.req("GET", "/v1/models", &[], b"").status, 401);
+    assert_eq!(g.req("GET", "/v1/models", &[("Authorization", "Bearer nope")], b"").status, 401);
+    assert_eq!(g.req("GET", "/v1/models", &[("x-api-key", KEY)], b"").status, 200);
+    g.ready();
+    let ids: Vec<String> = g.cards().iter().map(|c| c["id"].as_str().unwrap().to_string()).collect();
+    // The engine's models in its order (krea2-hq unlisted), then the routes whose model it serves.
+    assert_eq!(ids, ["swift", "swift:pi", "example-moe", "krea2", "qwen-image", "krea2-aster", "krea2-edit", "krea2-dual", "swift-fixed",
+                     "text-adapter", "qwen-edit"]);
+    let card = g.get("/v1/models/qwen-edit").json();
+    assert_eq!(card["parent"], "qwen-image");
+    assert_eq!(card["capabilities"], json!({"in": ["text", "image"], "out": ["image"]}));
+    assert_eq!(card["architecture"], json!({ "input_modalities": ["text", "image"], "output_modalities": ["image"] }));
+    let swift = g.card("swift").unwrap();
+    assert_eq!((swift["name"].as_str(), swift["state"].as_str(), swift["context_length"].as_i64()), (Some("Swift"), Some("resident"), Some(8192)));
+    assert!(swift.get("root").is_none(), "the engine's local path is not shown: {swift}");
+    assert_eq!(g.card("swift:pi").unwrap()["parent"], "swift");
+    assert_eq!(g.card("krea2-aster").unwrap()["name"], "Krea 2 · aster");
+    assert_eq!(g.get("/v1/models/nope").status, 404);
+    assert_eq!(g.get("/v1/models/krea2-hq").status, 404);
+    // An id the gateway does not know goes to the engine as it is, which judges it.
+    let r = g.post("/v1/chat/completions", json!({"model": "nope"}));
+    assert_eq!((r.status, r.json()["received"]["model"].as_str()), (200, Some("nope")));
+}
+
+/// The listing answers before the engine ever did (gateway.toml's models), and context_length,
+/// which the engine reports only for a loaded model, is kept from its last report, in
+/// model-meta-file across gateway restarts.
+#[test]
+fn context_length_is_the_engines_and_survives_a_restart() {
+    let mut s = Setup::new("ctx");
+    s.extra = "model-meta-file = \"meta.json\"\n".into();
+    {
+        let g = s.start();
+        g.ready();
+        let c = g.card("swift-fixed").unwrap();
+        assert_eq!(c["context_length"], 8192);
+        assert_eq!(g.card("example-moe").unwrap()["context_length"], 4096);
+        assert!(g.card("krea2").unwrap().get("context_length").is_none());
+    }
+    // The engine now reports no lengths (nothing loaded) and is slow to start.
+    s.engine = json!({"models": [{"id": "swift"}, {"id": "example-moe"}, {"id": "krea2"}], "start_ms": 3000});
+    let g = s.start();
+    let ids: Vec<String> = g.cards().iter().map(|c| c["id"].as_str().unwrap().to_string()).collect();
+    assert!(ids.contains(&"swift".to_string()) && ids.contains(&"krea2".to_string()) && !ids.contains(&"hidden".to_string()), "{ids:?}");
+    assert_eq!(g.card("swift").unwrap()["context_length"], 8192, "{}", g.logs());
+    g.ready();
+    assert_eq!(g.card("swift").unwrap()["context_length"], 8192);
+    assert_eq!(g.card("example-moe").unwrap()["context_length"], 4096);
+}
+
+#[test]
+fn model_info_advertises_vision_and_dedicated_image_generation() {
+    let s = Setup::new("info");
+    let g = s.start();
+    g.ready();
+    assert_eq!(g.req("GET", "/v1/model/info", &[], b"").status, 401);
+    let list = g.get("/v1/model/info").json();
+    assert_eq!(list, g.get("/model/info").json());
+    let entries = list["data"].as_array().unwrap();
+    let info = |name: &str| entries.iter().find(|e| e["model_name"] == name).unwrap_or_else(|| panic!("{name}: {list}"))["model_info"].clone();
+    assert_eq!(info("swift-fixed"), json!({"mode": "chat", "supports_vision": true, "supported_output_modalities": ["text"], "supports_function_calling": true}));
+    for name in ["krea2", "krea2-aster", "qwen-image", "qwen-edit"] {
+        assert_eq!(info(name), json!({"mode": "image_generation", "supports_vision": true, "supported_output_modalities": ["image"]}));
+    }
+    assert_eq!(info("krea2-dual"), json!({"mode": "image_generation", "supports_vision": false, "supported_output_modalities": ["image"]}));
+    assert_eq!(info("krea2-edit")["supported_endpoints"], json!(["/v1/images/edits"]));
+    assert!(!entries.iter().any(|e| e["model_name"] == "krea2-hq" || e["model_name"] == "hidden"));
+}
+
+#[test]
+fn presets_and_aliases_rewrite_the_body_and_the_engine_sees_the_client() {
+    let s = Setup::new("presets");
+    let g = s.start();
+    let r = g.post("/v1/chat/completions", json!({"model": "swift-fixed", "temperature": 1.5, "chat_template_kwargs": {"x": 1}, "seed": 3}));
+    assert_eq!(r.status, 200, "{}", r.text());
+    let v = r.json();
+    assert_eq!(v["received"], json!({"model": "swift", "temperature": 0.7, "chat_template_kwargs": {"enable_thinking": false}, "seed": 3}));
+    assert_eq!(r.headers["x-radiance-model"], "swift");
+    assert_eq!(v["xff"], "127.0.0.1");
+    // The client's Host, never a loopback one (the engine's local-operator test), and never the
+    // client's key.
+    assert_eq!(v["host"], "x");
+    let r = g.req("POST", "/v1/chat/completions", &[("Authorization", &auth()), ("Host", "localhost:8000")], br#"{"model":"swift"}"#);
+    assert_eq!(r.json()["host"], "radman-gateway");
+    assert_eq!(r.json()["keyed"], false);
+    // A text adapter through set.model.
+    assert_eq!(g.post("/v1/chat/completions", json!({"model": "text-adapter"})).json()["received"]["model"], "swift:pi");
+    // An alias: the body unchanged but the name.
+    let body = json!({"model": "qwen-edit", "prompt": "a cup", "size": "512x512", "n": 1, "seed": 9, "extra": {"nested": [1, 2, {"k": "v"}]}});
+    let mut want = body.clone();
+    want["model"] = json!("qwen-image");
+    assert_eq!(g.post("/v1/images/generations", body).json()["received"], want);
+    // A body that is not JSON, or names no model, goes as it is.
+    let r = g.req("POST", "/v1/completions", &[("Authorization", &auth()), ("Content-Type", "text/plain")], b"hello");
+    assert_eq!((r.status, r.json()["received"].clone()), (200, Value::Null));
+    assert_eq!(g.post("/v1/embeddings", json!({"input": "x"})).json()["received"], json!({"input": "x"}));
+    // Other methods and paths go through too (upstream's video jobs, tokenizer).
+    assert_eq!(g.get("/v1/videos/abc").json()["path"], "/v1/videos/abc");
+}
+
+/// LoRA profiles: `lora_profile` (the request's, or a route's defaults) becomes the engine's
+/// `loras`, each LoRA named by its file under lora-dir; a model's default profile when none and no
+/// LoRAs are named; never a profile with explicit LoRAs.
+#[test]
+fn lora_profiles_become_the_engines_loras() {
+    let s = Setup::new("loras");
+    let g = s.start();
+    let gen = |v: Value| {
+        let r = g.post("/v1/images/generations", v);
+        (r.status, if r.status == 200 { r.json()["received"].clone() } else { r.json() })
+    };
+    let aster = json!([{"name": "example_style_v1", "weight": 1.0}, {"name": "example-style-a", "weight": 0.8}]);
+    assert_eq!(gen(json!({"model": "krea2-aster", "prompt": "p"})), (200, json!({"model": "krea2", "prompt": "p", "loras": aster})));
+    assert_eq!(gen(json!({"model": "krea2", "prompt": "p", "lora_profile": "aster"})).1["loras"], aster);
+    // The model's default; an empty profile sends none; explicit LoRAs win over a route default.
+    assert_eq!(gen(json!({"model": "krea2", "prompt": "p"})).1["loras"], json!([{"name": "example_style_v1", "weight": 0.9}]));
+    assert_eq!(gen(json!({"model": "krea2", "prompt": "p", "lora_profile": "base"})).1, json!({"model": "krea2", "prompt": "p"}));
+    assert_eq!(gen(json!({"model": "krea2-aster", "prompt": "p", "loras": ["mine:0.5"]})).1, json!({"model": "krea2", "prompt": "p", "loras": ["mine:0.5"]}));
+    assert_eq!(gen(json!({"model": "krea2", "prompt": "a <lora:mine>"})).1, json!({"model": "krea2", "prompt": "a <lora:mine>"}));
+    let (st, e) = gen(json!({"model": "krea2", "prompt": "p", "lora_profile": "aster", "loras": ["x"]}));
+    assert!(st == 400 && e["error"]["message"].as_str().unwrap().contains("not both"), "{e}");
+    let (st, e) = gen(json!({"model": "krea2", "prompt": "p", "lora_profile": "nope"}));
+    assert!(st == 400 && e["error"]["message"].as_str().unwrap().contains("unknown LoRA profile: nope"), "{e}");
+    let (st, _) = gen(json!({"model": "qwen-image", "prompt": "p", "lora_profile": "aster"}));
+    assert_eq!(st, 400);
+    // The edit route's default stack; the old `steps` is upstream's num_inference_steps.
+    let r = gen(json!({"model": "krea2-edit", "prompt": "p", "steps": 6})).1;
+    assert_eq!(r["loras"], json!([{"name": "example_style_v1", "weight": 0.8}, {"name": "example_edit_v2", "weight": 1.0}]));
+    assert_eq!((r["num_inference_steps"].as_i64(), r.get("steps"), r["mode"].as_str()), (Some(6), None, Some("identity_edit")));
+    // A text request is left alone: no default profile, `steps` untouched.
+    assert_eq!(g.post("/v1/chat/completions", json!({"model": "swift", "steps": 2})).json()["received"], json!({"model": "swift", "steps": 2}));
+
+    // A form: the same, `loras` as JSON text, the picture byte for byte.
+    let bnd = "----radloras";
+    let img: Vec<u8> = (0..300_000u32).map(|i| (i.wrapping_mul(2654435761) >> 13) as u8).collect();
+    let form = |fields: &[(&str, &str)]| {
+        let mut b = Vec::new();
+        for (k, v) in fields {
+            b.extend_from_slice(format!("--{bnd}\r\nContent-Disposition: form-data; name=\"{k}\"\r\n\r\n{v}\r\n").as_bytes());
+        }
+        b.extend_from_slice(format!("--{bnd}\r\nContent-Disposition: form-data; name=\"image[]\"; filename=\"a.png\"\r\nContent-Type: image/png\r\n\r\n").as_bytes());
+        b.extend_from_slice(&img);
+        b.extend_from_slice(format!("\r\n--{bnd}--\r\n").as_bytes());
+        b
+    };
+    let ct = format!("multipart/form-data; boundary={bnd}");
+    let edit = |fields: &[(&str, &str)]| g.req("POST", "/v1/images/edits", &[("Authorization", &auth()), ("Content-Type", &ct)], &form(fields));
+    let r = edit(&[("model", "krea2-aster"), ("prompt", "x"), ("steps", "4")]);
+    assert_eq!(r.status, 200, "{}", r.text());
+    let v = r.json();
+    let f = &v["fields"];
+    assert_eq!(f["model"], "krea2");
+    assert!(f.get("lora_profile").is_none() && f.get("steps").is_none(), "{f}");
+    assert_eq!(serde_json::from_str::<Value>(f["loras"].as_str().unwrap()).unwrap(), aster);
+    assert_eq!(f["num_inference_steps"], "4");
+    assert_eq!(v["files"][0]["bytes"], img.len());
+    let r = edit(&[("model", "krea2-aster"), ("prompt", "x"), ("loras", "[\"mine\"]")]);
+    assert_eq!(r.json()["fields"]["loras"], "[\"mine\"]");
+    assert_eq!(edit(&[("model", "krea2"), ("prompt", "x"), ("lora_profile", "aster"), ("lora", "x")]).status, 400);
+}
+
+#[test]
+fn multipart_edit_passes_the_image_through_byte_for_byte_and_the_body_cap_holds() {
+    let mut s = Setup::new("multipart");
+    let g = s.start();
+    let bnd = "----radtest7MA4YWxk";
+    let img: Vec<u8> = (0..3_000_000u32).map(|i| (i.wrapping_mul(2654435761) >> 13) as u8).collect();
+    let mut body = Vec::new();
+    body.extend_from_slice(format!("--{bnd}\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nqwen-edit\r\n").as_bytes());
+    body.extend_from_slice(format!("--{bnd}\r\nContent-Disposition: form-data; name=\"image[]\"; filename=\"a.png\"\r\nContent-Type: image/png\r\n\r\n").as_bytes());
+    body.extend_from_slice(&img);
+    body.extend_from_slice(format!("\r\n--{bnd}\r\nContent-Disposition: form-data; name=\"prompt\"\r\n\r\nred\r\n--{bnd}--\r\n").as_bytes());
+    let ct = format!("multipart/form-data; boundary={bnd}");
+    let r = g.req("POST", "/v1/images/edits", &[("Authorization", &auth()), ("Content-Type", &ct)], &body);
+    assert_eq!(r.status, 200, "{}", r.text());
+    let v = r.json();
+    assert_eq!((v["fields"]["model"].as_str(), v["fields"]["prompt"].as_str()), (Some("qwen-image"), Some("red")));
+    assert_eq!(v["files"][0]["bytes"], img.len());
+    let sum = img.iter().fold(0xcbf29ce484222325u64, |h, x| (h ^ *x as u64).wrapping_mul(0x100000001b3));
+    assert_eq!(v["files"][0]["sum"], sum.to_string());
+    drop(g);
+    s.extra = "max-body-mib = 1\n".into();
+    let g = s.start();
+    assert_eq!(g.req("POST", "/v1/images/edits", &[("Authorization", &auth()), ("Content-Type", &ct)], &body).status, 413);
+}
+
+#[test]
+fn sse_streams_through_and_a_client_disconnect_cancels_the_engine_request() {
+    let s = Setup::new("sse");
+    let g = s.start();
+    let r = g.post("/v1/chat/completions", json!({"model": "swift", "stream": true, "fake_chunks": 4}));
+    assert_eq!(r.status, 200);
+    assert_eq!(r.headers["content-type"], "text/event-stream");
+    let text = r.text();
+    assert_eq!(text.matches("data: ").count(), 5);
+    assert!(text.ends_with("data: [DONE]\n\n"));
+
+    // Chunks arrive as they are made, not at the end.
+    let mut c = TcpStream::connect(("127.0.0.1", g.port)).unwrap();
+    let body = json!({"model": "swift", "stream": true, "fake_chunks": 1000, "fake_delay_ms": 100}).to_string();
+    write!(c, "POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nAuthorization: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", auth(), body.len()).unwrap();
+    let mut rd = BufReader::new(c.try_clone().unwrap());
+    let t0 = Instant::now();
+    let mut line = String::new();
+    loop {
+        line.clear();
+        rd.read_line(&mut line).unwrap();
+        if line.starts_with("data: ") {
+            break;
+        }
+    }
+    assert!(t0.elapsed() < Duration::from_secs(2));
+    drop(rd);
+    c.shutdown(std::net::Shutdown::Both).unwrap();
+    drop(c);
+    g.wait_for("the engine to see the stream cancelled", |g| g.fake()["cancelled"] == 1);
+    g.wait_for("in_flight 0", |g| g.engine()["in_flight"] == 0);
+
+    // A non-streaming request whose client leaves before the reply.
+    let mut c = TcpStream::connect(("127.0.0.1", g.port)).unwrap();
+    let body = json!({"model": "swift", "fake_delay_ms": 10000}).to_string();
+    write!(c, "POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nAuthorization: {}\r\nContent-Length: {}\r\n\r\n{body}", auth(), body.len()).unwrap();
+    g.wait_for("the request to reach the engine", |g| g.fake()["in_flight"] == 1);
+    drop(c);
+    g.wait_for("the engine to see the request cancelled", |g| g.fake()["cancelled"] == 2);
+}
+
+#[test]
+fn requests_hold_while_the_engine_starts_and_time_out_with_503() {
+    let mut s = Setup::new("hold");
+    s.engine["start_ms"] = json!(1500);
+    let g = s.start();
+    let t0 = Instant::now();
+    let hs: Vec<_> = (0..4)
+        .map(|i| {
+            let port = g.port;
+            std::thread::spawn(move || {
+                request(port, "POST", "/v1/chat/completions", &[("Authorization", &auth())], json!({"model": "swift", "n": i}).to_string().as_bytes()).status
+            })
+        })
+        .collect();
+    std::thread::sleep(Duration::from_millis(400));
+    let st = g.engine();
+    assert_eq!((st["state"].as_str(), st["held"].as_i64()), (Some("starting"), Some(4)), "{st}");
+    for h in hs {
+        assert_eq!(h.join().unwrap(), 200);
+    }
+    assert!(t0.elapsed() >= Duration::from_millis(1300));
+    assert_eq!(g.engine()["starts"], 1);
+    drop(g);
+
+    // A start that outlasts hold-timeout-s: 503 with Retry-After, not a hang.
+    s.engine["start_ms"] = json!(60000);
+    s.extra = "hold-timeout-s = 2\nretry-after-s = 7\n".into();
+    let g = s.start();
+    let t0 = Instant::now();
+    let r = g.post("/v1/chat/completions", json!({"model": "swift"}));
+    assert_eq!(r.status, 503);
+    assert_eq!(r.headers["retry-after"], "7");
+    assert!(r.text().contains("the engine is starting"), "{}", r.text());
+    assert!(t0.elapsed() >= Duration::from_secs(2) && t0.elapsed() < Duration::from_secs(5));
+}
+
+#[test]
+fn a_crashed_engine_is_restarted_and_a_failing_one_is_reported() {
+    let mut s = Setup::new("crash");
+    let g = s.start();
+    g.ready();
+    let pid1 = g.engine()["pid"].as_i64().unwrap();
+    assert_eq!(g.req("POST", "/upstream/engine/fake/crash", &[("Authorization", &auth())], b"").status, 502);
+    g.wait_for("the restart", |g| g.engine()["starts"] == 2 && g.engine()["state"] == "ready");
+    let st = g.engine();
+    assert_eq!(st["last_exit"]["code"], 3);
+    assert_ne!(st["pid"].as_i64().unwrap(), pid1);
+    assert!(!alive(pid1));
+    assert_eq!(g.post("/v1/chat/completions", json!({"model": "swift"})).status, 200);
+    drop(g);
+
+    s.engine["fail_start"] = json!("startup failed on purpose");
+    s.extra = "hold-timeout-s = 1\n".into();
+    let g = s.start();
+    g.wait_for("a failed start", |g| !g.engine()["last_failure"].is_null());
+    let r = g.post("/v1/chat/completions", json!({"model": "swift"}));
+    assert_eq!(r.status, 503);
+    assert!(r.text().contains("startup failed on purpose"), "{}", r.text());
+}
+
+/// The engine is the binary gateway.toml names, run directly with --config and RADIANCE_HOME;
+/// it is stopped with the gateway; POST /manager/stop holds it down until /manager/start, and
+/// /manager/restart starts a new one.
+#[test]
+fn the_engine_is_the_named_binary_and_follows_the_gateways_control() {
+    let mut s = Setup::new("supervise");
+    s.engine_section = "radiance-home = \"home\"\n".into();
+    let mut g = s.start();
+    g.ready();
+    let st = g.fake();
+    let pid = st["pid"].as_i64().unwrap();
+    assert_eq!(g.engine()["pid"], pid, "the pid the gateway reports is the process serving");
+    assert_eq!(PathBuf::from(st["exe"].as_str().unwrap()), PathBuf::from(env!("CARGO_BIN_EXE_radman-fake-engine")).canonicalize().unwrap());
+    let args: Vec<&str> = st["args"].as_array().unwrap().iter().map(|a| a.as_str().unwrap()).collect();
+    assert_eq!(&args[1..], ["--config", s.dir.join("engine.json").to_str().unwrap()]);
+    assert_eq!(st["radiance_home"], json!(s.dir.join("home").to_string_lossy()));
+    assert_eq!(g.req("POST", "/manager/restart", &[("Authorization", &auth())], b"").status, 202);
+    g.wait_for("a new engine", |g| g.engine()["starts"] == 2 && g.engine()["state"] == "ready");
+    assert!(!alive(pid));
+    assert_eq!(g.control("/manager/stop").status, 200);
+    assert_eq!(g.engine()["state"], "stopped");
+    let r = g.post("/v1/chat/completions", json!({"model": "swift"}));
+    assert!(r.status == 503 && r.text().contains("POST /manager/start"), "{}", r.text());
+    assert_eq!(g.control("/manager/start").status, 200);
+    assert_eq!(g.post("/v1/chat/completions", json!({"model": "swift"})).status, 200);
+    let pid = g.engine()["pid"].as_i64().unwrap();
+    g.stop();
+    assert!(!alive(pid), "the engine outlived the gateway");
+    assert!(g.logs().contains("SIGTERM"), "{}", g.logs());
+}
+
+/// /admin and the engine's other operator routes are refused by the gateway itself, in every
+/// spelling: through the gateway every caller is loopback (and keyed) to the engine.
+#[test]
+fn operator_paths_are_refused_in_every_spelling_and_never_reach_the_engine() {
+    let s = Setup::new("refused");
+    let g = s.start();
+    g.ready();
+    let a = [("Authorization", auth()), ("Content-Type", "application/json".to_string())];
+    let a: Vec<(&str, &str)> = a.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    let body = br#"{"model":"swift","messages":[]}"#;
+    let variants = [
+        "/admin/fleet", "/admin/reload", "/admin/models/swift/unload", "//admin/fleet", "/%61dmin/fleet", "/%2561dmin/fleet",
+        "/admin%2Ffleet", "/./admin/fleet", "/v1/../admin/reload", "/v1/%2e%2e/admin/reload", "/v1//../admin/fleet", "/Admin/fleet",
+        "/admin%5Cfleet", "/admin?x=1", "/diagnostics", "/reset_prefix_cache", "/sessions", "/sessions/x", "/v1/load_lora_adapter",
+        "/load_lora_adapter", "/v1/unload_lora_adapter", "/v1/%73essions", "/upstream/engine/admin/fleet", "/upstream/swift//admin/reload",
+        "/upstream/engine/%61dmin/fleet", "/upstream/engine/x/../admin/fleet", "/upstream/engine/diagnostics",
+        "/upstream/engine/v1/load_lora_adapter",
+    ];
+    let mut bad = Vec::new();
+    for v in variants {
+        for method in ["GET", "POST", "DELETE"] {
+            let r = g.req(method, v, &a, if method == "POST" { body } else { b"" });
+            if r.status != 403 || r.text().contains("reached") || !r.text().contains("permission_error") {
+                bad.push(format!("{method} {v}: {} {}", r.status, r.text().trim()));
+            }
+        }
+    }
+    assert!(bad.is_empty(), "not refused by the gateway:\n  {}\n", bad.join("\n  "));
+    assert_eq!(g.fake()["requests"], 0);
+    // Ordinary paths still go through, and a path that only looks alike is not refused.
+    assert_eq!(g.req("GET", "/upstream/engine/health", &a, b"").status, 200);
+    assert_ne!(g.req("GET", "/upstream/engine/administrator", &a, b"").status, 403);
+    assert_ne!(g.req("GET", "/upstream/engine/v1/admin/x", &a, b"").status, 403);
+    // /running is the gateway's view of /admin/fleet (it reaches it as the engine's operator).
+    let run = g.get("/running").json();
+    let models: Vec<(&str, &str)> = run["running"].as_array().unwrap().iter().map(|r| (r["model"].as_str().unwrap(), r["state"].as_str().unwrap())).collect();
+    assert_eq!(models, [("swift", "ready"), ("swift:pi", "ready"), ("krea2", "parked")]);
+    // Gateway control is loopback only; from loopback no key is needed.
+    assert_eq!(g.control("/manager/nope").status, 404);
+}
+
+/// `high-quality`: the variant is reached by the MCP tools' quality "high" through every route of
+/// its model, with the route's fields; never listed (nor in the MCP tools); an HTTP client's
+/// OpenAI `quality` stays on the model and passes on as sent.
+#[test]
+fn only_the_mcp_tools_reach_the_unlisted_high_quality_variant() {
+    let s = Setup::new("hq");
+    let g = s.start();
+    g.ready();
+    let tools = g.mcp(json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})).json();
+    let generate = &tools["result"]["tools"][0]["inputSchema"]["properties"];
+    let ids: Vec<&str> = generate["model"]["enum"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
+    // The edit preset is in generate_image's list too (the MCP crate lists every image ID there).
+    assert_eq!(ids, ["krea2", "qwen-image", "krea2-aster", "krea2-edit", "krea2-dual", "qwen-edit"], "{tools}");
+    let q = generate["quality"]["description"].as_str().unwrap();
+    assert!(q.contains("krea2, krea2-aster") && !q.contains("qwen"), "{q}");
+    for body in [
+        json!({"model": "krea2-aster", "prompt": "x", "quality": "high"}),
+        json!({"model": "krea2-aster", "prompt": "x", "quality": "high", "_high_quality": true}),
+    ] {
+        let r = g.post("/v1/images/generations", body.clone());
+        assert_eq!(r.headers["x-radiance-model"], "krea2");
+        assert_eq!(r.json()["received"]["quality"], "high");
+        assert_eq!(r.json()["received"]["model"], "krea2");
+    }
+    let call = |id: u32, model: &str, quality: &str| {
+        g.mcp(json!({"jsonrpc": "2.0", "id": id, "method": "tools/call",
+                     "params": {"name": "generate_image", "arguments": {"prompt": "x", "model": model, "quality": quality, "request_id": format!("r{id}")}}}))
+    };
+    call(2, "krea2-aster", "standard");
+    assert_eq!(g.fake()["last"]["model"], "krea2");
+    call(3, "krea2-aster", "high");
+    let last = g.fake()["last"].clone();
+    assert_eq!(last["model"], "krea2-hq", "{}", g.logs());
+    assert!(last.get("quality").is_none() && last.get("_high_quality").is_none(), "{last}");
+    assert_eq!(last["loras"][1]["name"], "example-style-a");
+    call(4, "qwen-image", "high");
+    assert_eq!(g.fake()["last"]["model"], "qwen-image");
+}
+
+#[test]
+fn mcp_transport_auth_catalog_and_direct_call_errors() {
+    let s = Setup::new("mcp");
+    let g = s.start();
+    g.ready();
+    assert_eq!(g.req("POST", "/mcp", &[], b"{}").status, 401);
+    assert_eq!(g.get("/mcp").status, 405);
+    assert_eq!(g.req("POST", "/mcp", &[("Origin", "http://evil.test")], b"{}").status, 403);
+    let init = g.mcp(json!({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                            "params": {"protocolVersion": "2025-11-25", "clientInfo": {"name": "test", "version": "1"}, "capabilities": {}}}));
+    assert_eq!(init.status, 200);
+    assert_eq!(g.mcp(json!({"jsonrpc": "2.0", "method": "notifications/initialized"})).status, 202);
+    let wrong = g.mcp(json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                             "params": {"name": "generate_image", "arguments": {"prompt": "a cat", "model": "old-comfy-name"}}})).json();
+    assert_eq!(wrong["result"]["isError"], true);
+    assert_eq!(g.mcp(json!({"jsonrpc": "2.0", "id": 3, "method": "bogus"})).json()["error"]["code"], -32601);
+    assert_eq!(g.mcp(json!([])).status, 400);
+    assert_eq!(g.fake()["requests"], 0);
+}
+
+#[test]
+fn litellm_mcp_rest_discovers_and_calls_the_native_tools() {
+    let mut s = Setup::new("rest");
+    let g = s.start();
+    g.ready();
+    assert_eq!(g.req("GET", "/v1/mcp/server", &[], b"").status, 401);
+    let servers = g.get("/v1/v1/mcp/server").json();
+    assert_eq!(servers, g.get("/v1/mcp/server").json());
+    assert_eq!(servers[0]["server_id"], "radiance-image");
+    let tools = g.get("/v1/mcp-rest/tools/list?server_id=radiance-image").json();
+    let native = g.mcp(json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})).json();
+    assert_eq!(tools, native["result"]);
+    assert_eq!(g.get("/mcp-rest/tools/list?server_id=unknown").status, 404);
+    let ticket = g.post("/v1/mcp-rest/tools/call", json!({"server_id": "radiance-image", "name": "upload_image", "arguments": {}})).json();
+    assert!(ticket["structuredContent"]["upload_url"].as_str().unwrap().contains("/mcp/uploads/"));
+    drop(g);
+    s.engine_section.clear();
+    std::fs::write(s.dir.join("extra-mcp"), "").unwrap();
+    let conf_off = |s: &Setup| {
+        s.write();
+        let t = std::fs::read_to_string(s.dir.join("gateway.toml")).unwrap().replace("[mcp]\n", "[mcp]\nenabled = false\n");
+        std::fs::write(s.dir.join("gateway.toml"), t).unwrap();
+    };
+    conf_off(&s);
+    let log = s.dir.join("off.log");
+    let child = Command::new(env!("CARGO_BIN_EXE_radman-gateway")).arg("--config").arg(s.dir.join("gateway.toml"))
+        .stdout(Stdio::from(std::fs::File::create(&log).unwrap())).stderr(Stdio::null()).spawn().unwrap();
+    let g = Gw { child: Some(child), port: s.port, log };
+    g.wait_for("listening", |g| g.logs().contains("listening on"));
+    assert_eq!(g.get("/v1/mcp/server").json(), json!([]));
+    assert_eq!(g.get("/mcp-rest/tools/list").status, 404);
+}
+
+/// An MCP generation, upload and edit go through the routes, profiles and proxy like any request;
+/// a reload changes the next tools/list.
+#[test]
+fn mcp_upload_generation_edit_and_presets_use_the_normal_dispatch() {
+    let s = Setup::new("mcpjobs");
+    std::fs::write(
+        s.dir.join("routes.toml"),
+        format!("{ROUTES}[render]\nmodel = \"krea2\"\nset = {{ fake_mcp_image = true }}\n[revise]\nmodel = \"krea2\"\nset = {{ fake_mcp_image = true, mode = \"identity_edit\" }}\n"),
+    )
+    .unwrap();
+    let g = s.start();
+    g.ready();
+    let generated = g.mcp(json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                                 "params": {"name": "generate_image", "arguments": {"prompt": "a cat", "seed": 0, "steps": 7, "model": "render", "request_id": "direct"}}})).json();
+    let result = &generated["result"]["structuredContent"];
+    assert_eq!(result["status"], "completed", "{generated}");
+    let req = &result["result"]["request"];
+    assert_eq!((req["model"].as_str(), req["num_inference_steps"].as_i64(), req["seed"].as_i64()), (Some("krea2"), Some(7), Some(0)), "{req}");
+    assert_eq!(req["loras"][0]["name"], "example_style_v1");
+    let image = result["result"]["images"][0]["image"].as_str().unwrap();
+    let download = g.req("GET", &format!("/mcp/media/{image}"), &[], b"");
+    assert_eq!(download.status, 200);
+    let ticket = g.mcp(json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "upload_image", "arguments": {}}})).json();
+    let url = ticket["result"]["structuredContent"]["upload_url"].as_str().unwrap();
+    let path = url.strip_prefix("http://localhost:8000").unwrap();
+    let upload = g.req("PUT", path, &[], b"\x89PNG\r\n\x1a\ninput");
+    assert_eq!(upload.status, 200);
+    let reference = upload.json()["image"].clone();
+    let edited = g.mcp(json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                              "params": {"name": "edit_image", "arguments": {"prompt": "combine", "model": "revise", "image": [image, reference]}}})).json();
+    let result = &edited["result"]["structuredContent"];
+    assert_eq!(result["status"], "completed", "{edited}");
+    assert_eq!(result["result"]["request"]["mode"], "identity_edit");
+    assert_eq!(result["result"]["request"]["images"].as_array().unwrap().len(), 2);
+    // Reload: the routes file re-read, the engine told to re-read its own (SIGHUP).
+    let text = std::fs::read_to_string(s.dir.join("routes.toml")).unwrap().replace("[qwen-edit]", "[renamed-edit]");
+    std::fs::write(s.dir.join("routes.toml"), text).unwrap();
+    let r = g.control("/manager/reload");
+    assert_eq!(r.status, 200, "{}", r.text());
+    let tools = g.mcp(json!({"jsonrpc": "2.0", "id": 4, "method": "tools/list"})).json().to_string();
+    assert!(tools.contains("renamed-edit") && !tools.contains("qwen-edit"));
+    g.wait_for("the engine's SIGHUP", |g| g.fake()["hups"] == 1);
+    // A reload that does not load is refused whole.
+    std::fs::write(s.dir.join("routes.toml"), "[x]\nmodel = 3\n").unwrap();
+    assert_eq!(g.control("/manager/reload").status, 422);
+    assert!(g.card("renamed-edit").is_some());
+}
+
+#[test]
+fn logs_carry_the_engine_prefix_and_stream() {
+    let s = Setup::new("logs");
+    let g = s.start();
+    g.ready();
+    assert!(g.logs().contains("[engine] I fake engine"), "{}", g.logs());
+    let t = g.get("/logs?source=engine&lines=50").text();
+    assert!(t.contains("[engine] [gateway] ready after"), "{t}");
+    let mut c = TcpStream::connect(("127.0.0.1", g.port)).unwrap();
+    write!(c, "GET /logs/stream/upstream HTTP/1.1\r\nHost: x\r\nAuthorization: {}\r\n\r\n", auth()).unwrap();
+    c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let mut rd = BufReader::new(c);
+    let mut seen = String::new();
+    let t0 = Instant::now();
+    g.control("/manager/reload");
+    while !seen.contains("reloaded") && t0.elapsed() < Duration::from_secs(5) {
+        let mut l = String::new();
+        if rd.read_line(&mut l).unwrap_or(0) == 0 {
+            break;
+        }
+        seen += &l;
+    }
+    assert!(seen.contains("I fake engine") && seen.contains("reloaded"), "{seen}");
+    let m = g.get("/metrics").text();
+    assert!(m.contains("radman_gateway_engine_state{state=\"ready\"} 1") && m.contains("radman_gateway_engine_starts_total 1"), "{m}");
+}
+
+/// `supervise = false`: someone else runs the engine; the gateway follows its /health, holds
+/// requests while it is down, and sends the engine's key when it has one.
+#[test]
+fn an_engine_run_by_someone_else_is_followed_and_keyed() {
+    let mut s = Setup::new("unsup");
+    s.engine["api_key"] = json!("engine-secret");
+    s.engine_section = "supervise = false\napi-key-env = \"GW_TEST_ENGINE_KEY\"\n".into();
+    s.write();
+    let log = s.dir.join("g.log");
+    let child = Command::new(env!("CARGO_BIN_EXE_radman-gateway"))
+        .arg("--config")
+        .arg(s.dir.join("gateway.toml"))
+        .env("GW_TEST_ENGINE_KEY", "engine-secret")
+        .stdout(Stdio::from(std::fs::File::create(&log).unwrap()))
+        .stderr(Stdio::from(std::fs::File::create(log.with_extension("err")).unwrap()))
+        .spawn()
+        .unwrap();
+    let g = Gw { child: Some(child), port: s.port, log };
+    g.wait_for("listening", |g| g.logs().contains("listening on"));
+    assert_eq!(g.engine()["state"], "starting");
+    let port = g.port;
+    let held = std::thread::spawn(move || request(port, "POST", "/v1/chat/completions", &[("Authorization", &auth())], br#"{"model":"swift"}"#));
+    std::thread::sleep(Duration::from_millis(300));
+    let mut engine = Command::new(env!("CARGO_BIN_EXE_radman-fake-engine")).arg("--config").arg(s.dir.join("engine.json")).stdout(Stdio::null()).spawn().unwrap();
+    let r = held.join().unwrap();
+    assert_eq!(r.status, 200, "{}", r.text());
+    assert_eq!(r.json()["keyed"], true);
+    g.ready();
+    assert_eq!(g.get("/running").json()["running"].as_array().unwrap().len(), 3);
+    assert_eq!(g.control("/manager/restart").status, 409);
+    let _ = engine.kill();
+    let _ = engine.wait();
+    g.wait_for("the engine noticed gone", |g| g.engine()["state"] == "starting");
+}
+
+/// `--check` loads everything and names what is missing; a typo refuses the file.
+#[test]
+fn check_and_print_config() {
+    let s = Setup::new("check");
+    s.write();
+    let run = |args: &[&str]| Command::new(env!("CARGO_BIN_EXE_radman-gateway")).arg("--config").arg(s.dir.join("gateway.toml")).args(args).output().unwrap();
+    let ok = run(&["--check"]);
+    assert!(ok.status.success(), "{}{}", String::from_utf8_lossy(&ok.stdout), String::from_utf8_lossy(&ok.stderr));
+    let p = String::from_utf8_lossy(&run(&["--print-config"]).stdout).to_string();
+    assert!(p.contains("(1 keys)") && !p.contains(KEY) && p.contains("route krea2-aster"), "{p}");
+    let t = std::fs::read_to_string(s.dir.join("gateway.toml")).unwrap().replace("hold-timeout-s", "hold-timeout") + "max-in-flite = 3\n";
+    std::fs::write(s.dir.join("gateway.toml"), t).unwrap();
+    let r = run(&["--check"]);
+    assert!(!r.status.success());
+}

@@ -1,0 +1,40 @@
+# radman's gateway: API keys, route presets, LoRA profiles, MCP, LiteLLM discovery, logs, in front
+# of one upstream Radiance engine process, which it supervises. README.md describes it.
+[package]
+name = "radman-gateway"
+version = "0.1.0"
+edition = "2021"
+description = "The gateway in front of one upstream Radiance engine: keys, presets, LoRA profiles, MCP"
+license = "Apache-2.0"
+publish = false
+
+[[bin]]
+name = "radman-gateway"
+path = "src/main.rs"
+
+# A stand-in engine for the integration tests: no GPU, a few of the engine's public routes.
+[[bin]]
+name = "radman-fake-engine"
+path = "src/bin/fake_engine.rs"
+
+[workspace]
+members = [".", "mcp"]
+resolver = "2"
+
+[dependencies]
+radman-mcp = { path = "mcp" }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "process", "signal", "sync", "time", "fs"] }
+hyper = { version = "1", features = ["server", "client", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+http-body-util = "0.1"
+bytes = "1"
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+libc = "0.2"
+base64 = "0.22"
+toml = { version = "0.8", default-features = false, features = ["parse", "preserve_order"] }
+
+[profile.release]
+debug = 1
+panic = "abort"

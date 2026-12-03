@@ -1,0 +1,508 @@
+//! gateway.toml: the gateway's own settings, and the files it names (the API keys, routes.toml,
+//! the LoRA profiles). Relative paths are read from gateway.toml's directory. An unknown key or a
+//! bad value refuses the whole file, at start and at reload.
+
+use crate::loras::Catalog;
+use serde::Deserialize;
+use serde_json::{Map, Value};
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+
+fn yes() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+struct File {
+    #[serde(default = "d_listen")]
+    listen: String,
+    #[serde(default)]
+    keys_file: String,
+    #[serde(default)]
+    routes_file: String,
+    #[serde(default)]
+    lora_profiles: String,
+    #[serde(default)]
+    lora_dir: String,
+    #[serde(default)]
+    model_meta_file: String,
+    #[serde(default = "d_body")]
+    max_body_mib: u64,
+    #[serde(default = "d_conns")]
+    max_connections: u64,
+    #[serde(default = "d_header")]
+    client_header_timeout_s: u64,
+    #[serde(default = "d_hold")]
+    hold_timeout_s: u64,
+    #[serde(default = "d_retry")]
+    retry_after_s: u64,
+    #[serde(default = "d_ring")]
+    log_ring_lines: u64,
+    #[serde(default = "yes")]
+    admin_loopback_only: bool,
+    #[serde(default)]
+    engine: Engine,
+    #[serde(default)]
+    mcp: Mcp,
+    #[serde(default)]
+    models: toml::Table,
+}
+
+fn d_listen() -> String {
+    "0.0.0.0:8000".into()
+}
+fn d_body() -> u64 {
+    64
+}
+fn d_conns() -> u64 {
+    1024
+}
+fn d_header() -> u64 {
+    60
+}
+fn d_hold() -> u64 {
+    300
+}
+fn d_retry() -> u64 {
+    5
+}
+fn d_ring() -> u64 {
+    4000
+}
+
+/// `[engine]`: the one engine process and how to reach it.
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+pub struct Engine {
+    /// Start the engine as a child and restart it when it exits. Off: someone else runs it, and
+    /// the gateway only waits for its /health.
+    #[serde(default = "yes")]
+    pub supervise: bool,
+    /// The radiance executable (`radiance --config <config>`).
+    #[serde(default)]
+    pub binary: String,
+    /// The engine's radiance.yaml.
+    #[serde(default)]
+    pub config: String,
+    /// Where the engine listens (its server.host and server.port): http://HOST:PORT.
+    #[serde(default = "d_url")]
+    pub url: String,
+    /// RADIANCE_HOME for the child; empty: inherited (or the YAML's server.radiance-home).
+    #[serde(default)]
+    pub radiance_home: String,
+    /// The environment variable holding the engine's API key, when its YAML sets one
+    /// (server.api-key-env): sent on every request the gateway makes to it.
+    #[serde(default)]
+    pub api_key_env: String,
+    #[serde(default = "d_start")]
+    pub start_timeout_s: u64,
+    #[serde(default = "d_stop")]
+    pub stop_timeout_s: u64,
+    #[serde(default = "d_poll")]
+    pub health_poll_ms: u64,
+    #[serde(default = "d_backoff")]
+    pub restart_backoff_s: u64,
+}
+
+fn d_url() -> String {
+    "http://127.0.0.1:8001".into()
+}
+fn d_start() -> u64 {
+    600
+}
+fn d_stop() -> u64 {
+    45
+}
+fn d_poll() -> u64 {
+    250
+}
+fn d_backoff() -> u64 {
+    5
+}
+
+impl Default for Engine {
+    fn default() -> Engine {
+        toml::from_str("").unwrap()
+    }
+}
+
+/// `[mcp]`: the MCP endpoint at /mcp.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+pub struct Mcp {
+    #[serde(default = "yes")]
+    pub enabled: bool,
+    /// MCP images and job records.
+    #[serde(default = "d_store")]
+    pub store: String,
+    /// The public origin for upload and image links, and the one browser Origin accepted; empty:
+    /// relative links and no browser origins.
+    #[serde(default)]
+    pub public_url: String,
+    #[serde(default)]
+    pub default_image: String,
+    #[serde(default)]
+    pub default_edit: String,
+    #[serde(default = "d_jobs")]
+    pub max_jobs: u64,
+    #[serde(default = "d_wait")]
+    pub wait_seconds: u64,
+}
+
+fn d_store() -> String {
+    "../runtime/mcp".into()
+}
+fn d_jobs() -> u64 {
+    16
+}
+fn d_wait() -> u64 {
+    180
+}
+
+impl Default for Mcp {
+    fn default() -> Mcp {
+        toml::from_str("").unwrap()
+    }
+}
+
+/// `[models.NAME]`: what the gateway says about one of the engine's models (the engine knows
+/// nothing of it). NAME is the engine's model id.
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+pub struct ModelSpec {
+    /// In /v1/models, /model/info and the MCP catalogue (false: routed, never listed).
+    #[serde(default = "yes")]
+    pub listed: bool,
+    #[serde(default)]
+    pub display_name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub capabilities_in: Vec<String>,
+    #[serde(default)]
+    pub capabilities_out: Vec<String>,
+    #[serde(default)]
+    pub supports_function_calling: bool,
+    /// Image tools: aligned edit references and beside generation references (Krea Identity
+    /// Edit V2).
+    #[serde(default)]
+    pub image_reference_layout: bool,
+    /// The model an MCP image call with quality "high" goes to instead (never an HTTP field).
+    #[serde(default)]
+    pub high_quality: String,
+    /// The lora.conf sections this model reads ([SECTION], [SECTION:PROFILE]); empty: its name.
+    #[serde(default)]
+    pub lora_section: String,
+    /// The profile a request gets when it names no profile and no LoRAs; empty: none.
+    #[serde(default)]
+    pub lora_profile: String,
+}
+
+impl ModelSpec {
+    fn fallback() -> ModelSpec {
+        ModelSpec { listed: true, ..Default::default() }
+    }
+}
+
+/// A public ID of routes.toml: where it goes, what it does to a request, how it is listed.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Route {
+    pub model: String,
+    /// Applied to a request body (routing::apply_params): `key` replaces, `key?` is set when absent.
+    pub params: Map<String, Value>,
+    pub name: String,
+    pub description: String,
+    pub listed: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct Config {
+    pub path: PathBuf,
+    pub listen: SocketAddr,
+    pub api_keys: Vec<String>,
+    pub keys_file: Option<PathBuf>,
+    pub routes_file: Option<PathBuf>,
+    pub model_meta_file: Option<PathBuf>,
+    pub max_body_mib: u64,
+    pub max_connections: u64,
+    pub client_header_timeout_s: u64,
+    pub hold_timeout_s: u64,
+    pub retry_after_s: u64,
+    pub log_ring_lines: u64,
+    pub admin_loopback_only: bool,
+    pub engine: Engine,
+    /// [engine]'s paths resolved against gateway.toml.
+    pub engine_binary: PathBuf,
+    pub engine_config: PathBuf,
+    pub engine_host: String,
+    pub engine_port: u16,
+    pub mcp: Mcp,
+    pub mcp_store: PathBuf,
+    /// `[models.*]`, in file order.
+    pub models: Vec<(String, ModelSpec)>,
+    pub routes: Vec<(String, Route)>,
+    /// The LoRA profiles file (lora.conf), when one is set.
+    pub loras: Option<Catalog>,
+    /// What loaded but deserves a look; `--check` prints them, a start or reload logs them.
+    pub warnings: Vec<String>,
+}
+
+static NO_SPEC: std::sync::OnceLock<ModelSpec> = std::sync::OnceLock::new();
+
+impl Config {
+    /// The gateway's settings for one engine model; the defaults (listed, nothing more) for a
+    /// model gateway.toml does not name.
+    pub fn model(&self, name: &str) -> &ModelSpec {
+        self.models
+            .iter()
+            .find(|(n, _)| n == name)
+            .map(|(_, s)| s)
+            .unwrap_or_else(|| NO_SPEC.get_or_init(ModelSpec::fallback))
+    }
+    pub fn high_quality(&self, model: &str) -> Option<&str> {
+        Some(self.model(model).high_quality.as_str()).filter(|v| !v.is_empty())
+    }
+    /// The lora.conf section a model's profiles are in.
+    pub fn lora_section<'a>(&'a self, model: &'a str) -> &'a str {
+        let s = &self.model(model).lora_section;
+        if s.is_empty() {
+            model
+        } else {
+            s
+        }
+    }
+    pub fn max_body_bytes(&self) -> usize {
+        (self.max_body_mib as usize) << 20
+    }
+}
+
+pub fn resolve_path(conf: &Path, v: &str) -> PathBuf {
+    let p = Path::new(v);
+    if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        conf.parent().unwrap_or(Path::new(".")).join(p)
+    }
+}
+
+fn opt_path(conf: &Path, v: &str) -> Option<PathBuf> {
+    (!v.is_empty()).then(|| resolve_path(conf, v))
+}
+
+/// The engine URL's host and port: only http://HOST:PORT (the engine listens on plain HTTP,
+/// on this machine).
+fn engine_addr(url: &str) -> Result<(String, u16), String> {
+    let uri: hyper::Uri = url.parse().map_err(|_| format!("[engine] url = {url:?} is not a URL"))?;
+    if uri.scheme_str() != Some("http") || uri.path_and_query().is_some_and(|p| p.as_str() != "/") {
+        return Err(format!("[engine] url = {url:?}: expected http://HOST:PORT"));
+    }
+    let host = uri.host().ok_or_else(|| format!("[engine] url = {url:?} has no host"))?;
+    let host = host.trim_start_matches('[').trim_end_matches(']').to_string();
+    let port = uri.port_u16().ok_or_else(|| format!("[engine] url = {url:?} has no port"))?;
+    Ok((host, port))
+}
+
+pub fn load(path: &Path) -> Result<Config, String> {
+    let text = std::fs::read_to_string(path).map_err(|e| format!("{}: cannot read: {e}", path.display()))?;
+    load_text(path, &text)
+}
+
+pub fn load_text(path: &Path, text: &str) -> Result<Config, String> {
+    let ps = path.display().to_string();
+    let f: File = toml::from_str(text).map_err(|e| format!("{ps}: {}", e.message()))?;
+    let listen: SocketAddr = f.listen.parse().map_err(|_| format!("{ps}: listen = {:?}: expected address:port", f.listen))?;
+    for (k, v, lo, hi) in [
+        ("max-body-mib", f.max_body_mib, 1, 4096),
+        ("max-connections", f.max_connections, 1, 1_000_000),
+        ("client-header-timeout-s", f.client_header_timeout_s, 1, 3600),
+        ("hold-timeout-s", f.hold_timeout_s, 0, 86400),
+        ("retry-after-s", f.retry_after_s, 1, 3600),
+        ("engine.start-timeout-s", f.engine.start_timeout_s, 1, 86400),
+        ("engine.stop-timeout-s", f.engine.stop_timeout_s, 1, 3600),
+        ("engine.health-poll-ms", f.engine.health_poll_ms, 10, 10000),
+        ("engine.restart-backoff-s", f.engine.restart_backoff_s, 0, 3600),
+        ("mcp.max-jobs", f.mcp.max_jobs, 1, 1024),
+        ("mcp.wait-seconds", f.mcp.wait_seconds, 0, 3600),
+    ] {
+        if v < lo || v > hi {
+            return Err(format!("{ps}: {k} = {v}: must be in [{lo}, {hi}]"));
+        }
+    }
+    let (engine_host, engine_port) = engine_addr(&f.engine.url).map_err(|e| format!("{ps}: {e}"))?;
+    if f.engine.supervise && (f.engine.binary.is_empty() || f.engine.config.is_empty()) {
+        return Err(format!("{ps}: [engine] supervise = true needs binary and config"));
+    }
+    let mut models = Vec::new();
+    for (name, v) in f.models {
+        let spec: ModelSpec = v.try_into().map_err(|e: toml::de::Error| format!("{ps}: [models.{name}]: {}", e.message()))?;
+        models.push((name, spec));
+    }
+    for (name, s) in &models {
+        if !s.high_quality.is_empty() {
+            if s.high_quality == *name {
+                return Err(format!("{ps}: [models.{name}] high-quality names {name} itself"));
+            }
+            if models.iter().any(|(n, x)| *n == s.high_quality && !x.high_quality.is_empty()) {
+                return Err(format!("{ps}: [models.{name}] high-quality = {}, which has one of its own (one step only)", s.high_quality));
+            }
+        }
+    }
+    let origin = f.mcp.public_url.trim_end_matches('/');
+    if !origin.is_empty() {
+        let uri: hyper::Uri = origin.parse().map_err(|_| format!("{ps}: [mcp] public-url must be an http(s) origin"))?;
+        if !matches!(uri.scheme_str(), Some("http" | "https"))
+            || uri.authority().is_none_or(|a| a.as_str().contains('@'))
+            || uri.path_and_query().is_some_and(|pq| pq.as_str() != "/")
+        {
+            return Err(format!("{ps}: [mcp] public-url must be an http(s) origin without credentials, path or query"));
+        }
+    }
+    if f.mcp.enabled && f.mcp.store.is_empty() {
+        return Err(format!("{ps}: [mcp] store must not be empty when MCP is enabled"));
+    }
+    let mut cfg = Config {
+        path: path.to_path_buf(),
+        listen,
+        api_keys: Vec::new(),
+        keys_file: opt_path(path, &f.keys_file),
+        routes_file: opt_path(path, &f.routes_file),
+        model_meta_file: opt_path(path, &f.model_meta_file),
+        max_body_mib: f.max_body_mib,
+        max_connections: f.max_connections,
+        client_header_timeout_s: f.client_header_timeout_s,
+        hold_timeout_s: f.hold_timeout_s,
+        retry_after_s: f.retry_after_s,
+        log_ring_lines: f.log_ring_lines,
+        admin_loopback_only: f.admin_loopback_only,
+        engine_binary: resolve_path(path, &f.engine.binary),
+        engine_config: resolve_path(path, &f.engine.config),
+        engine_host,
+        engine_port,
+        engine: f.engine,
+        mcp_store: resolve_path(path, &f.mcp.store),
+        mcp: f.mcp,
+        models,
+        routes: Vec::new(),
+        loras: None,
+        warnings: Vec::new(),
+    };
+    if let Some(p) = opt_path(path, &f.lora_profiles) {
+        cfg.loras = Some(crate::loras::load(&p, opt_path(path, &f.lora_dir).as_deref())?);
+    } else if !f.lora_dir.is_empty() {
+        return Err(format!("{ps}: lora-dir is set but lora-profiles is not"));
+    }
+    for (name, s) in &cfg.models {
+        if s.lora_profile.is_empty() {
+            continue;
+        }
+        let cat = cfg.loras.as_ref().ok_or_else(|| format!("{ps}: [models.{name}] lora-profile needs lora-profiles"))?;
+        cat.loras_of(cfg.lora_section(name), &s.lora_profile).map_err(|e| format!("{ps}: [models.{name}] lora-profile: {e}"))?;
+    }
+    if let Some(p) = cfg.routes_file.clone() {
+        let (routes, warnings) = crate::routes::load(&cfg, &p)?;
+        cfg.routes = routes;
+        cfg.warnings.extend(warnings);
+    }
+    if let Some(p) = &cfg.keys_file {
+        let t = std::fs::read_to_string(p).map_err(|e| format!("keys-file {}: {e}", p.display()))?;
+        cfg.api_keys = t.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')).map(String::from).collect();
+        if cfg.api_keys.is_empty() {
+            return Err(format!("keys-file {}: no key in it (leave keys-file empty for no keys)", p.display()));
+        }
+    }
+    Ok(cfg)
+}
+
+/// `--print-config`: the settings as resolved, keys counted, never shown.
+pub fn print_config(cfg: &Config) -> String {
+    let mut s = String::new();
+    let mut line = |k: &str, v: String| s += &format!("{k:<30} {v}\n");
+    line("config", cfg.path.display().to_string());
+    line("listen", cfg.listen.to_string());
+    line(
+        "keys-file",
+        cfg.keys_file.as_ref().map(|p| format!("{} ({} keys)", p.display(), cfg.api_keys.len())).unwrap_or_else(|| "(none: open)".into()),
+    );
+    line("routes-file", cfg.routes_file.as_ref().map(|p| p.display().to_string()).unwrap_or_default());
+    line(
+        "lora-profiles",
+        cfg.loras.as_ref().map(|c| format!("{} ({} sections)", c.path.display(), c.sections.len())).unwrap_or_default(),
+    );
+    line("engine.supervise", cfg.engine.supervise.to_string());
+    line("engine.binary", cfg.engine_binary.display().to_string());
+    line("engine.config", cfg.engine_config.display().to_string());
+    line("engine.url", format!("http://{}:{}", cfg.engine_host, cfg.engine_port));
+    line("engine.api-key-env", cfg.engine.api_key_env.clone());
+    line("hold-timeout-s", cfg.hold_timeout_s.to_string());
+    line("mcp.enabled", cfg.mcp.enabled.to_string());
+    line("mcp.store", cfg.mcp_store.display().to_string());
+    for (name, m) in &cfg.models {
+        line(&format!("model {name}"), format!("{m:?}"));
+    }
+    for (id, r) in &cfg.routes {
+        let what = if r.params.is_empty() { "(alias)".to_string() } else { Value::Object(r.params.clone()).to_string() };
+        line(&format!("route {id}"), format!("{} {what}", r.model));
+    }
+    s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn conf(text: &str) -> Result<Config, String> {
+        load_text(Path::new("/tmp/gateway.toml"), text)
+    }
+
+    #[test]
+    fn config_defaults_and_the_engine_address() {
+        let c = conf("listen = \"127.0.0.1:9000\"\n[engine]\nsupervise = false\nurl = \"http://127.0.0.1:8123\"\n").unwrap();
+        assert_eq!(c.listen.port(), 9000);
+        assert_eq!((c.engine_host.as_str(), c.engine_port), ("127.0.0.1", 8123));
+        assert_eq!(c.hold_timeout_s, 300);
+        assert!(c.model("anything").listed);
+        assert!(c.mcp.enabled);
+        assert_eq!(c.mcp_store, PathBuf::from("/tmp/../runtime/mcp"));
+    }
+
+    #[test]
+    fn config_refuses_unknown_keys_bad_values_and_half_an_engine() {
+        let sup = "[engine]\nsupervise = false\n";
+        assert!(conf(&format!("lisen = \"x\"\n{sup}")).unwrap_err().contains("unknown field"));
+        assert!(conf(&format!("listen = \"nowhere\"\n{sup}")).unwrap_err().contains("address:port"));
+        assert!(conf(&format!("max-body-mib = 0\n{sup}")).unwrap_err().contains("[1, 4096]"));
+        assert!(conf("[engine]\nbinary = \"x\"\n").unwrap_err().contains("needs binary and config"));
+        assert!(conf("[engine]\nsupervise = false\nurl = \"https://x:1\"\n").unwrap_err().contains("http://HOST:PORT"));
+        assert!(conf("[engine]\nsupervise = false\nurl = \"http://x:1/v1\"\n").unwrap_err().contains("http://HOST:PORT"));
+        assert!(conf(&format!("{sup}[models.a]\nlistd = false\n")).unwrap_err().contains("unknown field"));
+        assert!(conf(&format!("{sup}[models.a]\nhigh-quality = \"a\"\n")).unwrap_err().contains("itself"));
+        assert!(conf(&format!("{sup}[models.a]\nhigh-quality = \"b\"\n[models.b]\nhigh-quality = \"c\"\n")).unwrap_err().contains("one step"));
+        assert!(conf(&format!("{sup}[mcp]\npublic-url = \"http://u@h\"\n")).unwrap_err().contains("origin"));
+        assert!(conf(&format!("lora-dir = \"x\"\n{sup}")).unwrap_err().contains("lora-profiles"));
+    }
+
+    #[test]
+    fn config_keys_file_is_counted_never_printed() {
+        let d = std::env::temp_dir().join(format!("gw-conf-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("keys"), "# keys\nk1\n\n k2 \n").unwrap();
+        let c = load_text(&d.join("gateway.toml"), "keys-file = \"keys\"\n[engine]\nsupervise = false\n").unwrap();
+        assert_eq!(c.api_keys, ["k1", "k2"]);
+        let p = print_config(&c);
+        assert!(p.contains("(2 keys)") && !p.contains("k1"), "{p}");
+        std::fs::write(d.join("keys"), "# none\n").unwrap();
+        assert!(load_text(&d.join("gateway.toml"), "keys-file = \"keys\"\n[engine]\nsupervise = false\n").unwrap_err().contains("no key"));
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// The checked-in conf/gateway.toml loads (the keys file is not in the tree; only its absence
+    /// may fail).
+    #[test]
+    fn config_the_checked_in_gateway_toml_loads() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../conf/gateway.toml");
+        if let Err(e) = load(Path::new(path)) {
+            assert!(e.contains("keys-file"), "{e}");
+        }
+    }
+}

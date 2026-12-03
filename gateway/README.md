@@ -1,0 +1,147 @@
+# radman-gateway
+
+The process clients talk to. It sits in front of one upstream Radiance engine (`radiance --config
+conf/radiance.yaml`) and adds what the engine does not have: API keys, the `routes.toml` IDs, LoRA
+profiles, `/v1/models` names and capabilities, MCP, LiteLLM discovery, logs and metrics. It
+supervises the engine: it starts it, restarts it when it exits, stops it with SIGTERM, and holds
+requests while the engine does not answer `/health`.
+
+The gateway reaches the engine only through its public HTTP routes (the OpenAI routes, `/health`,
+`/v1/models`) and `/admin/fleet`. It has no view of models, memory or GPUs beyond what those return.
+
+It was made from radiance-manager (`/path/to/radiance/manager`), with the per-model workers, the
+memory arbitration, the KV saves and the worker protocol taken out.
+
+## Layout
+
+    gateway/
+      Cargo.toml, Cargo.lock      workspace: this crate and mcp/
+      src/main.rs                 arguments, signals (HUP reload, TERM/INT stop)
+      src/config.rs               gateway.toml
+      src/engine.rs               the engine process: start, health, restart, stop, the request hold
+      src/gateway.rs              shared state, reload
+      src/server.rs               listener, auth, gateway routes, request rewriting, the proxy
+      src/routing.rs              route resolution, presets, multipart editing, refused paths
+      src/routes.rs               routes.toml
+      src/loras.rs                lora.conf and the profile expansion
+      src/listing.rs              /v1/models
+      src/litellm.rs              LiteLLM /model/info and MCP REST
+      src/mcp.rs                  /mcp, hosted in process (the mcp/ crate does the protocol)
+      src/metrics.rs, logs.rs     /metrics, the log ring and /logs
+      src/bin/fake_engine.rs      a stand-in engine for the tests (no GPU)
+      tests/router_ported.rs      end-to-end tests against the fake engine
+      mcp/                        the MCP image tools (copied from /path/to/radiance/mcp)
+
+Its settings are in `conf/`: `gateway.toml`, `routes.toml`, `lora.conf`. API keys are in
+`runtime/api-keys`, one per line, never in git.
+
+## Build and test
+
+    cd gateway
+    CARGO_TARGET_DIR=../build/gateway-target ~/.cargo/bin/cargo build --release --locked
+    CARGO_TARGET_DIR=../build/gateway-target ~/.cargo/bin/cargo test --workspace --locked
+
+The tests start the gateway and the fake engine on loopback ports between 23000 and 31000.
+
+## Running
+
+    radman-gateway [--config conf/gateway.toml] [--check] [--print-config]
+
+`--check` loads every file the settings name and says whether the engine binary and its YAML exist.
+`--print-config` prints the resolved settings and counts the keys without showing them.
+
+With `[engine] supervise = true` the gateway runs `BINARY --config CONFIG` (and `RADIANCE_HOME`
+when `radiance-home` is set) as its child. The engine must listen on `[engine] url`, which must be
+loopback. With `supervise = false` someone else runs the engine and the gateway only follows its
+`/health`.
+
+## Routes
+
+Public (with a key, unless `keys-file` is empty):
+
+- Every OpenAI route the engine serves, proxied. A POST with a JSON body or a multipart form that
+  names a `model` is rewritten first (below). Streaming replies pass through as they arrive; a
+  client that disconnects closes the engine's connection, which cancels the request there.
+- `GET /v1/models`, `/v1/models/{id}`: the gateway's listing (below).
+- `GET /model/info`, `/v1/model/info`, `/v1/mcp/server`, `/mcp-rest/tools/*`: LiteLLM.
+- `/mcp`: MCP over HTTP (its own Origin check against `[mcp] public-url`).
+- `GET /running` (the loaded models, from `/admin/fleet`), `/manager/status`, `/metrics`, `/logs`,
+  `/logs/stream[/SOURCE]`.
+- `/upstream/{anything}/{path}`: `path` to the engine, unchanged.
+- `/health`: the gateway's own, always `OK`.
+
+Refused with 403 in every spelling (encoded, doubled slashes, dot segments, any case): `/admin/*`,
+`/diagnostics`, `/reset_prefix_cache`, `/sessions`, `/load_lora_adapter`, `/unload_lora_adapter`,
+with or without `/v1`. Through the gateway every caller would reach the engine as its operator.
+
+Loopback only, no key: `POST /manager/reload` (gateway.toml, routes, LoRA profiles; then SIGHUP to
+the engine, which re-reads its YAML), `/manager/restart`, `/manager/stop` (holds the engine down),
+`/manager/start`.
+
+## Request rewriting
+
+1. The ID: a route of `routes.toml` applies its `set` and `defaults` and names its model; any
+   other ID goes to the engine as it is. The reply carries `x-radiance-model`.
+2. The LoRA profile (image routes): `lora_profile` from the request or the route becomes `loras`.
+3. On `/v1/images/*`, the old `steps` is renamed `num_inference_steps`.
+
+The MCP tools' quality "high" sends the call to the model's `high-quality` model (krea2 to
+krea2-hq), keeping the route's fields. An HTTP body's `quality` is passed on unchanged.
+
+## LoRA profiles
+
+`lora.conf` keeps the old format. `[krea2]` names the LoRA files, `[krea2:PROFILE]` lists strengths.
+The engine finds a LoRA by name in its `lora-dir`, as the file's path under that directory without
+`.safetensors`. So the gateway turns
+
+    [krea2]
+    aster = example-style-a.safetensors
+    [krea2:aster]
+    realism = 1.0
+    aster = 0.8
+
+and `{"model": "krea2", "lora_profile": "aster"}` into
+
+    {"model": "krea2", "loras": [{"name": "example_style_v1", "weight": 1.0},
+                                 {"name": "example-style-a", "weight": 0.8}]}
+
+In a multipart form, `loras` is a field holding that array as JSON text, which the engine reads the
+same way. The rules, as the old engine had them:
+
+- A request naming `loras`, `lora` or a `<lora:...>` prompt tag gets no profile. Naming a profile as
+  well is a 400.
+- A request naming neither gets its model's `lora-profile` (gateway.toml). An empty profile sends
+  no `loras`.
+- A route's `defaults = { lora_profile = ... }` gives way to explicit LoRAs. A `set` profile does not.
+- `lora-section` lets a model use another model's section (krea2-hq uses krea2's).
+- `lora-dir` must be the engine's `lora-dir`. Every file must be inside it, and names must pass the
+  engine's name check. Limits are the engine's: at most 16 LoRAs, strengths within [-16, 16].
+
+## /v1/models
+
+The engine's cards, in its order, refreshed on each request while the engine is ready. Before the
+engine has ever answered, the list is the `[models.*]` names of gateway.toml. On each card:
+
+- `name`, `description` and `capabilities {in, out}` (plus `architecture`) come from gateway.toml.
+- `state` is the engine's (cold, loading, resident, parked, ...).
+- `context_length` is the engine's `max_model_len`. The engine reports it only while the model is
+  loaded, so the last value seen is kept in `model-meta-file`.
+- The engine's `root` (a local path) is left out.
+- `listed = false` models are hidden.
+
+The routes follow, each listed while the engine serves its model. They carry `parent`, and the
+model's capabilities.
+
+## TODO
+
+- The Krea 2 Lab (`experiments.rs`, `experiment_assets.rs` of the manager) is not ported.
+- krea2-edit (`mode = "identity_edit"`) and krea2-dual (`sampler = "euler_dpmpp_2m"`) need radium's
+  krea2 modes as an engine plugin (docs/PLAN.md, L2). Upstream refuses both, so the two routes are
+  unlisted. The MCP crate's `variations`, `stages` and `reference_position` have the same problem.
+- `example-text-adapter` sends `radiance-swift:example-text-adapter`. That adapter name must match
+  radiance.yaml's `lora:` entry for radiance-swift, which does not exist yet.
+- `/unload` and `/api/models/unload` are gone. They would need the engine's
+  `/admin/models/{name}/unload`, which the gateway does not use.
+- WebSocket upgrades are not proxied.
+- Per-model queue limits and 429s are the engine's now. The gateway has only `max-connections` and
+  the hold.
