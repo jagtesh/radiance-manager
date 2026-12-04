@@ -1,0 +1,822 @@
+From 0f2c5b681b62ad84ec1459162bdfa155fced27ac Mon Sep 17 00:00:00 2001
+From: Jagtesh Chadha <27375+jagtesh@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 03:00:11 +0000
+Subject: [PATCH 24/24] lora: krea2_lokr_mx, a full-factor LoKr through its
+ site's MXFP4 GEMM (--lora-fast)
+
+The exact LoKr path runs B shrinks a module on the LoRA rows: krea2's default stack denoises in
+15.5 s at 768x768 against 2.9 s without it. With --lora-fast on (off by default), a module whose
+site is gemm_nt_q at mxfp4a8 over an e4m3 activation scaled per (row, group), with E whole groups,
+E % 64 == 0 and C % 16 == 0, instead runs:
+
+- U = the site's own MXFP4 GEMM declared again (Builder::decl_op_detached: its weight operands are
+  buffers named at issue) with N = C, K = E and M = B rows, over the activation's codes and scales
+  viewed as [B rows, E], into a bf16 scratch (Program::lokr_z), in chunks of 1024 rows;
+- W2 encoded to OCP-MXFP4 when the stack loads (lora/mxfp4.cpp, from radium) and laid out by that
+  GEMM's relayout hook, one module a worker;
+- the same lokr_mix, reading U as bf16.
+
+Any other site keeps the exact path (krea2: 36 of 288 sites, the bf16 refiner blocks and the
+1728-wide text-fusion down projections). W2 loses MXFP4's rounding, so this is not exact: the
+default stack lands 34.7 dB from the exact picture (radium's own fast path, which also runs its
+LoRAs through fp8, lands 33.6 dB). Default stack 768x768 8 steps: denoise 5.50 s against the
+exact 15.5 s and radium's fast 5.13 s.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Radman: carry
+---
+ core/build/rad_build.h     |   5 +
+ core/build/rad_builder.cpp |   9 ++
+ core/config.cpp            |  13 ++
+ core/engine_lora.cpp       |  12 +-
+ core/lora/config.h         |   5 +
+ core/lora/lokr.cpp         | 270 ++++++++++++++++++++++++++++++++++---
+ core/lora/mxfp4.cpp        | 102 ++++++++++++++
+ core/lora/mxfp4.h          |  21 +++
+ core/rad_core.h            |  22 ++-
+ core/runtime/ctx.h         |   2 +
+ core/runtime/issue.cpp     |  66 +++++++++
+ tests/config_test.cpp      |   1 +
+ 12 files changed, 505 insertions(+), 23 deletions(-)
+ create mode 100644 core/lora/mxfp4.cpp
+ create mode 100644 core/lora/mxfp4.h
+
+diff --git a/core/build/rad_build.h b/core/build/rad_build.h
+index 3b75a939..c4408a40 100644
+--- a/core/build/rad_build.h
++++ b/core/build/rad_build.h
+@@ -118,6 +118,10 @@ public:
+     int         bind_layer_kv(int layer, rad_kvgroup g);
+     rad_op      decl_op      (const char* op, const RadParam* p, int n_p,
+                               const rad_weight* w, int n_w);
++    /* decl_op without the schema's weights: an op whose weight operands the core passes as
++     * buffers at issue (a full LoKr's W2 through its site's GEMM, core/lora/lokr.cpp). Core
++     * only. */
++    rad_op      decl_op_detached(const char* op, const RadParam* p, int n_p);
+     int         op_resolved  (rad_op h) const;
+     int         op_declared  (const char* op) const;
+     int         decl_name_map(const RadNameMap* m);
+@@ -225,6 +229,7 @@ private:
+     std::vector<std::string> errors_;
+     int  status_ = RAD_OK;
+     bool finished_ = false;
++    bool detached_ = false;   /* decl_op_detached is declaring */
+ 
+     std::string scope_;
+ 
+diff --git a/core/build/rad_builder.cpp b/core/build/rad_builder.cpp
+index dd44ab3c..d2fddee0 100644
+--- a/core/build/rad_builder.cpp
++++ b/core/build/rad_builder.cpp
+@@ -693,6 +693,8 @@ rad_op Builder::decl_op(const char* opname, const RadParam* p, int n_p,
+             per_tab = rest / n_tab;
+             tab_extra = rest % n_tab;
+         }
++    } else if (detached_) {
++        /* Its weight operands are buffers the core names at issue. */
+     } else if (n_w < w_req || n_w > w_max) {
+         err(RAD_E_SCHEMA, "op '%s': %d weight operands declared, but the schema has %d (%d "
+                           "required) among its %d operands", opname, n_w, w_max, w_req,
+@@ -836,6 +838,13 @@ int Builder::op_declared(const char* op) const {
+     return op && reg_.schema(op) ? 1 : 0;
+ }
+ 
++rad_op Builder::decl_op_detached(const char* opname, const RadParam* p, int n_p) {
++    detached_ = true;
++    const rad_op h = decl_op(opname, p, n_p, nullptr, 0);
++    detached_ = false;
++    return h;
++}
++
+ int Builder::op_resolved(rad_op h) const {
+     if (h == 0 || h >= prog_.ops.size()) return 0;
+     const OpInfo& o = prog_.ops[h];
+diff --git a/core/config.cpp b/core/config.cpp
+index 432f132a..585418cc 100644
+--- a/core/config.cpp
++++ b/core/config.cpp
+@@ -166,6 +166,10 @@ static const Flag g_flags[] = {
+     { "--max-lora-rank",      "R",      "the rank each slot is sized for (default 16 for a text\n"
+     "                                    model, 64 for a generator); a text model's larger adapter is\n"
+     "                                    refused, a generator's larger combination truncated"},
++    { "--lora-fast",          "MODE",   "off (default) | on -- a generator's full-factor LoKr runs\n"
++    "                                    through its site's MXFP4 GEMM (krea2_lokr_mx) where it fits:\n"
++    "                                    ~3x faster at Krea2's shapes, W2 rounded to MXFP4. Off is\n"
++    "                                    the exact path"},
+     { "--lora-target-modules", "LIST",  "comma-separated HF module leaf names adapters may\n"
+     "                                    target (q_proj,k_proj,...). Default: what the --lora\n"
+     "                                    adapters target. Needed with --max-loras and no --lora"},
+@@ -915,6 +919,14 @@ int config_parse(int argc, char** argv, Config* c) {
+         else if (S("--lora-dir"))              { if (!(v = need(i))) return RAD_E_INVAL; c->lora.dir = v; }
+         else if (S("--max-loras"))             { if (!num(0, 64, &c->lora.max_loras)) return RAD_E_INVAL; }
+         else if (S("--max-lora-rank"))         { if (!num(1, 512, &c->lora.max_rank)) return RAD_E_INVAL; }
++        else if (S("--lora-fast")) {
++            if (!(v = need(i))) return RAD_E_INVAL;
++            if (std::strcmp(v, "on") && std::strcmp(v, "off")) {
++                RAD_ERR("--lora-fast takes on or off, not '%s'", v);
++                return RAD_E_INVAL;
++            }
++            c->lora.fast = !std::strcmp(v, "on");
++        }
+         else if (S("--lora-target-modules")) {
+             /* Module leaf names, as PEFT's target_modules lists them: a dotted path or a pattern
+              * would match no leaf and target nothing without a word. */
+@@ -1916,6 +1928,7 @@ const ShowRow kShow[] = {
+           return c.lora.enabled() ? num(c.lora.slots()) : std::string("0 (off)"); } },
+     { "--max-lora-rank",      [](const Config& c) {
+           return c.lora.max_rank > 0 ? num(c.lora.max_rank) : std::string("auto (16 text, 64 generator)"); } },
++    { "--lora-fast",          [](const Config& c) { return std::string(c.lora.fast ? "on" : "off"); } },
+     { "--lora-target-modules", [](const Config& c) {
+           std::string o;
+           for (const std::string& t : c.lora.targets) o += (o.empty() ? "" : ",") + t;
+diff --git a/core/engine_lora.cpp b/core/engine_lora.cpp
+index 2289dc36..134d4627 100644
+--- a/core/engine_lora.cpp
++++ b/core/engine_lora.cpp
+@@ -778,8 +778,11 @@ int Engine::gen_lora_request(const std::vector<LoraUse>& uses_in, int32_t* slot,
+         rad_stream_destroy(st);
+         if (rc < 0) return rc;
+     }
+-    int64_t lokr_sites = 0;
+-    for (const LokrPool& lp : ranks_[0]->program.lokr_pools) lokr_sites += lp.active[(size_t)sl] != 0;
++    int64_t lokr_sites = 0, lokr_mx = 0;
++    for (const LokrPool& lp : ranks_[0]->program.lokr_pools) {
++        lokr_sites += lp.active[(size_t)sl] != 0;
++        lokr_mx += lp.active[(size_t)sl] != 0 && lp.mx;
++    }
+     const double ms_lokr =
+         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_lokr).count();
+     lora_table_.publish(sl, key, "");
+@@ -799,8 +802,9 @@ int Engine::gen_lora_request(const std::vector<LoraUse>& uses_in, int32_t* slot,
+     RAD_INFO("lora: slot %d <- %s: %lld modules (%lld exact) in %.0f ms%s%s", sl, key.c_str(),
+              (long long)rep.modules, (long long)rep.exact, ms, n.empty() ? "" : "; ", n.c_str());
+     if (lokr_sites > 0)
+-        RAD_INFO("lokr: slot %d: %lld full-factor modules at %lld sites, factored and exact (%.0f ms of the above)",
+-                 sl, (long long)n_full_lokr, (long long)lokr_sites, ms_lokr);
++        RAD_INFO("lokr: slot %d: %lld full-factor modules at %lld sites, factored: %lld exact, %lld through "
++                 "krea2_lokr_mx (%.0f ms of the above)", sl, (long long)n_full_lokr, (long long)lokr_sites,
++                 (long long)(lokr_sites - lokr_mx), (long long)lokr_mx, ms_lokr);
+     if (note) *note = n;
+     if (lora_table_.acquire(key, slot, &uid, hold) != RAD_OK) {
+         *err = "the combination's slot was taken back before the request could hold it; retry";
+diff --git a/core/lora/config.h b/core/lora/config.h
+index bf081209..93076c72 100644
+--- a/core/lora/config.h
++++ b/core/lora/config.h
+@@ -28,6 +28,11 @@ struct LoraConfig {
+      * default, kDefaultRank for a text model and kDefaultGenRank for a generator, whose adapter
+      * files run to rank 32 and are stacked. */
+     int max_rank = 0;
++    /* --lora-fast (off by default): a generator's full-factor LoKr takes krea2_lokr_mx where a
++     * site fits it (core/lora/lokr.h): W2 encoded to OCP-MXFP4 and run through the site's own
++     * MXFP4 GEMM. Faster, and not exact: W2 loses MXFP4's rounding. Off, or a site that does not
++     * fit, runs the exact path. */
++    bool fast = false;
+     static constexpr int kDefaultRank = 16, kDefaultGenRank = 64;
+     int rank(bool generator) const {
+         return max_rank > 0 ? max_rank : generator ? kDefaultGenRank : kDefaultRank;
+diff --git a/core/lora/lokr.cpp b/core/lora/lokr.cpp
+index 5f661c88..23cda5fc 100644
+--- a/core/lora/lokr.cpp
++++ b/core/lora/lokr.cpp
+@@ -1,15 +1,19 @@
+ /* lora/lokr.cpp -- see lokr.h. */
+ #include "lora/lokr.h"
++#include "lora/mxfp4.h"
+ #include "build/rad_build.h"
+ #include "rad_device.h"
+ #include "rad_internal.h"
+ #include "rad_plugin.h"
+ 
+ #include <algorithm>
++#include <atomic>
++#include <cstring>
+ #include <filesystem>
+ #include <map>
+ #include <numeric>
+ #include <set>
++#include <thread>
+ 
+ namespace rad::lora {
+ namespace {
+@@ -66,6 +70,173 @@ void rotated_w2(const LokrPool& lp, const StTensor& w2, std::vector<uint16_t>* o
+     for (size_t i = 0; i < w.size(); ++i) (*out)[i] = rad_f32_to_bf16(w[i]);
+ }
+ 
++/* krea2_lokr_mx: the rows its GEMM runs a launch at (U is [B kMxRows, C] bf16 a lane). 1024 base
++ * rows are 4096 GEMM rows at Krea2's B = 4, past the tiled row's knee. */
++constexpr int64_t kMxRows = 1024;
++
++int opd_index(const OpInfo& o, const char* name) {
++    if (!o.schema || !o.schema->operands) return -1;
++    for (int k = 0; k < o.schema->n_operands; ++k)
++        if (o.schema->operands[k].name && std::strcmp(o.schema->operands[k].name, name) == 0) return k;
++    return -1;
++}
++
++/* The resolved row of each band of `op` (device, else host): what the planes are laid out for. */
++std::vector<const Resolved*> resolved_rows(const Program& P, uint32_t op) {
++    std::vector<const Resolved*> v;
++    if (op == 0 || op >= P.ops.size()) return v;
++    for (const Band& bd : P.ops[op].bands) {
++        const Resolved& r = bd.dom[RAD_DOMAIN_DEVICE] ? bd.dom[RAD_DOMAIN_DEVICE] : bd.dom[RAD_DOMAIN_HOST];
++        if (r) v.push_back(&r);
++    }
++    return v;
++}
++
++/* W2 [C, E] in place of the base weight's selected planes: the codes [C, E], the E8M0 exponents
++ * [C, E / 32]. */
++bool mx_planes(const WeightInfo& w, int64_t C, int64_t E, RadTensor* pt) {
++    weight_planes(w, pt);
++    for (int k = 0; k < w.n_sel; ++k) {
++        const uint32_t dt = pt[k].dtype;
++        if (dt == RAD_FP4E2M1) pt[k].shape[1] = E;
++        else if (dt == RAD_E8M0) pt[k].shape[1] = E / 32;
++        else return false;
++        pt[k].shape[0] = C;
++        pt[k].stride[0] = pt[k].shape[1];
++    }
++    return w.n_sel > 0;
++}
++
++/* krea2_lokr_mx: does this module at this site fit? If so its GEMM (the site's own MXFP4 GEMM
++ * declared again with N = C, K = E and M = B rows, over the activation's codes and scales viewed as
++ * [B rows, E]) and its planes are declared and `lp` says so; otherwise `why` says what does not
++ * fit and nothing is declared.
++ *
++ * TUNED FOR KREA2: a 4 x 4 W1 (so U is a quarter of the base GEMM's work), e4m3 activations scaled
++ * per (row, 128) whose groups E divides, MXFP4 trunk GEMMs whose activation buffer is exactly
++ * [rows, K]. A module that does not fit takes the exact path. */
++bool declare_mx(Builder& b, const LoraConfig& cfg, const Site& s, LokrPool* lp, std::string* why) {
++    Program& P = b.program();
++    auto no = [&](const std::string& w) { *why = w; return false; };
++    if (!cfg.fast) return no("--lora-fast is off");
++    if (P.ctx.world_size != 1) return no("the model is split over ranks");
++    if (lp->G != 1) return no("W2's width does not tile its weight's rotation block");
++    if (s.gemm == 0 || s.gemm >= P.ops.size() || !b.op_resolved(s.gemm)) return no("its GEMM did not resolve");
++    const OpInfo& g = P.ops[s.gemm];
++    const char* dt = g.base.get_s("dtype");
++    long long pv = 0;
++    if (g.op != "gemm_nt_q" || !dt || std::strcmp(dt, "mxfp4a8") || g.ranged_key != "M")
++        return no("its GEMM is not gemm_nt_q at mxfp4a8");
++    if (g.base.get_i("pb1", &pv) || g.base.get_i("pb2", &pv)) return no("its MXFP4 weight is rotated");
++    const int ob = opd_index(g, "b"), obs = opd_index(g, "b_scale"), obr = opd_index(g, "b_ref");
++    if (opd_index(g, "a") < 0 || opd_index(g, "a_scale") < 0 || ob < 0 || obs < 0 || obr < 0 || opd_index(g, "y") < 0)
++        return no("its GEMM's schema lacks an operand");
++    rad_weight w[3] = { 0, 0, 0 };
++    for (size_t i = 0; i < g.weights.size() && i < g.weight_opd.size(); ++i) {
++        if (g.weight_opd[i] == ob) w[0] = g.weights[i];
++        else if (g.weight_opd[i] == obs) w[1] = g.weights[i];
++        else if (g.weight_opd[i] == obr) w[2] = g.weights[i];
++    }
++    if (!w[0] || !w[1] || !w[2]) return no("its weight has no b / b_scale / b_ref");
++    const std::vector<rad_buf> reads = b.op_read_set(s.gemm), writes = b.op_write_set(s.gemm);
++    if (reads.empty() || writes.empty()) return no("its GEMM declared no read or write set");
++    const RadBufDecl& ad = P.buffers[reads[0]].decl;
++    const RadBufDecl& yd = P.buffers[writes[0]].decl;
++    if (ad.dtype != RAD_F8E4M3 || yd.dtype != RAD_BF16) return no("not an e4m3 activation and a bf16 output");
++    const int64_t K = lp->B * lp->E;
++    /* The reshape views the activation's rows as B rows of E each: the buffer must be [rows, K]. */
++    if (ad.rank < 2 || ad.shape[ad.rank - 1] != K) return no("its activation is not a [rows, K] buffer");
++    const RadBufDecl* sd = nullptr;
++    for (size_t i = 1; i < reads.size(); ++i)
++        if (P.buffers[reads[i]].decl.dtype == RAD_F32) {
++            if (sd) return no("its activation has more than one scale stream");
++            sd = &P.buffers[reads[i]].decl;
++        }
++    if (!sd || sd->rank < 2 || sd->shape[sd->rank - 1] <= 1 || K % sd->shape[sd->rank - 1])
++        return no("its activation is not scaled per (row, group)");
++    const int64_t grid = K / sd->shape[sd->rank - 1];
++    if (lp->E % grid) return no("W2's width is not a whole number of activation scale groups");
++    if (lp->E % 64 || lp->C % 16) return no("W2's shape is not one the MXFP4 kernels take");
++
++    Geometry gg = g.base;
++    gg.set_i("N", lp->C);
++    gg.set_i("K", lp->E);
++    std::vector<RadParam> gp;
++    for (int i = 0; i < gg.n_params(); ++i) {
++        const RadParam& q = gg.params()[i];
++        if (!std::strcmp(q.key, "split_n") || !std::strcmp(q.key, "w_rb") || !std::strcmp(q.key, "M")) continue;
++        gp.push_back(q);
++    }
++    const int64_t rows = std::max<int64_t>(1, P.lokr_z_rows);
++    gp.push_back(RAD_RANGE("M", lp->B, lp->B * rows));
++    const uint32_t anchor = s.gemm;
++    const rad_op dg = b.decl_op_detached("gemm_nt_q", gp.data(), (int)gp.size());
++    if (!dg || !b.op_resolved(dg))
++        return no("no kernel resolves its MXFP4 GEMM at N " + std::to_string(lp->C) + ", K " + std::to_string(lp->E));
++    P.ops[dg].anchor = (int32_t)anchor;
++    const std::vector<const Resolved*> rs = resolved_rows(P, dg);
++    if (rs.empty()) return no("its MXFP4 GEMM has no resolved row");
++    /* Every band must store the planes alike: one copy a slot serves them all. */
++    const int opd[3] = { ob, obs, obr };
++    int64_t bytes[3] = { 0, 0, 0 };
++    for (int i = 0; i < 3; ++i) {
++        const WeightInfo& wi = P.weights[w[i]];
++        RadTensor pt[RAD_ENC_MAX_PLANES];
++        if (!wi.enc_known || !mx_planes(wi, lp->C, lp->E, pt)) return no("its weight is not an MXFP4 [N, K] weight");
++        std::string tag;
++        for (const Resolved* r : rs) {
++            const RadKernelInfo* ki = r->row->info;
++            RadLayout L{};
++            if (!ki->layout || !ki->relayout ||
++                ki->layout(r->geom.params(), r->geom.n_params(), opd[i], &wi.enc, wi.sel, pt, wi.n_sel, &L) != RAD_OK)
++                return no(std::string("kernel ") + ki->name + " has no stored form for W2");
++            if (L.align > 256) return no("the stored form wants more than 256-byte alignment");
++            if (tag.empty()) { tag = L.tag ? L.tag : "?"; bytes[i] = L.bytes; }
++            else if (tag != (L.tag ? L.tag : "?") || bytes[i] != L.bytes)
++                return no("its GEMM's bands store W2 differently");
++        }
++    }
++    lp->mx = true;
++    lp->mx_gemm = dg;
++    const int64_t S = (int64_t)lp->active.size();
++    static const char* const part[3] = { "codes", "exp", "ref" };
++    for (int i = 0; i < 3; ++i) {
++        lp->mx_bytes[i] = bytes[i];
++        lp->mx_base[i] = w[i];
++        lp->mx_plane[i] = persist(b, "lokr." + std::to_string(P.lokr_pools.size()) + ".mx." + part[i], RAD_U8,
++                                  { S * lp->mx_stride(i) });
++        if (!lp->mx_plane[i]) return no("cannot declare its MXFP4 planes");
++    }
++    P.lokr_z_width = std::max(P.lokr_z_width, lp->B * lp->C);
++    return true;
++}
++
++/* krea2_lokr_mx: W2 [C, E] encoded to MXFP4 and laid out by its GEMM's relayout hook, into the
++ * three stored planes. */
++int mx_store(const Program& p, const LokrPool& lp, const StTensor& w2t, std::vector<uint8_t> out[3], std::string* err) {
++    std::vector<float> w2((size_t)(lp.C * lp.E));
++    for (size_t i = 0; i < w2.size(); ++i) w2[i] = rad_load_f32(w2t.data, RAD_BF16, (int64_t)i);
++    std::vector<uint8_t> codes((size_t)(lp.C * lp.E / 2)), exps((size_t)(lp.C * (lp.E / 32)));
++    (void)mxfp4_encode(w2.data(), lp.C, lp.E, codes.data(), exps.data());
++    std::vector<float>().swap(w2);
++    const std::vector<const Resolved*> rs = resolved_rows(p, lp.mx_gemm);
++    if (rs.empty()) { *err = "its MXFP4 GEMM has no resolved row"; return RAD_E_STATE; }
++    const Resolved& r = *rs[0];
++    const OpInfo& g = p.ops[lp.mx_gemm];
++    const int opd[3] = { opd_index(g, "b"), opd_index(g, "b_scale"), opd_index(g, "b_ref") };
++    for (int k = 0; k < 3; ++k) {
++        const WeightInfo& wi = p.weights[lp.mx_base[k]];
++        RadTensor pt[RAD_ENC_MAX_PLANES];
++        if (!mx_planes(wi, lp.C, lp.E, pt)) { *err = "its base weight is not MXFP4"; return RAD_E_STATE; }
++        for (int q = 0; q < wi.n_sel; ++q) pt[q].data = pt[q].dtype == RAD_FP4E2M1 ? (void*)codes.data() : (void*)exps.data();
++        out[k].assign((size_t)lp.mx_bytes[k], 0);
++        const int rc = r.row->info->relayout(r.geom.params(), r.geom.n_params(), opd[k], &wi.enc, wi.sel, pt,
++                                             wi.n_sel, out[k].data(), lp.mx_bytes[k]);
++        if (rc != RAD_OK) { *err = fmt("the relayout of W2's plane %d failed: %s", k, rad_strerror(rc)); return rc; }
++    }
++    return RAD_OK;
++}
++
+ /* The (pool, module, summed strength) of every full-factor LoKr module the request names. */
+ struct Copy { size_t pool; const FileModule* module; double strength; };
+ int collect(const Program& p, const std::vector<Strength>& ads, std::map<size_t, Copy>* out, std::string* err) {
+@@ -110,6 +281,11 @@ int declare_full_lokr(Builder& b, const LoraConfig& cfg, const std::vector<Site>
+     p.lokr_t = 0;
+     p.lokr_width = 0;
+     p.lokr_rows = std::min<int64_t>(256, rows);
++    p.lokr_z = 0;
++    p.lokr_z_width = 0;
++    p.lokr_z_rows = std::min<int64_t>(kMxRows, rows);
++    int64_t n_mx = 0;
++    std::map<std::string, int64_t> exact_why;
+     std::set<std::string> paths;
+     for (const auto& v : cfg.adapters)
+         if (std::filesystem::is_regular_file(v.second)) paths.insert(canonical(v.second));
+@@ -163,9 +339,16 @@ int declare_full_lokr(Builder& b, const LoraConfig& cfg, const std::vector<Site>
+                         lp.active.assign((size_t)S, 0);
+                         const std::string stem = "lokr." + std::to_string(p.lokr_pools.size());
+                         lp.w1 = persist(b, stem + ".w1", RAD_F32, { S, A, B });
+-                        lp.w2 = persist(b, stem + ".w2", RAD_BF16, { S, lp.w2_rows(), lp.w2_cols() });
+-                        if (!lp.w1 || !lp.w2) return fail(err, "cannot declare the full LoKr factors of " + m.key);
+-                        p.lokr_width = std::max(p.lokr_width, B * C);
++                        if (!lp.w1) return fail(err, "cannot declare the full LoKr factors of " + m.key);
++                        std::string mx_why;
++                        if (declare_mx(b, cfg, s, &lp, &mx_why)) {
++                            ++n_mx;
++                        } else {
++                            ++exact_why[mx_why];
++                            lp.w2 = persist(b, stem + ".w2", RAD_BF16, { S, lp.w2_rows(), lp.w2_cols() });
++                            if (!lp.w2) return fail(err, "cannot declare the full LoKr factors of " + m.key);
++                            p.lokr_width = std::max(p.lokr_width, B * C);
++                        }
+                         p.lokr_pools.push_back(std::move(lp));
+                         placed = true;
+                     }
+@@ -183,13 +366,26 @@ int declare_full_lokr(Builder& b, const LoraConfig& cfg, const std::vector<Site>
+         return RAD_OK;
+     }
+     if (!p.lokr_pools.empty()) {
+-        int64_t bytes = 0;
+-        for (const auto& lp : p.lokr_pools) bytes += (int64_t)S * (2 * lp.w2_rows() * lp.w2_cols() + 4 * lp.A * lp.B);
+-        RAD_INFO("lokr: %zu full-factor sites from %lld adapter files, W2 bf16 and W1 f32: %s in all",
+-                 p.lokr_pools.size(), (long long)n_files, humanb(bytes).c_str());
++        int64_t exact_bytes = 0, mx_bytes = 0;
++        for (const auto& lp : p.lokr_pools) {
++            if (lp.mx) for (int i = 0; i < 3; ++i) mx_bytes += (int64_t)S * lp.mx_stride(i);
++            else exact_bytes += (int64_t)S * 2 * lp.w2_rows() * lp.w2_cols();
++        }
++        std::string why;
++        for (const auto& [w, n] : exact_why) why += fmt("%s%lld: %s", why.empty() ? "" : "; ", (long long)n, w.c_str());
++        RAD_INFO("lokr: %zu full-factor sites from %lld adapter files: %lld through krea2_lokr_mx (W2 as MXFP4, %s), "
++                 "%lld exact (W2 bf16, %s)%s%s", p.lokr_pools.size(), (long long)n_files, (long long)n_mx,
++                 humanb(mx_bytes).c_str(), (long long)(p.lokr_pools.size() - n_mx), humanb(exact_bytes).c_str(),
++                 why.empty() ? "" : "; exact because ", why.c_str());
++    }
++    if (p.lokr_width > 0) {
+         p.lokr_t = persist(b, "lokr.t", RAD_F32, { 2 * p.lokr_rows, p.lokr_width });
+         if (!p.lokr_t) return fail(err, "cannot declare the full LoKr scratch");
+     }
++    if (p.lokr_z_width > 0) {
++        p.lokr_z = persist(b, "lokr.z", RAD_BF16, { 2 * p.lokr_z_rows, p.lokr_z_width });
++        if (!p.lokr_z) return fail(err, "cannot declare krea2_lokr_mx's scratch");
++    }
+     return RAD_OK;
+ }
+ 
+@@ -205,6 +401,17 @@ int declare_lokr_site(Builder& b, const Site& s, uint32_t ad, uint32_t yd, int64
+         const rad_op mix = b.decl_op("lokr_mix", mp, 6, nullptr, 0);
+         if (!mix) return fail(err, "no kernel resolves lokr_mix for " + lp.module);
+         p.ops[mix].anchor = (int32_t)s.gemm;
++        if (lp.mx) {
++            /* krea2_lokr_mx: one GEMM (declared with the inventory) and the mix. */
++            const OpInfo& g = p.ops[s.gemm];
++            LokrIssue li;
++            li.pool = (int32_t)k; li.group = group; li.mix = mix; li.gemm = lp.mx_gemm;
++            li.opd_a = (int8_t)opd_index(g, "a"); li.opd_a_scale = (int8_t)opd_index(g, "a_scale");
++            li.opd_b = (int8_t)opd_index(g, "b"); li.opd_bscale = (int8_t)opd_index(g, "b_scale");
++            li.opd_bref = (int8_t)opd_index(g, "b_ref"); li.opd_y = (int8_t)opd_index(g, "y");
++            is->lokr.push_back(li);
++            continue;
++        }
+         /* One shrink a W1 column group, each with its own scale-group origin. */
+         for (int64_t j = 0; j < lp.B / lp.G; ++j) {
+             std::vector<RadParam> sp = { RAD_RANGE("M", lo, hi), RAD_INT("K", lp.w2_cols()), RAD_INT("R", lp.w2_rows()),
+@@ -232,27 +439,58 @@ int copy_full_lokr(Program& p, int slot, const std::vector<Strength>& ads, RadSt
+     std::map<size_t, Copy> copies;
+     RAD_TRY(collect(p, ads, &copies, err));
+     for (auto& lp : p.lokr_pools) lp.active[(size_t)slot] = 0;
++    /* krea2_lokr_mx: W2 to MXFP4 and through its GEMM's relayout, one module a worker, on every
++     * load (a module's W2 does not depend on its strength; W1 carries it). */
++    std::vector<const Copy*> list;
++    for (const auto& [k, cp] : copies) list.push_back(&cp);
++    struct Stored { std::vector<uint8_t> plane[3]; std::string err; };
++    std::vector<Stored> stored(list.size());
++    {
++        size_t n_mx = 0;
++        for (const Copy* c : list) n_mx += p.lokr_pools[c->pool].mx;
++        std::atomic<size_t> next{ 0 };
++        const unsigned hw = (unsigned)std::max<size_t>(1, std::min<size_t>({ n_mx, 12, std::max(1u, std::thread::hardware_concurrency()) }));
++        std::vector<std::thread> th;
++        for (unsigned t = 0; t < hw && n_mx > 0; ++t)
++            th.emplace_back([&] {
++                for (size_t i; (i = next.fetch_add(1)) < list.size();) {
++                    const LokrPool& lp = p.lokr_pools[list[i]->pool];
++                    if (lp.mx && mx_store(p, lp, *list[i]->module->t[3], stored[i].plane, &stored[i].err) != RAD_OK &&
++                        stored[i].err.empty())
++                        stored[i].err = "its MXFP4 encode failed";
++                }
++            });
++        for (auto& t : th) t.join();
++    }
+     /* The host factors live until the sync below. */
+     std::vector<std::vector<float>> w1s;
+     std::vector<std::vector<uint16_t>> w2s;
+     w1s.reserve(copies.size());
+     w2s.reserve(copies.size());
+-    for (const auto& [k, cp] : copies) {
+-        const LokrPool& lp = p.lokr_pools[k];
++    for (size_t i = 0; i < list.size(); ++i) {
++        const Copy& cp = *list[i];
++        const LokrPool& lp = p.lokr_pools[cp.pool];
+         const FileModule& m = *cp.module;
++        if (!stored[i].err.empty()) return fail(err, "full LoKr " + lp.module + ": " + stored[i].err);
+         std::vector<float>& w1 = w1s.emplace_back((size_t)(lp.A * lp.B));
+         for (size_t j = 0; j < w1.size(); ++j)
+             w1[j] = (float)(cp.strength * rad_load_f32(m.t[0]->data, m.t[0]->dtype, (int64_t)j));
+         int rc = rad_memcpy_async((char*)p.buffers[lp.w1].ptr + (size_t)slot * w1.size() * 4, w1.data(),
+                                   w1.size() * 4, stream);
+-        const int64_t w2_bytes = lp.w2_rows() * lp.w2_cols() * 2;
+-        const void* src2 = m.t[3]->data;
+-        if (lp.fwht > 0 || lp.G > 1) {
+-            rotated_w2(lp, *m.t[3], &w2s.emplace_back());
+-            src2 = w2s.back().data();
++        if (lp.mx) {
++            for (int k = 0; k < 3 && rc >= 0; ++k)
++                rc = rad_memcpy_async((char*)p.buffers[lp.mx_plane[k]].ptr + slot * lp.mx_stride(k),
++                                      stored[i].plane[k].data(), lp.mx_bytes[k], stream);
++        } else {
++            const int64_t w2_bytes = lp.w2_rows() * lp.w2_cols() * 2;
++            const void* src2 = m.t[3]->data;
++            if (lp.fwht > 0 || lp.G > 1) {
++                rotated_w2(lp, *m.t[3], &w2s.emplace_back());
++                src2 = w2s.back().data();
++            }
++            if (rc >= 0)
++                rc = rad_memcpy_async((char*)p.buffers[lp.w2].ptr + (size_t)slot * w2_bytes, src2, w2_bytes, stream);
+         }
+-        if (rc >= 0)
+-            rc = rad_memcpy_async((char*)p.buffers[lp.w2].ptr + (size_t)slot * w2_bytes, src2, w2_bytes, stream);
+         if (rc < 0) return fail(err, "full LoKr " + lp.module + ": the copy to the card failed");
+     }
+     if (rad_stream_sync(stream) < 0) return fail(err, "full LoKr: the copy to the card failed");
+diff --git a/core/lora/mxfp4.cpp b/core/lora/mxfp4.cpp
+new file mode 100644
+index 00000000..fab9233c
+--- /dev/null
++++ b/core/lora/mxfp4.cpp
+@@ -0,0 +1,102 @@
++/* mxfp4.cpp -- see mxfp4.h. */
++#include "mxfp4.h"
++
++#include <algorithm>
++#include <cmath>
++#include <cstring>
++
++namespace rad::lora {
++namespace {
++
++constexpr float kMag[8] = { 0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f };
++
++/* Compiled for AVX2 + FMA as well and picked at load: the encode runs over every LoKr factor a
++ * stack switch loads (hundreds of millions of elements for Krea2's base LoRA), and the core's
++ * baseline is SSE2. */
++#if defined(__x86_64__) && defined(__GNUC__) && !defined(__clang__)
++#define RAD_MX_CLONES __attribute__((target_clones("arch=haswell", "default"), optimize("O3")))
++#else
++#define RAD_MX_CLONES
++#endif
++
++/* One block of 32 at the MX exponent and at one above it: the e2m1 index nearest each |v| (ties
++ * to the even index, saturating at 6) with the sign in bit 3, and each choice's squared error.
++ * Branch-free: the index is the count of thresholds passed, the magnitude a sum of their steps. */
++RAD_MX_CLONES
++void quantise_block(const float* v, float up0, float down0, uint8_t* c0, uint8_t* c1, float* e0,
++                    float* e1) {
++    const float up1 = up0 * 0.5f, down1 = down0 * 2.0f;
++    float s0 = 0.0f, s1 = 0.0f;
++    for (int i = 0; i < 32; ++i) {
++        const float a = std::fabs(v[i]);
++        const float m0 = a * up0, m1 = a * up1;
++        const int h0 = (m0 > 0.25f) + (m0 >= 0.75f) + (m0 > 1.25f) + (m0 >= 1.75f);
++        const int w0 = (m0 > 2.5f) + (m0 >= 3.5f);
++        const int t0 = m0 > 5.0f;
++        const int h1 = (m1 > 0.25f) + (m1 >= 0.75f) + (m1 > 1.25f) + (m1 >= 1.75f);
++        const int w1 = (m1 > 2.5f) + (m1 >= 3.5f);
++        const int t1 = m1 > 5.0f;
++        const int k0 = h0 + w0 + t0, k1 = h1 + w1 + t1;
++        const int neg = v[i] < 0.0f;
++        c0[i] = (uint8_t)(k0 | ((neg & (k0 != 0)) << 3));
++        c1[i] = (uint8_t)(k1 | ((neg & (k1 != 0)) << 3));
++        const float d0 = a - (0.5f * (float)h0 + (float)w0 + 2.0f * (float)t0) * down0;
++        const float d1 = a - (0.5f * (float)h1 + (float)w1 + 2.0f * (float)t1) * down1;
++        s0 += d0 * d0;
++        s1 += d1 * d1;
++    }
++    *e0 = s0;
++    *e1 = s1;
++}
++
++}  /* namespace */
++
++double mxfp4_encode(const float* d, int64_t N, int64_t K, uint8_t* codes, uint8_t* exps) {
++    const int64_t nblk = K / 32;
++    double err = 0.0, tot = 0.0;
++    for (int64_t n = 0; n < N; ++n) {
++        const float* row = d + n * K;
++        uint8_t* crow = codes + n * (K / 2);
++        for (int64_t blk = 0; blk < nblk; ++blk) {
++            const float* v = row + blk * 32;
++            float amax = 0.0f, ss = 0.0f;
++            for (int i = 0; i < 32; ++i) {
++                const float a = std::fabs(v[i]);
++                amax = a > amax ? a : amax;
++                ss += v[i] * v[i];
++            }
++            tot += ss;
++            uint8_t* cb = crow + blk * 16;
++            if (!(amax > 0.0f) || !std::isfinite(amax)) {
++                exps[n * nblk + blk] = 0;
++                std::memset(cb, 0, 16);
++                continue;
++            }
++            int ex = 0;
++            std::frexp(amax, &ex);          /* amax = m 2^ex, m in [.5, 1): floor(log2) = ex - 1 */
++            int e8 = std::clamp(ex - 1 - 2 + 127, 0, 253);
++            uint8_t c0[32], c1[32];
++            float e0 = 0.0f, e1 = 0.0f;
++            quantise_block(v, std::ldexp(1.0f, 127 - e8), std::ldexp(1.0f, e8 - 127), c0, c1, &e0, &e1);
++            const uint8_t* c = c0;
++            if (e1 < e0) { c = c1; e0 = e1; ++e8; }
++            err += e0;
++            exps[n * nblk + blk] = (uint8_t)e8;
++            for (int i = 0; i < 16; ++i) cb[i] = (uint8_t)(c[2 * i] | (c[2 * i + 1] << 4));
++        }
++    }
++    return tot > 0.0 ? err / tot : 0.0;
++}
++
++void mxfp4_decode(const uint8_t* codes, const uint8_t* exps, int64_t N, int64_t K, float* out) {
++    const int64_t nblk = K / 32;
++    for (int64_t n = 0; n < N; ++n)
++        for (int64_t k = 0; k < K; ++k) {
++            const uint8_t byte = codes[n * (K / 2) + k / 2];
++            const int c = (k & 1) ? byte >> 4 : byte & 15;
++            const float m = kMag[c & 7] * std::ldexp(1.0f, (int)exps[n * nblk + k / 32] - 127);
++            out[n * K + k] = (c & 8) ? -m : m;
++        }
++}
++
++}  /* namespace rad::lora */
+diff --git a/core/lora/mxfp4.h b/core/lora/mxfp4.h
+new file mode 100644
+index 00000000..77795af3
+--- /dev/null
++++ b/core/lora/mxfp4.h
+@@ -0,0 +1,21 @@
++/* mxfp4.h -- a dense f32 matrix as canonical OCP-MXFP4 planes, host only.
++ *
++ * Used by krea2_lokr_mx (core/lora/lokr.h): a full-factor LoKr's W2 is encoded once when its
++ * stack loads and then runs through the base layer's own MXFP4 GEMM kernel. */
++#pragma once
++#include <cstdint>
++
++namespace rad::lora {
++
++/* The canonical OCP-MXFP4 planes of d [N, K], K a multiple of 32: codes [N][K / 2] bytes (element
++ * 2j the low nibble of byte j; bit 3 the sign, bits 0-2 an index into {0, .5, 1, 1.5, 2, 3, 4,
++ * 6}) and exps [N][K / 32] E8M0 bytes (2^(e - 127)). Round to nearest, ties to the even index.
++ * A block's exponent is the MX rule's (the block maximum lands in [4, 8) and saturates at 6) or
++ * one above it, whichever leaves the smaller squared error. Returns the relative squared error
++ * sum (d - q)^2 / sum d^2 (0 for an all-zero d). */
++double mxfp4_encode(const float* d, int64_t N, int64_t K, uint8_t* codes, uint8_t* exps);
++
++/* What mxfp4_encode stored, back as f32 (tests, and the error it reports). */
++void mxfp4_decode(const uint8_t* codes, const uint8_t* exps, int64_t N, int64_t K, float* out);
++
++}  /* namespace rad::lora */
+diff --git a/core/rad_core.h b/core/rad_core.h
+index 1dad6bf3..8fc4a03e 100644
+--- a/core/rad_core.h
++++ b/core/rad_core.h
+@@ -332,11 +332,14 @@ inline int64_t conv_window_entries(const RadKVGroupDecl& d, int64_t n_spec) {
+  * the buffers the appended ops read. Built once at declare. */
+ /* One full-factor LoKr module at one GEMM (core/lora/lokr.h): B / G shrinks (one per G W1
+  * columns, LokrPool::G), each over its own E-wide column block of the activation, then `mix`.
+- * Consecutive entries of LoraIssueSite::lokr with the same pool are one module's shrinks. */
++ * Consecutive entries of LoraIssueSite::lokr with the same pool are one module's shrinks. Under
++ * krea2_lokr_mx one entry: `gemm` (the site's MXFP4 GEMM over the reshaped activation, the opd_*
++ * its operand positions) into Program::lokr_z, then `mix`. */
+ struct LokrIssue {
+     int32_t  pool = -1;
+-    uint32_t shrink = 0, mix = 0;
++    uint32_t shrink = 0, mix = 0, gemm = 0;
+     int64_t  group = 0;            /* the activation's scale grid, 0 for none */
++    int8_t   opd_a = -1, opd_a_scale = -1, opd_b = -1, opd_bscale = -1, opd_bref = -1, opd_y = -1;
+ };
+ struct LoraIssueSite {
+     std::vector<LokrIssue> lokr;
+@@ -378,8 +381,17 @@ struct LokrPool {
+     int64_t G = 1;
+     int64_t w2_rows() const { return G * C; }
+     int64_t w2_cols() const { return G * E; }
+-    rad_buf w1 = 0, w2 = 0;
++    rad_buf w1 = 0, w2 = 0;        /* w2: 0 under krea2_lokr_mx */
+     std::vector<uint8_t> active;
++    /* krea2_lokr_mx (--lora-fast): W2 as an OCP-MXFP4 weight in the stored forms of the detached
++     * GEMM `mx_gemm` (b, b_scale, b_ref), `mx_bytes[i]` a slot, S slots mx_stride(i) apart;
++     * `mx_base` the base GEMM's weights whose encoding the planes take. */
++    bool       mx = false;
++    uint32_t   mx_gemm = 0;
++    rad_buf    mx_plane[3] = { 0, 0, 0 };
++    int64_t    mx_bytes[3] = { 0, 0, 0 };
++    rad_weight mx_base[3] = { 0, 0, 0 };
++    int64_t mx_stride(int i) const { return (mx_bytes[i] + 255) / 256 * 256; }
+ };
+ /* The f32 intermediate t = A.x of one rank capacity R, one per lane (lane 1 runs beside lane 0). */
+ struct LoraScratch {
+@@ -449,6 +461,10 @@ public:
+     std::vector<LokrPool>      lokr_pools;
+     rad_buf                    lokr_t = 0;
+     int64_t                    lokr_rows = 0, lokr_width = 0;
++    /* krea2_lokr_mx's GEMM output, bf16 [B lokr_z_rows, C] a lane, read by lokr_mix as
++     * [lokr_z_rows, B C]: lokr_z_width is the largest B C. */
++    rad_buf                    lokr_z = 0;
++    int64_t                    lokr_z_rows = 0, lokr_z_width = 0;
+     struct LoraReplacement {
+         rad_buf slots = 0;
+         int64_t rows = 0;
+diff --git a/core/runtime/ctx.h b/core/runtime/ctx.h
+index 342cbce3..31e8c283 100644
+--- a/core/runtime/ctx.h
++++ b/core/runtime/ctx.h
+@@ -493,6 +493,8 @@ private:
+     int  issue_lora(rad_op h, const RadOperand* opd, int n_opd, int64_t n);
+     int  issue_lokr(rad_op h, const LoraIssueSite& s, const RadOperand& xa, const RadOperand& xs,
+                     const RadOperand& ya, int64_t n, int dom);
++    int  issue_lokr_mx(rad_op h, const LokrIssue& li, const LokrPool& lp, const RadOperand& xa,
++                       const RadOperand& xs, const RadOperand& ya, int64_t n, int dom);
+     int32_t gen_lora_slot_ = -1;
+     int  bind_routing();
+     int  bind_profiling();
+diff --git a/core/runtime/issue.cpp b/core/runtime/issue.cpp
+index a6ed4c05..cfb68306 100644
+--- a/core/runtime/issue.cpp
++++ b/core/runtime/issue.cpp
+@@ -723,6 +723,13 @@ int Ctx::issue_lokr(rad_op h, const LoraIssueSite& s, const RadOperand& xa, cons
+     for (size_t at = 0; at < s.lokr.size();) {
+         const LokrIssue& li = s.lokr[at];
+         const LokrPool& lp = program_->lokr_pools[(size_t)li.pool];
++        if (li.gemm) {
++            ++at;
++            if (!lp.active[(size_t)gen_lora_slot_]) continue;
++            const int rc = issue_lokr_mx(h, li, lp, xa, xs, ya, n, dom);
++            if (rc < 0) return rc;
++            continue;
++        }
+         const int64_t nq = lp.B / lp.G, qE = lp.w2_cols(), qC = lp.w2_rows();
+         const size_t begin = at;
+         at += (size_t)nq;
+@@ -775,6 +782,65 @@ int Ctx::issue_lokr(rad_op h, const LoraIssueSite& s, const RadOperand& xa, cons
+     return RAD_OK;
+ }
+ 
++/* krea2_lokr_mx (core/lora/lokr.cpp): the site's MXFP4 GEMM again over the activation's rows
++ * viewed as B rows of E each and the slot's W2 planes, into the lane's lokr_z, then the mix, over
++ * chunks of lokr_z_rows rows. The GEMM's other operands are the site's own. */
++int Ctx::issue_lokr_mx(rad_op h, const LokrIssue& li, const LokrPool& lp, const RadOperand& xa,
++                       const RadOperand& xs, const RadOperand& ya, int64_t n, int dom) {
++    const OpPlan& gp = plans_[h];
++    const int n_opd = gp.info && gp.info->schema ? gp.info->schema->n_operands : 0;
++    if ((int)op_domain_[li.gemm].load(std::memory_order_relaxed) != dom ||
++        (int)op_domain_[li.mix].load(std::memory_order_relaxed) != dom)
++        return abort_step_msg(h, RAD_E_UNSUPPORTED, "krea2_lokr_mx: its GEMM and mix must run in the GEMM's domain");
++    const int8_t od[6] = { li.opd_a, li.opd_a_scale, li.opd_b, li.opd_bscale, li.opd_bref, li.opd_y };
++    for (int k = 0; k < 6; ++k)
++        if (od[k] < 0 || od[k] >= n_opd || n_opd > 8)
++            return abort_step_msg(h, RAD_E_STATE, "krea2_lokr_mx: the GEMM's operands do not line up with the site's");
++    const RadBufDecl& xd = program_->buffers[xa.handle].decl;
++    const RadBufDecl& yd = program_->buffers[ya.handle].decl;
++    const int64_t xw = xd.rank >= 2 ? xd.shape[xd.rank - 1] : 0, yw = yd.rank >= 2 ? yd.shape[yd.rank - 1] : 0;
++    if (xs.kind != RAD_OPK_BUF || xa.cols != 0 || xs.cols != 0 || xw != lp.B * lp.E || li.group <= 0 ||
++        lp.E % li.group != 0 || !program_->lokr_z)
++        return abort_step_msg(h, RAD_E_STATE, "krea2_lokr_mx: the activation is not the [rows, K] codes and "
++                                              "[rows, K / group] scales it was declared for");
++    const RadBufDecl& sd = program_->buffers[xs.handle].decl;
++    const int64_t sw = sd.rank >= 2 ? sd.shape[sd.rank - 1] : 0;
++    if (sw * li.group != xw)
++        return abort_step_msg(h, RAD_E_STATE, "krea2_lokr_mx: the activation scale is not [rows, K / group]");
++    const int64_t zr = program_->lokr_z_rows, zw = program_->lokr_z_width;
++    char* const zbase = (char*)buf_tmpl_[program_->lokr_z].data + (lane_ ? 1 : 0) * zr * zw * 2;
++    auto raw = [](void* ptr, uint32_t dt, int64_t r, int64_t c) {
++        RadOperand o{};
++        o.kind = RAD_OPK_RAW; o.dtype = dt; o.raw = ptr; o.rows = r; o.cols = c;
++        return o;
++    };
++    for (int64_t c = 0; c < n; c += zr) {
++        const int64_t nc = std::min(zr, n - c);
++        int64_t dx = 0, dsc = 0;
++        if (!byte_delta(buf_bits_[xa.handle], xa.offset + c * xw, &dx) ||
++            !byte_delta(buf_bits_[xs.handle], xs.offset + c * sw, &dsc))
++            return abort_step_msg(h, RAD_E_ALIGN, "krea2_lokr_mx: an activation row is not on a byte");
++        RadOperand dg[8];
++        for (int i = 0; i < n_opd; ++i) dg[i] = RAD_NONE;
++        dg[li.opd_a] = raw((char*)buf_tmpl_[xa.handle].data + dx, xd.dtype, lp.B * nc, lp.E);
++        dg[li.opd_a_scale] = raw((char*)buf_tmpl_[xs.handle].data + dsc, RAD_F32, lp.B * nc, lp.E / li.group);
++        const int8_t ow[3] = { li.opd_b, li.opd_bscale, li.opd_bref };
++        for (int k = 0; k < 3; ++k)
++            dg[ow[k]] = RAD_B_N(lp.mx_plane[k], (int64_t)gen_lora_slot_ * lp.mx_stride(k), lp.mx_bytes[k]);
++        dg[li.opd_y] = raw(zbase, RAD_BF16, lp.B * nc, lp.C);
++        int rc = issue_body((rad_op)li.gemm, dg, n_opd, lp.B * nc);
++        if (rc < 0) return rc;
++        const RadOperand t = raw(zbase, RAD_BF16, nc, lp.B * lp.C);
++        const RadOperand slot = RAD_B_N(program_->lora_rows, (int64_t)gen_lora_slot_ * program_->lora_rows_n, nc);
++        RadOperand y = ya;
++        y.offset += c * yw + lp.y_col; y.rows = nc; y.cols = lp.A * lp.C;
++        const RadOperand mo[4] = { t, slot, RAD_B(lp.w1), y };
++        rc = issue_body(li.mix, mo, 4, nc);
++        if (rc < 0) return rc;
++    }
++    return RAD_OK;
++}
++
+ int Ctx::issue_body(rad_op h, const RadOperand* opd, int n_opd, int64_t n) {
+     const auto t_iss0 = g_dbg_issue ? std::chrono::steady_clock::now()
+                                     : std::chrono::steady_clock::time_point{};
+diff --git a/tests/config_test.cpp b/tests/config_test.cpp
+index 3922651a..4a87f27e 100644
+--- a/tests/config_test.cpp
++++ b/tests/config_test.cpp
+@@ -738,6 +738,7 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
+         { "--image-gen-max-pixels", { "1048576" } },
+         { "--image-gen-max-refs", { "2" } },
+         { "--image-encoder-url", { "http://127.0.0.1:8201/encode" } },
++        { "--lora-fast", { "on" } },
+         { "--lora", { "a=/adapters/a" } },
+         { "--lora-dir", { "/" } },
+         { "--max-loras", { "2", "--lora-target-modules", "q_proj" } },
+-- 
+2.53.0
+

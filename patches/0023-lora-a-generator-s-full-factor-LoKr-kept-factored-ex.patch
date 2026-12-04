@@ -1,0 +1,725 @@
+From 099a3efb5535fb02c8a10bdf352268fe9381a581 Mon Sep 17 00:00:00 2001
+From: Jagtesh Chadha <27375+jagtesh@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 02:32:39 +0000
+Subject: [PATCH 23/24] lora: a generator's full-factor LoKr kept factored,
+ exact
+
+A LoKr module stored as two whole factors (lokr_w1 [A, B], lokr_w2 [C, E]) has a delta of rank up
+to rank(W1) rank(W2), far past any slot rank: Krea2's realism adapter is 4 x 1536 a module.
+compose() truncated it by a randomized SVD on the CPU, which for that adapter ran for more than 17
+minutes a stack and would have been lossy. It now never enters the low-rank sum:
+
+- declare (lora/lokr.cpp): every full-factor LoKr module of the files --lora / --lora-dir name
+  gets a request-slot pool at its site, W1 [S, A, B] f32 and W2 [S, G C, G E] bf16, and the site
+  B / G shrinks (lora_shrink_offset where a W1 column's activation block starts inside a scale
+  group, lora_shrink where the activation has no scale) and one lokr_mix, anchored at the GEMM.
+  Inventory happens before arena planning, so the factors and the f32 scratch U are budgeted.
+- issue (Ctx::issue_lokr): after the site's low-rank pair, per module and chunk of 256 rows,
+  U[m, j, c] = sum_e X[m, j E + e] W2[c, e] by the shrinks into the lane's U, then
+  Y[m, i C + c] += sum_j W1[i, j] U[m, j, c] by the mix.
+- a request: compose() leaves full-factor LoKr modules out (separate_full_lokr), the slot load
+  copies W1 times the summed strength and W2 (at a fwht128 site as W2 H / 128, G copies down a
+  diagonal when E is not whole 128-blocks) and marks the pools active in that slot.
+
+The two ops come from a kernel library that declares them (radman's libradium, out of tree);
+without one no pool is declared, a warning names the files, and a request naming a full LoKr is
+refused rather than truncated. Only a complete unsharded source module is admitted.
+
+With libradium ahead of libr4d, krea2's default stack (example_style_v1 0.9 +
+example_style_v2 0.9, 768x768, 8 steps, seed 7) is bit-identical to radium's exact path
+(--lora-fast off); denoise 15.5 s against radium's 14.7 s.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Radman: candidate
+---
+ core/engine_lora.cpp   |  26 +++-
+ core/lora/adapter.cpp  |   4 +-
+ core/lora/adapter.h    |   6 +-
+ core/lora/declare.cpp  |  20 ++++
+ core/lora/lokr.cpp     | 263 +++++++++++++++++++++++++++++++++++++++++
+ core/lora/lokr.h       |  63 ++++++++++
+ core/rad_core.h        |  36 ++++++
+ core/runtime/ctx.h     |   2 +
+ core/runtime/issue.cpp |  78 +++++++++++-
+ 9 files changed, 490 insertions(+), 8 deletions(-)
+ create mode 100644 core/lora/lokr.cpp
+ create mode 100644 core/lora/lokr.h
+
+diff --git a/core/engine_lora.cpp b/core/engine_lora.cpp
+index cfcbc899..2289dc36 100644
+--- a/core/engine_lora.cpp
++++ b/core/engine_lora.cpp
+@@ -12,6 +12,7 @@
+  * or the least recently used one no request holds, and later ones find it there. */
+ #include "engine_priv.h"
+ #include "engine_hostmem.h"
++#include "lora/lokr.h"
+ #include "lora/lora.h"
+ #include "rad_plugin.h"
+ 
+@@ -694,10 +695,15 @@ int Engine::gen_lora_request(const std::vector<LoraUse>& uses_in, int32_t* slot,
+         }
+         ss.push_back({uses[i].name, source.file, uses[i].weight});
+     }
++    /* Full-factor LoKr modules are not composed: they have pools of their own (lora/lokr.h). */
++    for (const auto& r : ranks_) RAD_TRY(lora::validate_full_lokr(r->program, ss, err));
++    int64_t n_full_lokr = 0;
++    for (const lora::Strength& a : ss)
++        for (const lora::FileModule& m : a.file->modules()) n_full_lokr += lora::is_full_lokr(m);
+     const int rank = cfg_.lora.rank(true);
+     std::map<std::string, lora::Composite> comp;
+     lora::ComposeReport rep;
+-    RAD_TRY(lora::compose(*lora_keys_, ss, rank, &comp, &rep, err));
++    RAD_TRY(lora::compose(*lora_keys_, ss, rank, &comp, &rep, err, /*separate_full_lokr=*/true));
+     std::map<std::string, std::vector<float>> biases;
+     RAD_TRY(lora::compose_biases(*lora_keys_, ss, gen_bias_modules_, &rep.skipped, &biases, err));
+     if (validate_only && (!rep.unplaced.empty() || !rep.skipped.empty())) {
+@@ -705,7 +711,7 @@ int Engine::gen_lora_request(const std::vector<LoraUse>& uses_in, int32_t* slot,
+                (!rep.unplaced.empty() ? rep.unplaced.front() : rep.skipped.front());
+         return RAD_E_INVAL;
+     }
+-    if (rep.modules == 0 && biases.empty()) {
++    if (rep.modules == 0 && biases.empty() && n_full_lokr == 0) {
+         *err = "none of the adapters' modules is a module of this model" +
+                (rep.unplaced.empty() ? std::string() : " (" + rep.unplaced[0] + ")");
+         return RAD_E_NOTFOUND;
+@@ -763,6 +769,19 @@ int Engine::gen_lora_request(const std::vector<LoraUse>& uses_in, int32_t* slot,
+             if (p * S + (size_t)sl < P.lora_rused.size())
+                 P.lora_rused[p * S + (size_t)sl] = packed[ri][p].empty ? 0 : (int32_t)packed[ri][p].r_used;
+     }
++    const auto t_lokr = std::chrono::steady_clock::now();
++    for (auto& rp : ranks_) {
++        if (rad_dev_set(rp->device) < 0) return RAD_E_DEVICE;
++        RadStream st{};
++        if (rad_stream_create(&st, 0) < 0) { *err = "no copy stream for the full LoKr factors"; return RAD_E_DEVICE; }
++        const int rc = lora::copy_full_lokr(rp->program, sl, ss, st, err);
++        rad_stream_destroy(st);
++        if (rc < 0) return rc;
++    }
++    int64_t lokr_sites = 0;
++    for (const LokrPool& lp : ranks_[0]->program.lokr_pools) lokr_sites += lp.active[(size_t)sl] != 0;
++    const double ms_lokr =
++        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_lokr).count();
+     lora_table_.publish(sl, key, "");
+     const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+     std::string n;
+@@ -779,6 +798,9 @@ int Engine::gen_lora_request(const std::vector<LoraUse>& uses_in, int32_t* slot,
+                  rep.worst_module.c_str());
+     RAD_INFO("lora: slot %d <- %s: %lld modules (%lld exact) in %.0f ms%s%s", sl, key.c_str(),
+              (long long)rep.modules, (long long)rep.exact, ms, n.empty() ? "" : "; ", n.c_str());
++    if (lokr_sites > 0)
++        RAD_INFO("lokr: slot %d: %lld full-factor modules at %lld sites, factored and exact (%.0f ms of the above)",
++                 sl, (long long)n_full_lokr, (long long)lokr_sites, ms_lokr);
+     if (note) *note = n;
+     if (lora_table_.acquire(key, slot, &uid, hold) != RAD_OK) {
+         *err = "the combination's slot was taken back before the request could hold it; retry";
+diff --git a/core/lora/adapter.cpp b/core/lora/adapter.cpp
+index b60936c5..21f88180 100644
+--- a/core/lora/adapter.cpp
++++ b/core/lora/adapter.cpp
+@@ -862,7 +862,8 @@ int compose_biases(const KeyMap& km, const std::vector<Strength>& ads,
+ }
+ 
+ int compose(const KeyMap& km, const std::vector<Strength>& ads, int max_rank,
+-            std::map<std::string, Composite>* out, ComposeReport* rep, std::string* err) {
++            std::map<std::string, Composite>* out, ComposeReport* rep, std::string* err,
++            bool separate_full_lokr) {
+     out->clear();
+     *rep = ComposeReport{};
+     std::map<std::string, std::vector<Part>> by;
+@@ -871,6 +872,7 @@ int compose(const KeyMap& km, const std::vector<Strength>& ads, int max_rank,
+         for (const auto& [t, why] : s.file->skipped()) rep->skipped.push_back(s.name + ": " + t + ": " + why);
+         if (s.weight == 0.0) continue;
+         for (const FileModule& fm : s.file->modules()) {
++            if (separate_full_lokr && fm.kind == FileModule::LOKR && fm.t[0] && fm.t[3]) continue;
+             std::string why;
+             const std::vector<Target> ts = km.resolve(fm.key, &why);
+             if (ts.empty()) { rep->unplaced.push_back(s.name + ": " + fm.key + ": " + why); continue; }
+diff --git a/core/lora/adapter.h b/core/lora/adapter.h
+index 8da1fa42..25a0a3d4 100644
+--- a/core/lora/adapter.h
++++ b/core/lora/adapter.h
+@@ -191,9 +191,11 @@ struct Composite {
+ 
+ /* The sum of the adapters' deltas per checkpoint module, at most `max_rank` each. Unplaced
+  * modules are reported, not refused, as UIs do. RAD_E_SHAPE when a module's shape disagrees with
+- * the base's. */
++ * the base's. `separate_full_lokr` leaves full-factor LoKr modules out of the sum: they have
++ * their own request-slot pools (core/lora/lokr.h). */
+ int compose(const KeyMap& km, const std::vector<Strength>& ads, int max_rank,
+-            std::map<std::string, Composite>* out, ComposeReport* rep, std::string* err);
++            std::map<std::string, Composite>* out, ComposeReport* rep, std::string* err,
++            bool separate_full_lokr = false);
+ 
+ /* The packer's view of a composite (scale 1: the strengths and alphas are folded into B): a
+  * module under its own name where a site reads it whole, and each of its row pieces under the
+diff --git a/core/lora/declare.cpp b/core/lora/declare.cpp
+index 805d2b69..6455a9ee 100644
+--- a/core/lora/declare.cpp
++++ b/core/lora/declare.cpp
+@@ -1,5 +1,6 @@
+ /* lora/declare.cpp -- see declare.h. */
+ #include "lora/declare.h"
++#include "lora/lokr.h"
+ #include "build/rad_build.h"
+ #include "rad_internal.h"
+ 
+@@ -258,6 +259,12 @@ int lora_declare(Builder& b, const LoraDeclare& d) {
+         P.lora_rows_n = rows;
+     }
+ 
++    /* ---- a generator's full-factor LoKr modules: pools of their own (lora/lokr.h) */
++    if (gen) {
++        const int rc = lora::declare_full_lokr(b, *d.cfg, sites, rows, &err);
++        if (rc < 0) { RAD_ERR("lokr: %s", err.c_str()); return rc; }
++    }
++
+     /* ---- the two ops behind each targeted GEMM */
+     P.lora_sites.clear();
+     int n_refused = 0;
+@@ -375,6 +382,10 @@ int lora_declare(Builder& b, const LoraDeclare& d) {
+                 prev = rv;
+             }
+         }
++        if (gen) {
++            const int rc = lora::declare_lokr_site(b, x, a_dt, y_dt, a_grid, lo, hi, &is, &err);
++            if (rc < 0) { RAD_ERR("lokr: %s", err.c_str()); return rc; }
++        }
+         is.gemm = gh; is.shrink = hs; is.expand = he;
+         is.opd_a = (int8_t)oa;
+         is.opd_a_scale = (int8_t)(coded ? oas : -1);
+@@ -390,6 +401,15 @@ int lora_declare(Builder& b, const LoraDeclare& d) {
+         P.lora_sites.push_back(is);
+     }
+     if (n_refused) return RAD_E_UNSUPPORTED;
++    for (size_t k = 0; k < P.lokr_pools.size(); ++k) {
++        bool carried = false;
++        for (const LoraIssueSite& site : P.lora_sites)
++            for (const LokrIssue& li : site.lokr) carried |= li.pool == (int32_t)k;
++        if (!carried) {
++            RAD_ERR("lokr: full-factor module %s has no executable site", P.lokr_pools[k].module.c_str());
++            return RAD_E_UNSUPPORTED;
++        }
++    }
+ 
+     /* The generator's small row mixer reads a single output row with a different
+      * activation layout. Bind a merged copy of that weight for the selected slot. */
+diff --git a/core/lora/lokr.cpp b/core/lora/lokr.cpp
+new file mode 100644
+index 00000000..5f661c88
+--- /dev/null
++++ b/core/lora/lokr.cpp
+@@ -0,0 +1,263 @@
++/* lora/lokr.cpp -- see lokr.h. */
++#include "lora/lokr.h"
++#include "build/rad_build.h"
++#include "rad_device.h"
++#include "rad_internal.h"
++#include "rad_plugin.h"
++
++#include <algorithm>
++#include <filesystem>
++#include <map>
++#include <numeric>
++#include <set>
++
++namespace rad::lora {
++namespace {
++
++std::string canonical(const std::string& s) {
++    std::error_code ec;
++    const auto p = std::filesystem::weakly_canonical(s, ec);
++    return ec ? s : p.string();
++}
++
++rad_buf persist(Builder& b, const std::string& name, uint32_t dt, std::initializer_list<int64_t> sh) {
++    RadBufDecl d{};
++    d.dtype = dt;
++    d.rank = (uint32_t)sh.size();
++    d.domain = RAD_DOMAIN_DEVICE;
++    d.kind = RAD_BUF_PERSIST;
++    std::copy(sh.begin(), sh.end(), d.shape);
++    return b.decl_buffer(name.c_str(), &d);
++}
++
++int fail(std::string* e, const std::string& s) { *e = s; return RAD_E_UNSUPPORTED; }
++
++/* LokrPool::G for a W2 E wide at a site rotated in blocks of fwht (0: none). */
++int64_t lokr_group(int64_t E, int64_t fwht) {
++    return fwht > 0 && E > 0 && E % fwht ? fwht / std::gcd(E, fwht) : 1;
++}
++
++/* The W2 a slot holds for `lp`: placed lp.G times down the diagonal of a [G C, G E] factor and,
++ * at a rotated site, each row as w H_N / N (H_N the unnormalised Sylvester Hadamard of the
++ * kernels' butterfly), rounded once to bf16. */
++void rotated_w2(const LokrPool& lp, const StTensor& w2, std::vector<uint16_t>* out) {
++    const int64_t rows = lp.w2_rows(), cols = lp.w2_cols(), n = lp.fwht;
++    std::vector<float> w((size_t)(rows * cols), 0.0f);
++    for (int64_t r = 0; r < lp.G; ++r)
++        for (int64_t c = 0; c < lp.C; ++c)
++            for (int64_t e = 0; e < lp.E; ++e)
++                w[(size_t)((r * lp.C + c) * cols + r * lp.E + e)] = rad_load_f32(w2.data, RAD_BF16, c * lp.E + e);
++    if (n > 1) {
++        const float inv = 1.0f / (float)n;
++        for (int64_t r = 0; r < rows; ++r)
++            for (int64_t c0 = 0; c0 + n <= cols; c0 += n) {
++                float* b = w.data() + r * cols + c0;
++                for (int64_t h = 1; h < n; h <<= 1)
++                    for (int64_t i = 0; i < n; i += h << 1)
++                        for (int64_t j = i; j < i + h; ++j) {
++                            const float x = b[j], y = b[j + h];
++                            b[j] = x + y;
++                            b[j + h] = x - y;
++                        }
++                for (int64_t i = 0; i < n; ++i) b[i] *= inv;
++            }
++    }
++    out->resize(w.size());
++    for (size_t i = 0; i < w.size(); ++i) (*out)[i] = rad_f32_to_bf16(w[i]);
++}
++
++/* The (pool, module, summed strength) of every full-factor LoKr module the request names. */
++struct Copy { size_t pool; const FileModule* module; double strength; };
++int collect(const Program& p, const std::vector<Strength>& ads, std::map<size_t, Copy>* out, std::string* err) {
++    for (const auto& ad : ads) {
++        if (!ad.file || ad.weight == 0) continue;
++        const std::string path = canonical(ad.file->path());
++        for (const auto& m : ad.file->modules()) {
++            if (!is_full_lokr(m)) continue;
++            bool found = false;
++            for (size_t k = 0; k < p.lokr_pools.size(); ++k) {
++                const LokrPool& lp = p.lokr_pools[k];
++                if (lp.path != path || lp.key != m.key) continue;
++                if (m.t[0]->shape != std::vector<int64_t>{ lp.A, lp.B } ||
++                    m.t[3]->shape != std::vector<int64_t>{ lp.C, lp.E } || m.t[3]->dtype != RAD_BF16)
++                    return fail(err, ad.name + ": full LoKr " + m.key + " changed shape or dtype since the "
++                                     "model was declared; restart the engine to take it");
++                auto [it, inserted] = out->emplace(k, Copy{ k, &m, ad.weight });
++                if (!inserted) it->second.strength += ad.weight;
++                found = true;
++            }
++            if (!found)
++                return fail(err, ad.name + ": full LoKr module " + m.key + " has no pool: " +
++                                 (p.lokr_pools.empty()
++                                      ? "no kernel library declares lokr_mix and lora_shrink_offset "
++                                        "(radman's libradium), or the file was added after startup"
++                                      : "the file was added after startup; restart the engine to take it"));
++        }
++    }
++    return RAD_OK;
++}
++
++}  /* namespace */
++
++bool is_full_lokr(const FileModule& m) {
++    return m.kind == FileModule::LOKR && m.t[0] && m.t[3];
++}
++
++int declare_full_lokr(Builder& b, const LoraConfig& cfg, const std::vector<Site>& sites,
++                      int64_t rows, std::string* err) {
++    Program& p = b.program();
++    p.lokr_pools.clear();
++    p.lokr_t = 0;
++    p.lokr_width = 0;
++    p.lokr_rows = std::min<int64_t>(256, rows);
++    std::set<std::string> paths;
++    for (const auto& v : cfg.adapters)
++        if (std::filesystem::is_regular_file(v.second)) paths.insert(canonical(v.second));
++    if (!cfg.dir.empty()) {
++        std::error_code ec;
++        for (std::filesystem::recursive_directory_iterator it(cfg.dir, ec), end; !ec && it != end; it.increment(ec))
++            if (it->is_regular_file() && it->path().extension() == ".safetensors")
++                paths.insert(canonical(it->path().string()));
++    }
++    const bool ops = b.op_declared("lokr_mix") && b.op_declared("lora_shrink_offset");
++    const int S = cfg.slots();
++    KeyMap km(p, sites);
++    int64_t n_files = 0;
++    for (const auto& path : paths) {
++        AdapterFile f;
++        std::string why;
++        if (f.open(path, &why) < 0) continue;   /* another architecture's file may share the directory */
++        bool counted = false;
++        for (const auto& m : f.modules()) {
++            if (!is_full_lokr(m)) continue;
++            const std::vector<Target> ts = km.resolve(m.key, &why);
++            if (ts.empty()) continue;
++            if (!counted) { ++n_files; counted = true; }
++            if (!ops) continue;
++            if (m.t[0]->shape.size() != 2 || m.t[3]->shape.size() != 2 || m.t[3]->dtype != RAD_BF16 ||
++                (m.t[0]->dtype != RAD_BF16 && m.t[0]->dtype != RAD_F16 && m.t[0]->dtype != RAD_F32))
++                return fail(err, path + ": " + m.key + ": a full LoKr is served with matrix factors and a "
++                                 "bf16 lokr_w2");
++            const int64_t A = m.t[0]->shape[0], B = m.t[0]->shape[1], C = m.t[3]->shape[0], E = m.t[3]->shape[1];
++            for (const Target& target : ts) {
++                if (target.from_lo || target.from_hi || target.to_lo)
++                    return fail(err, path + ": " + m.key + ": a full LoKr through a sliced alias is not supported");
++                bool placed = false;
++                std::set<int> pools;
++                for (const auto& s : sites)
++                    for (const auto& part : s.parts) {
++                        if (part.module != target.module || !pools.insert(s.pool).second) continue;
++                        if (p.ctx.world_size != 1 || part.src_lo != 0 || part.src_hi != A * C || s.K_r != B * E)
++                            return fail(err, path + ": " + m.key + ": a full LoKr needs an unsharded site that "
++                                             "reads the whole module (" + target.module + ")");
++                        const int64_t fwht = s.fwht128_input ? 128 : 0;
++                        const int64_t G = lokr_group(E, fwht);
++                        if (G > 1 && B % G)
++                            return fail(err, path + ": " + m.key + ": W2 is " + std::to_string(E) +
++                                             " wide, its site's weight is rotated in blocks of " +
++                                             std::to_string(fwht) + " columns, and W1's " + std::to_string(B) +
++                                             " columns do not group by " + std::to_string(G));
++                        LokrPool lp;
++                        lp.path = path; lp.key = m.key; lp.module = target.module; lp.lora_pool = s.pool;
++                        lp.A = A; lp.B = B; lp.C = C; lp.E = E; lp.y_col = part.y_col; lp.fwht = fwht; lp.G = G;
++                        lp.active.assign((size_t)S, 0);
++                        const std::string stem = "lokr." + std::to_string(p.lokr_pools.size());
++                        lp.w1 = persist(b, stem + ".w1", RAD_F32, { S, A, B });
++                        lp.w2 = persist(b, stem + ".w2", RAD_BF16, { S, lp.w2_rows(), lp.w2_cols() });
++                        if (!lp.w1 || !lp.w2) return fail(err, "cannot declare the full LoKr factors of " + m.key);
++                        p.lokr_width = std::max(p.lokr_width, B * C);
++                        p.lokr_pools.push_back(std::move(lp));
++                        placed = true;
++                    }
++                if (!placed)
++                    return fail(err, path + ": " + m.key + ": no site reads " + target.module);
++            }
++        }
++    }
++    if (!ops) {
++        if (n_files > 0)
++            RAD_WARN("lokr: %lld adapter file%s hold%s full-factor LoKr modules and no kernel library declares "
++                     "lokr_mix and lora_shrink_offset (radman's libradium, ahead of libr4d in server.kernels): "
++                     "a request naming one is refused", (long long)n_files, n_files == 1 ? "" : "s",
++                     n_files == 1 ? "s" : "");
++        return RAD_OK;
++    }
++    if (!p.lokr_pools.empty()) {
++        int64_t bytes = 0;
++        for (const auto& lp : p.lokr_pools) bytes += (int64_t)S * (2 * lp.w2_rows() * lp.w2_cols() + 4 * lp.A * lp.B);
++        RAD_INFO("lokr: %zu full-factor sites from %lld adapter files, W2 bf16 and W1 f32: %s in all",
++                 p.lokr_pools.size(), (long long)n_files, humanb(bytes).c_str());
++        p.lokr_t = persist(b, "lokr.t", RAD_F32, { 2 * p.lokr_rows, p.lokr_width });
++        if (!p.lokr_t) return fail(err, "cannot declare the full LoKr scratch");
++    }
++    return RAD_OK;
++}
++
++int declare_lokr_site(Builder& b, const Site& s, uint32_t ad, uint32_t yd, int64_t group,
++                      int64_t lo, int64_t hi, LoraIssueSite* is, std::string* err) {
++    Program& p = b.program();
++    for (size_t k = 0; k < p.lokr_pools.size(); ++k) {
++        const LokrPool& lp = p.lokr_pools[k];
++        if (lp.lora_pool != s.pool) continue;
++        const int64_t S = p.lora_pools[(size_t)s.pool].S;
++        const RadParam mp[] = { RAD_RANGE("M", lo, hi), RAD_INT("A", lp.A), RAD_INT("B", lp.B), RAD_INT("C", lp.C),
++                                RAD_INT("S", S), RAD_STR("dtype", rad_dtype_name(yd)) };
++        const rad_op mix = b.decl_op("lokr_mix", mp, 6, nullptr, 0);
++        if (!mix) return fail(err, "no kernel resolves lokr_mix for " + lp.module);
++        p.ops[mix].anchor = (int32_t)s.gemm;
++        /* One shrink a W1 column group, each with its own scale-group origin. */
++        for (int64_t j = 0; j < lp.B / lp.G; ++j) {
++            std::vector<RadParam> sp = { RAD_RANGE("M", lo, hi), RAD_INT("K", lp.w2_cols()), RAD_INT("R", lp.w2_rows()),
++                                         RAD_INT("S", S), RAD_INT("group", group), RAD_STR("dtype", rad_dtype_name(ad)) };
++            if (group > 0) sp.push_back(RAD_INT("group_offset", (j * lp.w2_cols()) % group));
++            LokrIssue li;
++            li.pool = (int32_t)k;
++            li.group = group;
++            li.mix = mix;
++            li.shrink = b.decl_op(group > 0 ? "lora_shrink_offset" : "lora_shrink", sp.data(), (int)sp.size(), nullptr, 0);
++            if (!li.shrink) return fail(err, "no kernel resolves the full LoKr products of " + lp.module);
++            p.ops[li.shrink].anchor = (int32_t)s.gemm;
++            is->lokr.push_back(li);
++        }
++    }
++    return RAD_OK;
++}
++
++int validate_full_lokr(const Program& p, const std::vector<Strength>& ads, std::string* err) {
++    std::map<size_t, Copy> copies;
++    return collect(p, ads, &copies, err);
++}
++
++int copy_full_lokr(Program& p, int slot, const std::vector<Strength>& ads, RadStream stream, std::string* err) {
++    std::map<size_t, Copy> copies;
++    RAD_TRY(collect(p, ads, &copies, err));
++    for (auto& lp : p.lokr_pools) lp.active[(size_t)slot] = 0;
++    /* The host factors live until the sync below. */
++    std::vector<std::vector<float>> w1s;
++    std::vector<std::vector<uint16_t>> w2s;
++    w1s.reserve(copies.size());
++    w2s.reserve(copies.size());
++    for (const auto& [k, cp] : copies) {
++        const LokrPool& lp = p.lokr_pools[k];
++        const FileModule& m = *cp.module;
++        std::vector<float>& w1 = w1s.emplace_back((size_t)(lp.A * lp.B));
++        for (size_t j = 0; j < w1.size(); ++j)
++            w1[j] = (float)(cp.strength * rad_load_f32(m.t[0]->data, m.t[0]->dtype, (int64_t)j));
++        int rc = rad_memcpy_async((char*)p.buffers[lp.w1].ptr + (size_t)slot * w1.size() * 4, w1.data(),
++                                  w1.size() * 4, stream);
++        const int64_t w2_bytes = lp.w2_rows() * lp.w2_cols() * 2;
++        const void* src2 = m.t[3]->data;
++        if (lp.fwht > 0 || lp.G > 1) {
++            rotated_w2(lp, *m.t[3], &w2s.emplace_back());
++            src2 = w2s.back().data();
++        }
++        if (rc >= 0)
++            rc = rad_memcpy_async((char*)p.buffers[lp.w2].ptr + (size_t)slot * w2_bytes, src2, w2_bytes, stream);
++        if (rc < 0) return fail(err, "full LoKr " + lp.module + ": the copy to the card failed");
++    }
++    if (rad_stream_sync(stream) < 0) return fail(err, "full LoKr: the copy to the card failed");
++    for (const auto& [k, cp] : copies) p.lokr_pools[k].active[(size_t)slot] = 1;
++    return RAD_OK;
++}
++
++}  /* namespace rad::lora */
+diff --git a/core/lora/lokr.h b/core/lora/lokr.h
+new file mode 100644
+index 00000000..7b0d0b66
+--- /dev/null
++++ b/core/lora/lokr.h
+@@ -0,0 +1,63 @@
++/* lora/lokr.h -- a generator's full-factor LoKr, kept factored.
++ *
++ * A LoKr module whose two factors are stored whole (lokr_w1 [A, B] and lokr_w2 [C, E], no
++ * low-rank split) is a delta of rank up to rank(W1) rank(W2): 4 x 1536 for Krea2's realism
++ * adapters, far past any slot rank. compose() would truncate it by a randomized SVD on the CPU
++ * (minutes a stack, and lossy); here it never enters the low-rank sum. Each module gets its own
++ * request-slot pool holding W1 (times the request's strength) and W2, and the pass computes
++ *
++ *   U[m, j, c]       = sum_e X[m, j E + e] W2[c, e]          B products, one a W1 column
++ *   Y[m, i C + c]   += sum_j W1[i, j] U[m, j, c]               lokr_mix
++ *
++ * after the site's GEMM and its low-rank pair. U is lora_shrink over the activation's j-th E-wide
++ * column block (lora_shrink_offset when the block starts inside an activation scale group), so
++ * the products are the shrink's own arithmetic; the ops come from a kernel library that declares
++ * lora_shrink_offset and lokr_mix (radman's libradium). Without one, no pool is declared and a
++ * request naming a full LoKr is refused.
++ *
++ * At a site whose weight is stored under "fwht128" (the activation rotated in 128-wide blocks),
++ * W2 is copied as W2 H / 128, which meets the rotated activation when E is whole blocks; an E
++ * that is not (1728) runs G = lcm(E, 128) / E W1 columns a shrink against W2 placed G times down
++ * the diagonal of a [G C, G E] factor (LokrPool::G): G times the multiply-adds, exact.
++ *
++ * Inventory happens at declare, before arena planning, from every LoKr file the engine may be
++ * asked for (--lora, --lora-dir), so every resident factor and the shared scratch are budgeted.
++ * Only a complete unsharded source module is admitted; anything else is refused at declare,
++ * never silently truncated.
++ */
++#pragma once
++#include "lora/adapter.h"
++#include "lora/config.h"
++
++#include <string>
++#include <vector>
++
++namespace rad {
++class Builder;
++struct LoraIssueSite;
++namespace lora {
++
++/* The pools of every full-factor LoKr module of the adapter files `cfg` names, before the sites'
++ * ops (Program::lokr_pools, lokr_t). `rows` is the most rows a pass's adapter ops run at. */
++int declare_full_lokr(Builder& b, const LoraConfig& cfg, const std::vector<Site>& sites,
++                      int64_t rows, std::string* err);
++
++/* The ops of the pools at site `s` (its GEMM's activation and output dtypes, the activation's
++ * scale grid `group`, 0 for none, and the GEMM's rows [lo, hi]) appended to `is`. */
++int declare_lokr_site(Builder& b, const Site& s, uint32_t a_dtype, uint32_t y_dtype, int64_t group,
++                      int64_t lo, int64_t hi, LoraIssueSite* is, std::string* err);
++
++/* Does the request's every full-factor LoKr module have a pool of the same shape? */
++int validate_full_lokr(const Program& p, const std::vector<Strength>& ads, std::string* err);
++
++/* The request's full-factor LoKr modules into `slot` on `stream` (W1 times its summed strength,
++ * W2 as stored or in its site's rotated basis); the pools of modules it does not name are marked
++ * inactive in that slot. Syncs `stream` before it returns. */
++int copy_full_lokr(Program& p, int slot, const std::vector<Strength>& ads, RadStream stream,
++                   std::string* err);
++
++/* Is module `m` a full-factor LoKr (both factors stored whole)? */
++bool is_full_lokr(const FileModule& m);
++
++}  /* namespace lora */
++}  /* namespace rad */
+diff --git a/core/rad_core.h b/core/rad_core.h
+index 21b8e202..1dad6bf3 100644
+--- a/core/rad_core.h
++++ b/core/rad_core.h
+@@ -330,7 +330,16 @@ inline int64_t conv_window_entries(const RadKVGroupDecl& d, int64_t n_spec) {
+ /* One targeted GEMM of a runtime-LoRA program (core/lora/), as the issue path needs it: the two ops
+  * the core appended for it, where the gemm's activation and output are in its operand list, and
+  * the buffers the appended ops read. Built once at declare. */
++/* One full-factor LoKr module at one GEMM (core/lora/lokr.h): B / G shrinks (one per G W1
++ * columns, LokrPool::G), each over its own E-wide column block of the activation, then `mix`.
++ * Consecutive entries of LoraIssueSite::lokr with the same pool are one module's shrinks. */
++struct LokrIssue {
++    int32_t  pool = -1;
++    uint32_t shrink = 0, mix = 0;
++    int64_t  group = 0;            /* the activation's scale grid, 0 for none */
++};
+ struct LoraIssueSite {
++    std::vector<LokrIssue> lokr;
+     uint32_t gemm = 0, shrink = 0, expand = 0;     /* op handles */
+     int8_t   opd_a = -1, opd_a_scale = -1, opd_y = -1;   /* positions in the GEMM's schema */
+     uint32_t a_dtype = 0, y_dtype = 0;             /* what the appended ops were declared for */
+@@ -350,6 +359,28 @@ struct LoraPool {
+     rad_buf     a = 0, b = 0, scale = 0;
+     int64_t     R = 0, K = 0, N = 0, S = 0;
+ };
++/* One full-factor LoKr module of one adapter file at one site's weight (core/lora/lokr.h): W1
++ * [S, A, B] f32 (strength folded in) and W2 [S, G C, G E] bf16, a slot each, `active[s]` when slot
++ * s holds it. Its rows land at y columns [y_col, y_col + A C) of the GEMM's output. */
++struct LokrPool {
++    std::string path, key, module;
++    int32_t lora_pool = -1;
++    int64_t A = 0, B = 0, C = 0, E = 0, y_col = 0;
++    /* N of the site weight's "fwhtN" transform, 0 for none: W2 meets the rotated activation, so
++     * its rows are copied as W2 H_N / N. */
++    int64_t fwht = 0;
++    /* W1 columns one shrink covers: 1 unless the site is rotated and E does not tile the rotation
++     * block; then G = lcm(E, fwht) / E adjacent column blocks run as one, against W2 placed G
++     * times down the diagonal of a [G C, G E] factor (B a multiple of G):
++     * W1 (x) W2 = sum over r < G of W1[:, r::G] (x) E_r(W2), and the G E wide slices are whole
++     * rotation blocks. Shrink q's G C outputs are W1 columns qG .. qG+G-1, so the mix is
++     * unchanged. */
++    int64_t G = 1;
++    int64_t w2_rows() const { return G * C; }
++    int64_t w2_cols() const { return G * E; }
++    rad_buf w1 = 0, w2 = 0;
++    std::vector<uint8_t> active;
++};
+ /* The f32 intermediate t = A.x of one rank capacity R, one per lane (lane 1 runs beside lane 0). */
+ struct LoraScratch {
+     int64_t R = 0;
+@@ -413,6 +444,11 @@ public:
+     /* A generator's slots pack each combination's ranks from j = 0: the ranks pool p takes in
+      * slot s at [p * S + s], 0 for a pool the combination does not reach (no adapter op runs). */
+     std::vector<int32_t>       lora_rused;
++    /* A generator's full-factor LoKr modules (core/lora/lokr.h) and their shared f32 scratch U,
++     * [2 lokr_rows, lokr_width] (a lane each), lokr_width the largest B C. */
++    std::vector<LokrPool>      lokr_pools;
++    rad_buf                    lokr_t = 0;
++    int64_t                    lokr_rows = 0, lokr_width = 0;
+     struct LoraReplacement {
+         rad_buf slots = 0;
+         int64_t rows = 0;
+diff --git a/core/runtime/ctx.h b/core/runtime/ctx.h
+index e7cd0df1..342cbce3 100644
+--- a/core/runtime/ctx.h
++++ b/core/runtime/ctx.h
+@@ -491,6 +491,8 @@ private:
+     int  bind_weights();
+     int  bind_ops();
+     int  issue_lora(rad_op h, const RadOperand* opd, int n_opd, int64_t n);
++    int  issue_lokr(rad_op h, const LoraIssueSite& s, const RadOperand& xa, const RadOperand& xs,
++                    const RadOperand& ya, int64_t n, int dom);
+     int32_t gen_lora_slot_ = -1;
+     int  bind_routing();
+     int  bind_profiling();
+diff --git a/core/runtime/issue.cpp b/core/runtime/issue.cpp
+index c509a780..a6ed4c05 100644
+--- a/core/runtime/issue.cpp
++++ b/core/runtime/issue.cpp
+@@ -657,8 +657,11 @@ int Ctx::issue_lora(rad_op h, const RadOperand* opd, int n_opd, int64_t n) {
+     if (gen) {
+         const size_t ui = (size_t)s.pool * (size_t)pool.S + (size_t)gen_lora_slot_;
+         const int64_t used = ui < program_->lora_rused.size() ? program_->lora_rused[ui] : s.R;
+-        if (used <= 0) return RAD_OK;
+-        for (int v = 0; v < s.n_v; ++v)
++        if (used <= 0) {
++            if (s.lokr.empty()) return RAD_OK;
++            sh_op = ex_op = 0;
++        }
++        for (int v = 0; used > 0 && v < s.n_v; ++v)
+             if (s.R_v[v] >= used) { sh_op = s.shrink_v[v]; ex_op = s.expand_v[v]; rv = s.R_v[v]; }
+     }
+     RadOperand         xs   = s.opd_a_scale >= 0 && s.opd_a_scale < n_opd ? opd[s.opd_a_scale]
+@@ -675,7 +678,7 @@ int Ctx::issue_lora(rad_op h, const RadOperand* opd, int n_opd, int64_t n) {
+         sw = sd.rank >= 2 ? sd.shape[sd.rank - 1] : 1;
+     }
+     const int64_t xw = xd.rank >= 2 ? xd.shape[xd.rank - 1] : 0;
+-    for (int64_t c = 0; c < n; c += step) {
++    for (int64_t c = 0; c < n && sh_op; c += step) {
+         const int64_t nc = std::min(step, n - c);
+         RadOperand x = xa, y = ya, a_s = xs;
+         if (c > 0) {
+@@ -700,6 +703,75 @@ int Ctx::issue_lora(rad_op h, const RadOperand* opd, int n_opd, int64_t n) {
+         rc = issue_body((rad_op)ex_op, ex, 5, nc);
+         if (rc < 0) return rc;
+     }
++    if (gen && !s.lokr.empty()) return issue_lokr(h, s, xa, xs, ya, n, dom);
++    return RAD_OK;
++}
++
++/* A generator site's full-factor LoKr modules (core/lora/lokr.h), after its low-rank pair: per
++ * module and chunk of lokr_rows rows, B / G shrinks, each over its G E columns of the activation
++ * against the slot's [G C, G E] W2 into its G C columns of the lane's U, then the mix into the
++ * module's A C columns of y. */
++int Ctx::issue_lokr(rad_op h, const LoraIssueSite& s, const RadOperand& xa, const RadOperand& xs,
++                    const RadOperand& ya, int64_t n, int dom) {
++    const RadBufDecl& xd = program_->buffers[xa.handle].decl;
++    const RadBufDecl& yd = program_->buffers[ya.handle].decl;
++    const int64_t xw = xd.rank >= 2 ? xd.shape[xd.rank - 1] : 0, yw = yd.rank >= 2 ? yd.shape[yd.rank - 1] : 0;
++    const int64_t rows = program_->lokr_rows;
++    if (!program_->lokr_t || rows <= 0)
++        return abort_step_msg(h, RAD_E_STATE, "LoKr site: the program has no LoKr scratch");
++    const int64_t lane_off = (lane_ ? 1 : 0) * rows * program_->lokr_width;
++    for (size_t at = 0; at < s.lokr.size();) {
++        const LokrIssue& li = s.lokr[at];
++        const LokrPool& lp = program_->lokr_pools[(size_t)li.pool];
++        const int64_t nq = lp.B / lp.G, qE = lp.w2_cols(), qC = lp.w2_rows();
++        const size_t begin = at;
++        at += (size_t)nq;
++        if (at > s.lokr.size()) return abort_step_msg(h, RAD_E_STATE, "LoKr site: its issue list is incomplete");
++        if (!lp.active[(size_t)gen_lora_slot_]) continue;
++        if (li.group > 0 && xs.kind != RAD_OPK_BUF)
++            return abort_step_msg(h, RAD_E_UNSUPPORTED, "LoKr site: its activation scale is not a declared buffer");
++        if (xa.cols != 0 || xw != lp.B * lp.E)
++            return abort_step_msg(h, RAD_E_STATE, "LoKr site: the GEMM's activation is not the [rows, B E] "
++                                                  "buffer the module was declared for");
++        if ((int)op_domain_[li.mix].load(std::memory_order_relaxed) != dom)
++            return abort_step_msg(h, RAD_E_UNSUPPORTED, "LoKr site: its ops must run in the GEMM's domain");
++        int64_t sw = 1;
++        if (xs.kind == RAD_OPK_BUF) {
++            const RadBufDecl& sd = program_->buffers[xs.handle].decl;
++            sw = sd.rank >= 2 ? sd.shape[sd.rank - 1] : 1;
++        }
++        for (int64_t c = 0; c < n; c += rows) {
++            const int64_t nc = std::min(rows, n - c);
++            const RadOperand slot = RAD_B_N(program_->lora_rows, (int64_t)gen_lora_slot_ * program_->lora_rows_n, nc);
++            for (int64_t j = 0; j < nq; ++j) {
++                const LokrIssue& f = s.lokr[begin + (size_t)j];
++                if (f.pool != li.pool)
++                    return abort_step_msg(h, RAD_E_STATE, "LoKr site: a module's shrinks disagree about its pool");
++                if ((int)op_domain_[f.shrink].load(std::memory_order_relaxed) != dom)
++                    return abort_step_msg(h, RAD_E_UNSUPPORTED, "LoKr site: its ops must run in the GEMM's domain");
++                RadOperand x = xa, sc = xs;
++                x.offset += c * xw + j * qE; x.rows = nc; x.cols = qE;
++                if (sc.kind == RAD_OPK_BUF) {
++                    const int64_t origin = li.group > 0 ? (j * qE) % li.group : 0;
++                    sc.offset += c * sw + (li.group > 0 ? j * qE / li.group : 0);
++                    sc.rows = nc;
++                    sc.cols = li.group > 0 ? (qE + origin + li.group - 1) / li.group : 1;
++                }
++                RadOperand tv = RAD_B_N(program_->lokr_t, lane_off + j * qC, nc);
++                tv.cols = qC;
++                const RadOperand op[5] = { x, sc, slot, RAD_B(lp.w2), tv };
++                const int rc = issue_body(f.shrink, op, 5, nc);
++                if (rc < 0) return rc;
++            }
++            RadOperand tv = RAD_B_N(program_->lokr_t, lane_off, nc);
++            tv.cols = lp.B * lp.C;
++            RadOperand y = ya;
++            y.offset += c * yw + lp.y_col; y.rows = nc; y.cols = lp.A * lp.C;
++            const RadOperand op[4] = { tv, slot, RAD_B(lp.w1), y };
++            const int rc = issue_body(li.mix, op, 4, nc);
++            if (rc < 0) return rc;
++        }
++    }
+     return RAD_OK;
+ }
+ 
+-- 
+2.53.0
+
