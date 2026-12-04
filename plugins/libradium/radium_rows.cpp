@@ -1,11 +1,14 @@
 /* libradium -- radman's out-of-tree kernel library: the rows radium had and upstream libr4d does
  * not. Listed before libr4d in `server.kernels` (docs/PLUGIN.md §13); it declares only ops no
- * other library declares, so it fixes their schemas and shadows nothing.
+ * other library declares, so it fixes their schemas; its one row of another library's op
+ * (lora_expand_mm) uses that library's schema and overrides its rows where it matches.
  *
  *   lora_shrink_offset, lokr_mix   the exact path of a generator's full-factor LoKr
  *                                  (core/lora/lokr.cpp, patch 0023), radium_lokr.hip
  *   leaky_relu, scale_add          the ESRGAN-family upscalers' activations and scaled residuals
  *                                  (plugins/esrgan), radium_elem.hip
+ *   lora_expand_mm (a row)         a generator's LoRA expand with y updated in whole row runs,
+ *                                  overriding libr4d's row of the op at bf16 (radium_lora_mm.hip)
  *
  * Schemas, constraints and priorities are radium's libr4d rows (r4d_rows.cpp), so the same row
  * resolves for the same geometry and the bytes are radium's.
@@ -22,6 +25,7 @@ int64_t radium_lora_shrink_wmma_scratch(const RadArgs*);
 int     radium_lokr_mix(const RadArgs*, RadStream);
 int     radium_leaky_relu(const RadArgs*, RadStream);
 int     radium_scale_add(const RadArgs*, RadStream);
+int     radium_lora_expand_mm(const RadArgs*, RadStream);
 }
 
 #define ROW(a) (a), (int)(sizeof(a) / sizeof((a)[0]))
@@ -84,6 +88,9 @@ const RadConstraint cLokrMix[] = {
     C_IN("dtype", "bf16 f16 f32"),
 };
 const RadConstraint cBf16Row[] = { C_IN("dtype", "bf16") };
+const RadConstraint cLoraExpandMm[] = {
+    C_GE("R", 1), C_LE("R", 65536), C_GE("S", 1), C_LE("S", 1048576), C_IN("dtype", "bf16"),
+};
 
 const RadKernelInfo kRows[] = {
     { "lora_shrink_offset_scalar", "lora_shrink_offset", "gemm",
@@ -114,6 +121,16 @@ const RadKernelInfo kRows[] = {
       "bf16 in and out, f32 product and sum unfused, one rounding",
       RAD_DOMAIN_DEVICE, kPrioOnly, ROW(cBf16Row), NOTUNE,
       nullptr, nullptr, radium_scale_add, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, 0 },
+    /* lora_expand_mm is upstream libr4d's op (its schema); this row overrides libr4d's
+     * lora_expand_mm_wmma at bf16 y with the same tile and bytes and a coalesced update of y. */
+    { "lora_expand_mm_coalesced", "lora_expand_mm", "gemm",
+      "y += scale * (bf16(t) B[slot]^T) per row, base rows untouched: libr4d's 128 x 256 WMMA tile, "
+      "its accumulators through LDS 32 rows at a time so each wave updates whole 512-byte row runs",
+      "any M and N, 1 <= R <= 65536, 1 <= S <= 2^20; row and column strides of t and y honoured, "
+      "16-byte loads and stores where aligned",
+      "f32 t and scale; bf16 lora_b; i32 slot; bf16 y",
+      RAD_DOMAIN_DEVICE, kPrioTiled, ROW(cLoraExpandMm), NOTUNE,
+      nullptr, nullptr, radium_lora_expand_mm, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, 0 },
 };
 
 }  // namespace
