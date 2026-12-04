@@ -10,6 +10,14 @@ set -eu
 DIR=$1; shift
 ROCM_BIN=${ROCM_BIN:-/opt/rocm/core-10.0/bin}
 PATH="$ROCM_BIN:$PATH"; export PATH
+# Compiles go through ccache where the tree was configured with it (scripts/build-engine does):
+# a kernel file takes 12-27 minutes to compile and is the same in every tree, so a second tree, or
+# a tree whose files a git operation re-stamped, takes its objects from the cache. Paths are
+# hashed relative to build/, so trees laid out alike (SRC beside its build directory) share hits.
+CCACHE_DIR=${CCACHE_DIR:-/path/to/radman/build/ccache}; export CCACHE_DIR
+CCACHE_BASEDIR=/path/to/radman/build; export CCACHE_BASEDIR
+CCACHE_NOHASHDIR=1; export CCACHE_NOHASHDIR
+CCACHE_MAXSIZE=${CCACHE_MAXSIZE:-20G}; export CCACHE_MAXSIZE
 exec 8>/tmp/radman-build.lock
 if ! flock -n 8; then
     echo "build-tree: another build holds /tmp/radman-build.lock; waiting" >&2

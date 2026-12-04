@@ -35,6 +35,6 @@ if [ -s "$ROOT/patches/series" ]; then
             || { echo "build-engine: patches/$p does not apply to $BASE" >&2; exit 1; }
     done
 fi
-cmake -S "$SRC" -B "$OUT" -G Ninja -DRAD_WITH_HIP=ON -DCMAKE_PREFIX_PATH="$ROCM_PATH" ${CMAKE_ARGS:-} >/dev/null
+cmake -S "$SRC" -B "$OUT" -G Ninja -DRAD_WITH_HIP=ON -DCMAKE_PREFIX_PATH="$ROCM_PATH" -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache -DCMAKE_HIP_COMPILER_LAUNCHER=ccache ${CMAKE_ARGS:-} >/dev/null
 "$ROOT/scripts/build-tree" "$OUT"
 echo "build-engine: $(git -C "$SRC" describe --tags --always) + $(grep -cvE '^[[:space:]]*(#|$)' "$ROOT/patches/series" 2>/dev/null || echo 0) patches -> $OUT"
