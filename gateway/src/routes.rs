@@ -262,8 +262,8 @@ mod tests {
         assert!(c.routes.iter().any(|(id, _)| id == "krea2-mid"));
         assert!(!c.routes.iter().any(|(_, r)| r.model == "radiance-qwen-amd"));
         let route = |id: &str| &c.routes.iter().find(|(x, _)| x == id).unwrap().1;
-        // krea2-edit: the identity edit, unlisted (the one switch); krea2-dual refused.
-        assert_eq!((route("krea2-edit").listed, route("krea2-edit").params["mode"].as_str()), (false, Some("identity_edit")));
+        // krea2-edit: the identity edit, listed; krea2-dual refused.
+        assert_eq!((route("krea2-edit").listed, route("krea2-edit").params["mode"].as_str()), (true, Some("identity_edit")));
         assert!(!route("krea2-dual").listed && route("krea2-dual").refuse.contains("no such sampler"));
         // Every image route goes to a model gateway.toml or radiance.yaml knows.
         for (id, r) in &c.routes {

@@ -99,6 +99,7 @@ fn engine_models() -> Value {
         {"id": "krea2-hq"},
         {"id": "qwen-image"},
         {"id": "moss"},
+        {"id": "kroma-031"},
         {"id": "pinned"},
     ])
 }
@@ -119,9 +120,10 @@ const LORAS: &str = "[krea2]\nrealism = example_style_v1.safetensors\nskye = exa
 
 const MODELS: &str = "[models.swift]\ndisplay-name = \"Swift\"\ncapabilities-in = [\"text\", \"image\"]\ncapabilities-out = [\"text\"]\nsupports-function-calling = true\n\
                       [models.krea2]\ncapabilities-in = [\"text\", \"image\"]\ncapabilities-out = [\"image\"]\nhigh-quality = \"krea2-hq\"\nlora-profile = \"default\"\n\
-                      edit-lora = \"edit\"\nedit-lora-profile = \"edit\"\n\
+                      edit-lora = \"edit\"\nedit-lora-profile = \"edit\"\nedit-ref-boost = 2\n\
                       [models.krea2-hq]\nlisted = false\nlora-section = \"krea2\"\nlora-profile = \"default\"\nedit-lora = \"edit:1\"\nedit-lora-profile = \"edit\"\n\
                       [models.kroma]\ncapabilities-in = [\"text\"]\ncapabilities-out = [\"image\"]\n\
+                      [models.kroma-031]\ncapabilities-in = [\"text\"]\ncapabilities-out = [\"image\"]\nenhance = true\nenhance-steps = 12\n\
                       [models.moss]\ncapabilities-in = [\"text\"]\ncapabilities-out = [\"image\"]\n\
                       [models.pinned]\nlisted = false\n\
                       [models.qwen-image]\ncapabilities-in = [\"text\", \"image\"]\ncapabilities-out = [\"image\"]\ndescription = \"Qwen\"\n\
@@ -295,7 +297,7 @@ fn auth_models_aliases_presets_and_health() {
     // The engine's models in its order (krea2-hq unlisted), then the routes whose model it serves.
     // swift:pi is what the text-adapter route sends: listed as the route only. krea2-dual is refused,
     // kroma-mid's model is not served: neither is listed.
-    assert_eq!(ids, ["swift", "example-moe", "krea2", "qwen-image", "moss", "krea2-aster", "krea2-edit", "qwen-image-mid", "swift-fixed", "text-adapter",
+    assert_eq!(ids, ["swift", "example-moe", "krea2", "qwen-image", "moss", "kroma-031", "krea2-aster", "krea2-edit", "qwen-image-mid", "swift-fixed", "text-adapter",
                      "qwen-edit"]);
     let card = g.get("/v1/models/qwen-edit").json();
     assert_eq!(card["parent"], "qwen-image");
@@ -669,7 +671,7 @@ fn only_the_mcp_tools_reach_the_unlisted_high_quality_variant() {
     let generate = &tools["result"]["tools"][0]["inputSchema"]["properties"];
     let ids: Vec<&str> = generate["model"]["enum"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
     // The edit preset is in generate_image's list too (the MCP crate lists every image ID there).
-    assert_eq!(ids, ["krea2", "qwen-image", "moss", "krea2-aster", "krea2-edit", "qwen-image-mid", "qwen-edit"], "{tools}");
+    assert_eq!(ids, ["krea2", "qwen-image", "moss", "kroma-031", "krea2-aster", "krea2-edit", "qwen-image-mid", "qwen-edit"], "{tools}");
     let q = generate["quality"]["description"].as_str().unwrap();
     assert!(q.contains("krea2, krea2-aster") && !q.contains("qwen"), "{q}");
     for body in [
@@ -900,17 +902,19 @@ fn image_modes_are_translated_and_radium_only_fields_refused() {
     assert_eq!(v["received"], json!({"model": "krea2", "prompt": "p", "images": pic, "reference_position": "beside"}));
     // identity_edit by field: the edit LoRA ahead of the request's own stack (or profile).
     let (_, v) = post("/v1/images/generations?trace=1", json!({"model": "krea2", "prompt": "p", "mode": "identity_edit", "lora_profile": "aster"}));
-    assert_eq!(v["path"], "/v1/images/edits");
+    assert_eq!((v["path"].as_str(), v["received"]["ref_boost"].as_f64()), (Some("/v1/images/edits"), Some(2.0)));
     assert_eq!(v["received"]["loras"], json!([{"name": "example_edit_v2", "weight": 1.0}, {"name": "example_style_v1", "weight": 1.0},
                                               {"name": "example-style-a", "weight": 0.8}]));
-    let (_, v) = post("/v1/images/edits", json!({"model": "krea2-edit", "prompt": "p", "loras": [{"name": "mine", "weight": 0.5}]}));
+    let (_, v) = post("/v1/images/edits", json!({"model": "krea2-edit", "prompt": "p", "loras": [{"name": "mine", "weight": 0.5}], "ref_boost": 1.5}));
+    assert_eq!(v["received"]["ref_boost"], 1.5);
     assert_eq!(v["received"]["loras"], json!([{"name": "example_edit_v2", "weight": 1.0}, {"name": "mine", "weight": 0.5}]));
     // ... and with quality "high" from the MCP tools the variant's own edit-lora (same LoRA).
     let before = requests();
     // Refused here, never reaching the engine.
     let refused: &[(&str, Value, u16, &str)] = &[
         ("/v1/images/edits", json!({"model": "qwen-image", "prompt": "p", "mode": "identity_edit"}), 400, "has no identity edit"),
-        ("/v1/images/edits", json!({"model": "krea2", "prompt": "p", "mode": "enhance", "images": pic}), 501, "\"enhance\" is not served yet"),
+        ("/v1/images/edits", json!({"model": "krea2", "prompt": "p", "mode": "enhance", "images": pic}), 400, "model 'krea2' does not serve it"),
+        ("/v1/images/edits", json!({"model": "kroma-031", "prompt": "p", "mode": "enhance", "images": pic, "steps": 60}), 400, "at most 50 steps"),
         ("/v1/images/edits", json!({"model": "krea2", "prompt": "p", "mode": "sketch"}), 400, "\"sketch\" is not one"),
         ("/v1/images/generations", json!({"model": "krea2", "prompt": "p", "variations": 3}), 400, "`variations` is not served"),
         ("/v1/images/generations", json!({"model": "krea2", "prompt": "p", "variations": 2, "branch_at_percent": 75}), 400, "`variations` is not served"),
@@ -959,7 +963,7 @@ fn image_modes_are_translated_and_radium_only_fields_refused() {
     let f = &v["fields"];
     assert_eq!(v["path"], "/v1/images/edits");
     assert!(f.get("mode").is_none() && f.get("variations").is_none() && f.get("steps").is_none(), "{f}");
-    assert_eq!((f["num_inference_steps"].as_str(), f["reference_position"].as_str()), (Some("4"), Some("aligned")));
+    assert_eq!((f["num_inference_steps"].as_str(), f["reference_position"].as_str(), f["ref_boost"].as_str()), (Some("4"), Some("aligned"), Some("2.0")));
     assert_eq!(serde_json::from_str::<Value>(f["loras"].as_str().unwrap()).unwrap(),
                json!([{"name": "example_edit_v2", "weight": 1.0}, {"name": "example_style_v1", "weight": 0.8}]));
     assert_eq!(v["files"][0]["bytes"], 24);
@@ -969,7 +973,7 @@ fn image_modes_are_translated_and_radium_only_fields_refused() {
     let before = requests();
     for (fields, status) in [
         (&[("model", "krea2"), ("prompt", "x"), ("variations", "2")][..], 400),
-        (&[("model", "krea2"), ("prompt", "x"), ("mode", "enhance")][..], 501),
+        (&[("model", "krea2"), ("prompt", "x"), ("mode", "enhance")][..], 400),
         (&[("model", "kroma-mid"), ("prompt", "x")][..], 404),
     ] {
         assert_eq!(edit("/v1/images/edits", fields).status, status, "{fields:?}");
@@ -1021,4 +1025,51 @@ fn unload_and_park_map_to_the_fleets_admin_routes() {
     // The engine's own /admin stays refused through the proxy.
     assert_eq!(g.req("POST", "/admin/models/krea2/unload", &[("Authorization", &auth())], b"").status, 403);
     assert!(g.logs().contains("unload krea2-aster: 1 done"), "{}", g.logs());
+}
+
+/// mode "enhance" on a model that declares it: an edit with strength 0.25 and four times the
+/// request's steps (or the model's enhance-steps), written once; the client's strength keeps its
+/// steps. JSON and forms.
+#[test]
+fn enhance_is_an_edit_with_strength_over_four_times_the_steps() {
+    let s = Setup::new("enhance");
+    let g = s.start();
+    g.ready();
+    let pic = json!([{"image_url": "data:image/png;base64,AAAA"}]);
+    let post = |v: Value| g.post("/v1/images/generations", v).json();
+    let v = post(json!({"model": "kroma-031", "prompt": "p", "mode": "enhance", "images": pic, "steps": 6}));
+    assert_eq!(v["path"], "/v1/images/edits");
+    assert_eq!(v["received"], json!({"model": "kroma-031", "prompt": "p", "images": pic, "strength": 0.25, "num_inference_steps": 24}));
+    let v = post(json!({"model": "kroma-031", "prompt": "p", "mode": "enhance", "images": pic}));
+    assert_eq!(v["received"]["num_inference_steps"], 48);
+    let v = post(json!({"model": "kroma-031", "prompt": "p", "mode": "enhance", "images": pic, "num_inference_steps": 5}));
+    assert_eq!(v["received"]["num_inference_steps"], 20);
+    let v = post(json!({"model": "kroma-031", "prompt": "p", "mode": "enhance", "images": pic, "strength": 0.5, "steps": 6}));
+    assert_eq!(v["received"], json!({"model": "kroma-031", "prompt": "p", "images": pic, "strength": 0.5, "num_inference_steps": 6}));
+    // A form: the same, one num_inference_steps field.
+    let bnd = "----radenh";
+    let form = |fields: &[(&str, &str)]| {
+        let mut b = Vec::new();
+        for (k, v) in fields {
+            b.extend_from_slice(format!("--{bnd}\r\nContent-Disposition: form-data; name=\"{k}\"\r\n\r\n{v}\r\n").as_bytes());
+        }
+        b.extend_from_slice(format!("--{bnd}\r\nContent-Disposition: form-data; name=\"image\"; filename=\"a.png\"\r\nContent-Type: image/png\r\n\r\nPNGDATA\r\n--{bnd}--\r\n").as_bytes());
+        b
+    };
+    let ct = format!("multipart/form-data; boundary={bnd}");
+    let edit = |fields: &[(&str, &str)]| {
+        let body = form(fields);
+        let r = g.req("POST", "/v1/images/edits", &[("Authorization", &auth()), ("Content-Type", &ct)], &body);
+        assert_eq!(r.status, 200, "{}", r.text());
+        r.json()
+    };
+    for (fields, steps) in [
+        (&[("model", "kroma-031"), ("prompt", "x"), ("mode", "enhance"), ("steps", "3")][..], "12"),
+        (&[("model", "kroma-031"), ("prompt", "x"), ("mode", "enhance"), ("num_inference_steps", "5")][..], "20"),
+    ] {
+        let v = edit(fields);
+        let f = &v["fields"];
+        assert_eq!((f["num_inference_steps"].as_str(), f["strength"].as_str()), (Some(steps), Some("0.25")), "{v}");
+        assert!(f.get("mode").is_none() && f.get("steps").is_none(), "{f}");
+    }
 }

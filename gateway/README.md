@@ -97,8 +97,8 @@ for one ID, the engine's refusal passes on with its status (404 unknown, 409 pin
 1. The ID: a route of `routes.toml` applies its `set` and `defaults` and names its model; any
    other ID goes to the engine as it is. The reply carries `x-radiance-model`. A route with
    `refuse = "..."` is answered 501 with that message (krea2-dual). A route, or a model
-   gateway.toml names, whose model the engine does not list (it is not in radiance.yaml yet:
-   kroma, kroma-031, the upscalers, krea2-hq) is answered 404 "ID: model 'NAME' is not served yet
+   gateway.toml names, whose model the engine does not list (not in radiance.yaml, e.g. the
+   upscalers or krea2-hq) is answered 404 "ID: model 'NAME' is not served yet
    (the engine does not list it)" instead of the engine's refusal. That check starts once the
    engine has listed its models, and the list is read again before refusing.
 2. Radium's image fields (`src/images.rs`), on `/v1/images/*`, after the route's fields:
@@ -106,19 +106,25 @@ for one ID, the engine's refusal passes on with its status (404 unknown, 409 pin
      pictures (upstream reads references on its edits route only).
    - `mode = "identity_edit"`: removed; the request goes to `/v1/images/edits`, its default stack
      is the model's `edit-lora-profile`, and the model's `edit-lora` (example_edit_v2 at 1)
-     goes first in `loras`, any other mention of it taken out. A model without `edit-lora`: 400. With
-     `lora` or a `<lora:...>` tag instead of `loras`: 400.
-   - `mode = "enhance"`: 501 `not_implemented`, "mode "enhance" is not served yet: the new engine
-     has no image-to-image `strength` yet...". Once it has, `images::ENHANCE_SERVED = true` sends it
-     to `/v1/images/edits` without `mode` and with `strength` 0.25 (radium's Kroma enhancement
-     denoise) unless the client sent one.
+     goes first in `loras`, any other mention of it taken out; `ref_boost` is the model's
+     `edit-ref-boost` (2 for krea2) unless the client sent one. A model without `edit-lora`: 400.
+     With `lora` or a `<lora:...>` tag instead of `loras`: 400. This is the engine's grounded krea2
+     edit (patches 0028, 0029); krea2-edit is listed.
+   - `mode = "enhance"`, on a model with `enhance = true` (kroma, kroma-031; any other: 400):
+     removed; the request goes to `/v1/images/edits` (one picture) with `strength` 0.25 (radium's
+     Kroma enhancement denoise) and `num_inference_steps` four times the request's steps (`steps`,
+     else `num_inference_steps`, else the model's `enhance-steps`, 12), because the engine keeps the
+     last floor(steps x strength) steps: the client's count is the last quarter, as radium's
+     schedule was. At most 50 steps (the engine's 200). A client that sends its own `strength`
+     keeps its steps as sent (renamed as below).
    - any other `mode`: 400.
    - `variations`, `branch_at_percent`, `stages`: 400 "`variations` is not served: the new engine
      (upstream Radiance) has no shared-denoising variations..." (and likewise). Their neutral values
      (`variations: 1`, `stages: []`, null) are dropped.
    - `reference_position` and every other field pass on; the engine judges them.
 3. The LoRA profile (image routes): `lora_profile` from the request or the route becomes `loras`.
-4. On `/v1/images/*`, the old `steps` is renamed `num_inference_steps`.
+4. On `/v1/images/*`, the old `steps` is renamed `num_inference_steps` (unless enhance already
+   wrote it: one field, written once).
 
 A form (multipart) gets the same, its fields read as JSON where they parse (`variations=1`), `loras`
 written as JSON text.
@@ -189,10 +195,7 @@ model's capabilities.
 
 ## TODO
 
-- krea2-edit (`mode = "identity_edit"`) is translated (above) but unlisted until the engine side of
-  krea2's identity edit lands: its `listed = false` in routes.toml is the one switch. Then `mode =
-  "enhance"` is `images::ENHANCE_SERVED`, once the engine takes `strength`.
-- MCP: `reference_position` is sent for `image-reference-layout` models; upstream refuses it until
-  the engine accepts it.
+- Enhance is reachable over HTTP only: kroma's capabilities-in is text, so the MCP tools'
+  edit_image does not offer it, and they have no `mode` argument.
 - Per-model queue limits and 429s are the engine's now. The gateway has only `max-connections` and
   the hold.

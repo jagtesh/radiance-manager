@@ -529,10 +529,15 @@ pub(crate) async fn inference_body(
         if let Some(v) = loras {
             sets2.push(("loras".to_string(), v.to_string(), false));
         }
+        let text = |v: &Value| v.as_str().map(String::from).unwrap_or_else(|| v.to_string());
         for (k, v) in &plan.set {
-            sets2.push((k.to_string(), v.as_str().map(String::from).unwrap_or_else(|| v.to_string()), true));
+            sets2.push((k.to_string(), text(v), true));
         }
-        if image {
+        for (k, v) in &plan.replace {
+            sets2.push((k.to_string(), text(v), false));
+        }
+        // The rename after the plan, which may have taken `steps` out already (enhance).
+        if image && !plan.remove.contains(&"steps") {
             if let Some(steps) = field(&b, "steps") {
                 remove.push("steps");
                 sets2.push(("num_inference_steps".to_string(), steps, true));
@@ -568,6 +573,9 @@ pub(crate) async fn inference_body(
                 for (k, v) in &plan.set {
                     obj.entry(k.to_string()).or_insert_with(|| v.clone());
                 }
+                for (k, v) in &plan.replace {
+                    obj.insert(k.to_string(), v.clone());
+                }
             }
             let default = if image { cfg.default_profile(&target.model, plan.identity_edit()) } else { "" };
             if let Err(e) = crate::loras::expand_json(&mut obj, cfg.loras.as_ref(), cfg.lora_section(&target.model), default) {
@@ -597,8 +605,8 @@ pub(crate) async fn inference_body(
 
 /// The image plan for a request to `model`, or the refusal as a response.
 fn image_plan(cfg: &crate::config::Config, model: &str, field: &dyn Fn(&str) -> Option<Value>, pictures: bool) -> Result<images::Plan, Resp> {
-    let edit_lora = cfg.edit_lora(model).map_err(|e| error(StatusCode::INTERNAL_SERVER_ERROR, "configuration_error", &e))?;
-    images::plan(field, pictures, model, edit_lora).map_err(|r| {
+    let modes = cfg.modes(model).map_err(|e| error(StatusCode::INTERNAL_SERVER_ERROR, "configuration_error", &e))?;
+    images::plan(field, pictures, model, &modes).map_err(|r| {
         error(StatusCode::from_u16(r.status).unwrap_or(StatusCode::BAD_REQUEST), r.kind, &r.message)
     })
 }

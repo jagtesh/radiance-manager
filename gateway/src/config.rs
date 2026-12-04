@@ -207,6 +207,16 @@ pub struct ModelSpec {
     /// Radium's `image-edit-lora-profile`.
     #[serde(default)]
     pub edit_lora_profile: String,
+    /// The identity edit's `ref_boost` when the client sends none (radium's
+    /// pipeline.identity_ref_boost).
+    #[serde(default)]
+    pub edit_ref_boost: Option<f64>,
+    /// The model serves `mode = "enhance"`: an edit with `strength` (crate::images).
+    #[serde(default)]
+    pub enhance: bool,
+    /// An enhance request's steps when it gives none (the engine runs four times as many).
+    #[serde(default)]
+    pub enhance_steps: Option<u64>,
 }
 
 impl ModelSpec {
@@ -310,6 +320,16 @@ impl Config {
             .and_then(|s| s.lora(key))
             .ok_or_else(|| format!("edit-lora = {:?}: {key} is not one of [{section}]'s LoRAs in {}", spec.edit_lora, cat.path.display()))?;
         Ok(Some((lora.engine_name.clone(), weight)))
+    }
+    /// What gateway.toml says of the model's image modes (crate::images).
+    pub fn modes(&self, model: &str) -> Result<crate::images::Modes, String> {
+        let s = self.model(model);
+        Ok(crate::images::Modes {
+            edit_lora: self.edit_lora(model)?,
+            edit_ref_boost: s.edit_ref_boost,
+            enhance: s.enhance,
+            enhance_steps: s.enhance_steps,
+        })
     }
     /// The profile a request gets when it names none and no LoRAs: for an identity edit its
     /// `edit-lora-profile` (else `lora-profile`), otherwise `lora-profile`.
@@ -453,6 +473,22 @@ pub fn load_text(path: &Path, text: &str) -> Result<Config, String> {
             return Err(format!("{ps}: [models.{name}] edit-lora-profile needs edit-lora"));
         }
         cfg.edit_lora(name).map_err(|e| format!("{ps}: [models.{name}] {e}"))?;
+        if let Some(b) = s.edit_ref_boost {
+            if s.edit_lora.is_empty() {
+                return Err(format!("{ps}: [models.{name}] edit-ref-boost needs edit-lora"));
+            }
+            if !b.is_finite() || b < 0.0 {
+                return Err(format!("{ps}: [models.{name}] edit-ref-boost = {b}: must be a number >= 0"));
+            }
+        }
+        if let Some(n) = s.enhance_steps {
+            if !s.enhance {
+                return Err(format!("{ps}: [models.{name}] enhance-steps needs enhance = true"));
+            }
+            if !(1..=50).contains(&n) {
+                return Err(format!("{ps}: [models.{name}] enhance-steps = {n}: must be in [1, 50] (the engine runs four times as many, at most 200)"));
+            }
+        }
     }
     if let Some(p) = cfg.routes_file.clone() {
         let (routes, warnings) = crate::routes::load(&cfg, &p)?;
@@ -571,6 +607,15 @@ mod tests {
         assert!(load("[models.krea2]\nedit-lora = \"id:0\"\n").unwrap_err().contains("nonzero"));
         assert!(load("[models.krea2]\nedit-lora-profile = \"edit\"\n").unwrap_err().contains("needs edit-lora"));
         assert!(load("[models.krea2]\nedit-lora = \"id\"\nedit-lora-profile = \"nope\"\n").unwrap_err().contains("unknown LoRA profile"));
+        // edit-ref-boost and enhance.
+        let c = load("[models.krea2]\nedit-lora = \"id\"\nedit-ref-boost = 2\n[models.kroma]\nenhance = true\nenhance-steps = 12\n").unwrap();
+        let m = c.modes("krea2").unwrap();
+        assert_eq!((m.edit_ref_boost, m.enhance), (Some(2.0), false));
+        let m = c.modes("kroma").unwrap();
+        assert_eq!((m.edit_lora.is_none(), m.enhance, m.enhance_steps), (true, true, Some(12)));
+        assert!(load("[models.krea2]\nedit-ref-boost = 2\n").unwrap_err().contains("needs edit-lora"));
+        assert!(load("[models.kroma]\nenhance-steps = 12\n").unwrap_err().contains("needs enhance"));
+        assert!(load("[models.kroma]\nenhance = true\nenhance-steps = 51\n").unwrap_err().contains("[1, 50]"));
         std::fs::remove_dir_all(&d).unwrap();
     }
 
