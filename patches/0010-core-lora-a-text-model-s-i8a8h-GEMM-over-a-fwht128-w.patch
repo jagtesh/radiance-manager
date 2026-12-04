@@ -1,0 +1,112 @@
+From 210c131334675175c7234b19be5afab2e1a0b501 Mon Sep 17 00:00:00 2001
+From: Jagtesh Chadha <27375+jagtesh@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 02:21:28 +0000
+Subject: [PATCH] core/lora: a text model's i8a8h GEMM over a fwht128 weight
+ carries a runtime LoRA
+
+accepts_fwht128_input admitted the Hadamard-basis site (A packed in the weight's 128-wide basis,
+pack_fwht128_row) only in a generator and only over int8 codes. The activation an i8a8h GEMM reads
+is had_quant_act_i8g's row-major H128(x) int8 codes with an f32 scale per (row, 128 or 256)
+whatever codes the weight keeps and whichever kind of model declares it: an IQR trellis, signed,
+zero-point or table weight decodes to the same int8 grid inside the GEMM. lora_declare already
+checks the codes and scales such a GEMM reads, the builder already declines the gated fold over a
+targeted gate_up, and libr4d's lora_shrink_wmma_q serves i8 activations with their scale stream.
+
+So the site gate admits gemm_nt_q at i8a8h over any fwht128 weight; the asymmetric w4a8i8_asym
+path stays as it was (generators only). With no adapter configured nothing changes (the gate is
+not consulted).
+
+Measured on one R9700 with text-model IQ4R-L (qwen35_w8a8, trellis trunk) and the rank-32 adapter
+adapter (q/k/v/o, gate/up/down): 192 weights carry it, as on radium; temperature-0 answers match
+radium's adapted answer word for word, and on the prefixes the adapter moves, the adapted
+distribution is ten times closer to radium's adapted one than to radium's base (docs/results/
+lora-text.md in radman). Decode at 15 draft nodes: 106.6 / 93.6 tok/s with the adapter, 120.2 /
+107.8 without; the base's greedy text is unchanged.
+
+Radman: candidate
+---
+ core/lora/lora.cpp  | 10 +++++++---
+ tests/lora_test.cpp | 38 ++++++++++++++++++++++++++++++++++++++
+ 2 files changed, 45 insertions(+), 3 deletions(-)
+
+diff --git a/core/lora/lora.cpp b/core/lora/lora.cpp
+index be84fab2..e030dcbf 100644
+--- a/core/lora/lora.cpp
++++ b/core/lora/lora.cpp
+@@ -327,17 +327,21 @@ void compositions(int P, int n, std::vector<std::vector<std::pair<int, int>>>* o
+ constexpr int64_t kLoraTransformWidth = 128;
+ 
+ /* These paths read row-major, unnormalised H128(x) codes plus their scales. The INT8 scale
+- * group may cover two transforms. The asymmetric U4 path shares the same input basis. */
++ * group may cover two transforms. The asymmetric U4 path shares the same input basis. At i8a8h
++ * the activation is had_quant_act_i8g's whatever codes the weight keeps (int8, or a narrower form
++ * the GEMM decodes to the int8 grid: an IQR trellis, signed, zero-point or table codes), in a
++ * generator or a text model alike; lora_declare checks the codes and scales the GEMM reads. */
+ bool accepts_fwht128_input(const Program& prog, const OpInfo& op, const WeightInfo& w) {
+-    if (!gen_scope(prog) || op.op != "gemm_nt_q" || !w.enc_known ||
++    if (op.op != "gemm_nt_q" || !w.enc_known ||
+         w.enc.n_planes == 0 ||
+         std::strncmp(w.enc.transform, "fwht128", RAD_ENC_STR) != 0)
+         return false;
+     const char* dtype = op.base.get_s("dtype");
+     long long group = 0;
+     if (!dtype || !op.base.get_i("group", &group)) return false;
+-    if (std::strcmp(dtype, "i8a8h") == 0 && w.enc.plane[0].dtype == RAD_I8)
++    if (std::strcmp(dtype, "i8a8h") == 0)
+         return group == kLoraTransformWidth || group == 2 * kLoraTransformWidth;
++    if (!gen_scope(prog)) return false;
+     if (std::strcmp(dtype, "w4a8i8_asym") != 0 || group != kLoraTransformWidth ||
+         w.enc.plane[0].dtype != RAD_U4 || !rad_enc_is(&w.enc, "affine") || w.enc.n_planes != 3)
+         return false;
+diff --git a/tests/lora_test.cpp b/tests/lora_test.cpp
+index eeffea34..06a9e415 100644
+--- a/tests/lora_test.cpp
++++ b/tests/lora_test.cpp
+@@ -1096,6 +1096,44 @@ TEST(a_plain_gemm_over_a_transformed_weight_is_a_site) {
+     CHECK_EQ(s.size(), (size_t)1);
+ }
+ 
++/* A text model's quantised GEMM at i8a8h is fed had_quant_act_i8g's row-major H128(x) codes, so a
++ * weight stored in the fwht128 basis is a site there with A packed in that basis, whatever codes
++ * the weight keeps (int8, or a narrower form decoded to the int8 grid: here a trellis's u4). */
++TEST(a_text_gemm_at_i8a8h_over_a_rotated_weight_is_a_hadamard_site) {
++    const RadModelMeta meta = llama_meta();
++    const RadBuildCtx ctx = ctx_for(0, 1);
++    Builder b(empty_registry(), meta, ctx);
++    b.set_sources([](const std::string& name, const Program&, WeightSource* out) {
++        if (name != "blk.0.attn_q.weight") return (int)RAD_E_NOTFOUND;
++        rad_enc_clear(&out->enc);
++        rad_enc_copy_str(out->enc.scheme, "trellis");
++        rad_enc_copy_str(out->enc.transform, "fwht128");
++        rad_enc_add_plane(&out->enc, "codes", RAD_U4, 1, 1);
++        rad_enc_add_plane(&out->enc, "scale", RAD_BF16, 1, 128);
++        out->rank = 2; out->shape[0] = 128; out->shape[1] = 256;
++        return (int)RAD_OK;
++    });
++    AR::map_copy(&b, "blk.0.attn_q.weight", "model.layers.0.self_attn.q_proj.weight");
++    RadWeightDecl d{};
++    d.dtype = RAD_U4; d.rank = 2; d.shape[0] = 128; d.shape[1] = 256;
++    d.access = RAD_ACCESS_PER_TOKEN; d.shard = RAD_SHARD_NONE; d.group = AR::grp_layer(0);
++    const rad_weight wq = rad_decl_weight(&b, "blk.0.attn_q.weight", &d);
++    REQUIRE(wq);
++    REQUIRE(b.program().weights[wq].enc_known);
++    const uint32_t gi = push_op(b, gemm_op("gemm_nt_q", 128, 256, "i8a8h", 1, 64, { wq }, { 2 }, true));
++    const lora::TargetSet t{ "q_proj" };
++    std::vector<lora::UnsupportedUse> un;
++    CHECK_EQ(lora::find_unsupported_uses(b.program(), t, &un), 0);
++    std::vector<lora::Site> s;
++    std::string err;
++    REQUIRE_EQ(lora::build_sites(b.program(), t, 16, &s, &err), RAD_OK);
++    REQUIRE_EQ(s.size(), (size_t)1);
++    CHECK(s[0].fwht128_input);
++    /* A scale group that is not the transform's width (or twice it) is not that basis. */
++    b.program().ops[gi].base.set_i("group", 64);
++    CHECK_EQ(lora::find_unsupported_uses(b.program(), t, &un), 1);
++}
++
+ TEST(declare_refuses_a_model_that_does_not_generate_text) {
+     const RadModelMeta meta = llama_meta();
+     const RadBuildCtx ctx = ctx_for(0, 1);
+-- 
+2.53.0
+
