@@ -28,3 +28,7 @@
 # image to image (`strength`): kroma's enhance is this at 0.25
 0034-gen-image-to-image-strength-through-the-repaint-mach.patch
 0035-krea2-repaint-buffers-so-a-picture-can-start-the-ima.patch
+# a park keeps the prefix cache's conversations (park-keep-kv)
+0040-fleet-a-park-keeps-the-prefix-cache-s-conversations-.patch
+# a pixel generator: the ESRGAN upscalers (plugins/esrgan) through /v1/images/edits
+0045-gen-a-pixel-generator-an-upscaler-one-picture-in-a-l.patch
