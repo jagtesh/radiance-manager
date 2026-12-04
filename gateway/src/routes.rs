@@ -267,7 +267,7 @@ mod tests {
         assert!(!route("krea2-dual").listed && route("krea2-dual").refuse.contains("no such sampler"));
         // Every image route goes to a model gateway.toml or radiance.yaml knows.
         for (id, r) in &c.routes {
-            assert!(["krea2", "krea2-hq", "qwen-image", "moss", "kroma", "kroma-031", "radiance-swift"].contains(&r.model.as_str()), "{id}: {}", r.model);
+            assert!(["krea2", "krea2-hq", "qwen-image", "moss", "kroma", "kroma-031", "radiance-swift", "inkling-2-mini"].contains(&r.model.as_str()), "{id}: {}", r.model);
         }
     }
 }

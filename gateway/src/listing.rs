@@ -149,7 +149,10 @@ fn route_card(gw: &Gateway, known: &[String], live: bool, id: &str, t: &Target, 
     let cfg = gw.cfg();
     let spec = cfg.model(&t.model);
     let served = |m: &str| known.iter().any(|k| k == m);
-    if !t.listed || !spec.listed || !served(&t.model) || (live && t.set_model().is_some_and(|m| !served(m))) {
+    // The engine lists an adapter id (BASE:ADAPTER) only while its base is loaded, so a cold base
+    // stands for its adapters: the route stays listed across parks and before the first load.
+    let reachable = |m: &str| served(m) || m.split_once(':').is_some_and(|(base, _)| served(base));
+    if !t.listed || !spec.listed || !served(&t.model) || (live && t.set_model().is_some_and(|m| !reachable(m))) {
         return None;
     }
     let mut card = json!({ "id": id, "object": "model", "created": gw.started_unix, "owned_by": "radiance", "parent": t.model });
