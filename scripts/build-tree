@@ -1,0 +1,18 @@
+#!/bin/sh
+# build-tree BUILD_DIR [ninja args] -- build one engine tree, one build at a time on this machine.
+#
+# Every engine build here goes through this script (scripts/build-engine and each agent's own
+# tree): it waits for /tmp/radman-build.lock, so builds queue instead of running side by side.
+# Three full builds at once took over an hour each on 2026-12-04. The lock is for compiling only;
+# the card has its own lock (/tmp/radiance-gpu-experiments.lock), taken while an engine runs.
+set -eu
+[ $# -ge 1 ] || { echo "usage: build-tree BUILD_DIR [ninja args]" >&2; exit 2; }
+DIR=$1; shift
+ROCM_BIN=${ROCM_BIN:-/opt/rocm/core-10.0/bin}
+PATH="$ROCM_BIN:$PATH"; export PATH
+exec 8>/tmp/radman-build.lock
+if ! flock -n 8; then
+    echo "build-tree: another build holds /tmp/radman-build.lock; waiting" >&2
+    flock 8
+fi
+exec nice ninja -C "$DIR" "$@"

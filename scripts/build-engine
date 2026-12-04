@@ -36,5 +36,5 @@ if [ -s "$ROOT/patches/series" ]; then
     done
 fi
 cmake -S "$SRC" -B "$OUT" -G Ninja -DRAD_WITH_HIP=ON -DCMAKE_PREFIX_PATH="$ROCM_PATH" ${CMAKE_ARGS:-} >/dev/null
-flock /tmp/radiance-gpu-experiments.lock nice cmake --build "$OUT" -j"$(nproc)"
+"$ROOT/scripts/build-tree" "$OUT"
 echo "build-engine: $(git -C "$SRC" describe --tags --always) + $(grep -cvE '^[[:space:]]*(#|$)' "$ROOT/patches/series" 2>/dev/null || echo 0) patches -> $OUT"
