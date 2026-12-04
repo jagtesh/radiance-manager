@@ -1,0 +1,112 @@
+/* libradium -- radman's out-of-tree kernel library: the rows radium had and upstream libr4d does
+ * not. Listed before libr4d in `server.kernels` (docs/PLUGIN.md §13); it declares only ops no
+ * other library declares, so it fixes their schemas and shadows nothing.
+ *
+ *   lora_shrink_offset, lokr_mix   the exact path of a generator's full-factor LoKr
+ *                                  (core/lora/lokr.cpp, patch 0023), radium_lokr.hip
+ *
+ * Schemas, constraints and priorities are radium's libr4d rows (r4d_rows.cpp), so the same row
+ * resolves for the same geometry and the bytes are radium's.
+ */
+#include "rad_abi.h"
+#include "rad_abi_layout.h"
+
+#include <cstdint>
+
+extern "C" {
+int     radium_lora_shrink_offset(const RadArgs*, RadStream);
+int     radium_lora_shrink_offset_wmma(const RadArgs*, RadStream);
+int64_t radium_lora_shrink_wmma_scratch(const RadArgs*);
+int     radium_lokr_mix(const RadArgs*, RadStream);
+}
+
+#define ROW(a) (a), (int)(sizeof(a) / sizeof((a)[0]))
+#define P_INT(k) { (k), RAD_P_INT, RAD_REQUIRED, 0 }
+#define P_STR(k) { (k), RAD_P_STR, RAD_REQUIRED, 0 }
+#define C_LE(k, v) { (k), RAD_C_LE, (long long)(v), nullptr }
+#define C_GE(k, v) { (k), RAD_C_GE, (long long)(v), nullptr }
+#define C_DIV(k, v) { (k), RAD_C_DIV, (long long)(v), nullptr }
+#define C_IN(k, s) { (k), RAD_C_IN, 0, (s) }
+#define NOTUNE nullptr, 0, nullptr
+
+namespace {
+
+/* radium's R4D_PRIO_LORA_TILED / R4D_PRIO_LORA_SCALAR. */
+enum { kPrioTiled = 60, kPrioScalar = 50 };
+
+const RadParamSpec pLoraShrinkOffset[] = { P_INT("M"), P_INT("K"), P_INT("R"), P_INT("S"),
+                                           P_INT("group"), P_INT("group_offset"), P_STR("dtype") };
+const RadOperandSpec oLoraShrink[] = {
+    { "a", RAD_OPD_IN, 0 }, { "a_scale", RAD_OPD_IN, 1 }, { "slot", RAD_OPD_IN, 0 },
+    { "lora_a", RAD_OPD_IN, 0 }, { "t", RAD_OPD_OUT, 0 },
+};
+const RadParamSpec pLokrMix[] = { P_INT("M"), P_INT("A"), P_INT("B"), P_INT("C"), P_INT("S"), P_STR("dtype") };
+const RadOperandSpec oLokrMix[] = {
+    { "t", RAD_OPD_IN, 0 }, { "slot", RAD_OPD_IN, 0 }, { "w1", RAD_OPD_IN, 0 }, { "y", RAD_OPD_INOUT, 0 },
+};
+
+const RadOpSchema kSchemas[] = {
+    { "lora_shrink_offset", ROW(pLoraShrinkOffset), ROW(oLoraShrink),
+      "lora_shrink whose activation scale is read at group (k + group_offset) / group: t[m, j] = "
+      "sum_k x(m, k) A[slot[m], j, k]. Invalid slots leave t untouched." },
+    { "lokr_mix", ROW(pLokrMix), ROW(oLokrMix),
+      "y[m,i*C+k] += sum_j w1[slot[m],i,j]*t[m,j*C+k], f32 accumulate, one rounding to y dtype. "
+      "Invalid slots leave y untouched." },
+};
+
+const RadConstraint cLoraShrink[] = {
+    C_GE("R", 1), C_LE("R", 65536), C_GE("S", 1), C_LE("S", 1048576),
+    C_IN("dtype", "bf16 f16 f32 fp8_e4m3 fp8_e5m2 i8"),
+};
+const RadConstraint cLoraShrinkWmmaQ[] = {
+    C_GE("R", 1), C_LE("R", 65536), C_GE("S", 1), C_LE("S", 1048576),
+    C_IN("dtype", "fp8_e4m3 fp8_e5m2 i8"), C_GE("group", 32), C_DIV("group", 32),
+};
+const RadConstraint cLokrMix[] = {
+    C_GE("A", 1), C_LE("A", 65536), C_GE("B", 1), C_LE("B", 65536),
+    C_GE("C", 1), C_LE("C", 1048576), C_GE("S", 1), C_LE("S", 1048576),
+    C_IN("dtype", "bf16 f16 f32"),
+};
+
+const RadKernelInfo kRows[] = {
+    { "lora_shrink_offset_scalar", "lora_shrink_offset", "gemm",
+      "LoRA shrink with explicit activation scale offset", "positive group and 0 <= offset < group",
+      "bf16 / f16 / f32 or scaled fp8 / i8 a; bf16 lora_a; i32 slot; f32 t",
+      RAD_DOMAIN_DEVICE, kPrioScalar, ROW(cLoraShrink), NOTUNE,
+      nullptr, nullptr, radium_lora_shrink_offset, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, 0 },
+    { "lora_shrink_offset_wmma", "lora_shrink_offset", "gemm",
+      "LoRA shrink with explicit activation scale offset, tiled where aligned",
+      "group and offset use 32-column tiles; otherwise scalar",
+      "scaled fp8 / i8 a; bf16 lora_a; i32 slot; f32 t",
+      RAD_DOMAIN_DEVICE, kPrioTiled, ROW(cLoraShrinkWmmaQ), NOTUNE,
+      nullptr, nullptr, radium_lora_shrink_offset_wmma, radium_lora_shrink_wmma_scratch,
+      nullptr, nullptr, nullptr, nullptr, nullptr, 0 },
+    { "lokr_mix_scalar", "lokr_mix", "gemm",
+      "exact Kronecker W1 mixing over W2 products; invalid slots leave output untouched",
+      "positive A,B,C,S; strided input and output; f32 accumulation in j order",
+      "f32 or bf16 t; f32 w1; i32 slot; bf16 / f16 / f32 y",
+      RAD_DOMAIN_DEVICE, kPrioScalar, ROW(cLokrMix), NOTUNE,
+      nullptr, nullptr, radium_lokr_mix, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, 0 },
+};
+
+}  // namespace
+
+RAD_PLUGIN_ABI_LAYOUT_EXPORT
+extern "C" uint32_t rad_plugin_abi_version(void) { return RAD_ABI_VERSION; }
+
+extern "C" const RadPluginInfo* rad_plugin_info(void) {
+    static const RadPluginInfo i = {
+        RAD_PLUGIN_KERNEL, "libradium", "0.1",
+        "radman's rows upstream libr4d lacks: the exact full-factor LoKr ops", "gfx1201",
+    };
+    return &i;
+}
+
+extern "C" int rad_kernel_schema_count(void) { return (int)(sizeof(kSchemas) / sizeof(kSchemas[0])); }
+extern "C" const RadOpSchema* rad_kernel_schema_at(int i) {
+    return i >= 0 && i < rad_kernel_schema_count() ? &kSchemas[i] : nullptr;
+}
+extern "C" int rad_kernel_count(void) { return (int)(sizeof(kRows) / sizeof(kRows[0])); }
+extern "C" const RadKernelInfo* rad_kernel_at(int i) {
+    return i >= 0 && i < rad_kernel_count() ? &kRows[i] : nullptr;
+}
