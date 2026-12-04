@@ -8,6 +8,8 @@ set -eu
 B=$1; S=$2; P=$3
 mkdir -p "$P/include/radiance" "$P/lib/cmake/radiance" "$P/share/radiance"
 cp "$S"/abi/*.h "$P/include/radiance/"
+mkdir -p "$P/include/radiance/arch"
+cp "$S"/arch/common/*.h "$P/include/radiance/arch/"   # arch/CMakeLists.txt installs them there
 cp "$B/radiance-config.cmake" "$B/radiance-config-version.cmake" "$S/cmake/RadAddPlugin.cmake" \
    "$P/lib/cmake/radiance/"
 cp "$B"/CMakeFiles/Export/*/radianceTargets*.cmake "$P/lib/cmake/radiance/"

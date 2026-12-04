@@ -4,6 +4,8 @@
  *
  *   lora_shrink_offset, lokr_mix   the exact path of a generator's full-factor LoKr
  *                                  (core/lora/lokr.cpp, patch 0023), radium_lokr.hip
+ *   leaky_relu, scale_add          the ESRGAN-family upscalers' activations and scaled residuals
+ *                                  (plugins/esrgan), radium_elem.hip
  *
  * Schemas, constraints and priorities are radium's libr4d rows (r4d_rows.cpp), so the same row
  * resolves for the same geometry and the bytes are radium's.
@@ -18,11 +20,14 @@ int     radium_lora_shrink_offset(const RadArgs*, RadStream);
 int     radium_lora_shrink_offset_wmma(const RadArgs*, RadStream);
 int64_t radium_lora_shrink_wmma_scratch(const RadArgs*);
 int     radium_lokr_mix(const RadArgs*, RadStream);
+int     radium_leaky_relu(const RadArgs*, RadStream);
+int     radium_scale_add(const RadArgs*, RadStream);
 }
 
 #define ROW(a) (a), (int)(sizeof(a) / sizeof((a)[0]))
 #define P_INT(k) { (k), RAD_P_INT, RAD_REQUIRED, 0 }
 #define P_STR(k) { (k), RAD_P_STR, RAD_REQUIRED, 0 }
+#define P_F64O(k) { (k), RAD_P_F64, RAD_OPTIONAL, 0 }
 #define C_LE(k, v) { (k), RAD_C_LE, (long long)(v), nullptr }
 #define C_GE(k, v) { (k), RAD_C_GE, (long long)(v), nullptr }
 #define C_DIV(k, v) { (k), RAD_C_DIV, (long long)(v), nullptr }
@@ -33,6 +38,8 @@ namespace {
 
 /* radium's R4D_PRIO_LORA_TILED / R4D_PRIO_LORA_SCALAR. */
 enum { kPrioTiled = 60, kPrioScalar = 50 };
+/* radium's R4D_PRIO_ONLY: the one row of its op. */
+enum { kPrioOnly = 50 };
 
 const RadParamSpec pLoraShrinkOffset[] = { P_INT("M"), P_INT("K"), P_INT("R"), P_INT("S"),
                                            P_INT("group"), P_INT("group_offset"), P_STR("dtype") };
@@ -44,6 +51,10 @@ const RadParamSpec pLokrMix[] = { P_INT("M"), P_INT("A"), P_INT("B"), P_INT("C")
 const RadOperandSpec oLokrMix[] = {
     { "t", RAD_OPD_IN, 0 }, { "slot", RAD_OPD_IN, 0 }, { "w1", RAD_OPD_IN, 0 }, { "y", RAD_OPD_INOUT, 0 },
 };
+const RadParamSpec pLeaky[] = { P_INT("M"), P_INT("n"), P_STR("dtype"), P_F64O("slope") };
+const RadParamSpec pScaleAdd[] = { P_INT("M"), P_INT("n"), P_STR("dtype"), P_F64O("scale") };
+const RadOperandSpec oUnary[] = { { "x", RAD_OPD_IN, 0 }, { "y", RAD_OPD_OUT, 0 } };
+const RadOperandSpec oScaleAdd[] = { { "x", RAD_OPD_IN, 0 }, { "r", RAD_OPD_IN, 0 }, { "y", RAD_OPD_OUT, 0 } };
 
 const RadOpSchema kSchemas[] = {
     { "lora_shrink_offset", ROW(pLoraShrinkOffset), ROW(oLoraShrink),
@@ -52,6 +63,11 @@ const RadOpSchema kSchemas[] = {
     { "lokr_mix", ROW(pLokrMix), ROW(oLokrMix),
       "y[m,i*C+k] += sum_j w1[slot[m],i,j]*t[m,j*C+k], f32 accumulate, one rounding to y dtype. "
       "Invalid slots leave y untouched." },
+    { "leaky_relu", ROW(pLeaky), ROW(oUnary),
+      "y = x >= 0 ? x : x * slope (slope 0.01 when absent), the product rounded once." },
+    { "scale_add", ROW(pScaleAdd), ROW(oScaleAdd),
+      "y = x * scale + r (scale 1 when absent): the product and the sum in f32, unfused, "
+      "rounded once into y. A residual through its scale." },
 };
 
 const RadConstraint cLoraShrink[] = {
@@ -67,6 +83,7 @@ const RadConstraint cLokrMix[] = {
     C_GE("C", 1), C_LE("C", 1048576), C_GE("S", 1), C_LE("S", 1048576),
     C_IN("dtype", "bf16 f16 f32"),
 };
+const RadConstraint cBf16Row[] = { C_IN("dtype", "bf16") };
 
 const RadKernelInfo kRows[] = {
     { "lora_shrink_offset_scalar", "lora_shrink_offset", "gemm",
@@ -87,6 +104,16 @@ const RadKernelInfo kRows[] = {
       "f32 or bf16 t; f32 w1; i32 slot; bf16 / f16 / f32 y",
       RAD_DOMAIN_DEVICE, kPrioScalar, ROW(cLokrMix), NOTUNE,
       nullptr, nullptr, radium_lokr_mix, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, 0 },
+    { "leaky_relu_bf16", "leaky_relu", "elem", "x or x * slope",
+      "any n; both row pitches read off the operands",
+      "bf16 in and out, the product in f32 rounded once",
+      RAD_DOMAIN_DEVICE, kPrioOnly, ROW(cBf16Row), NOTUNE,
+      nullptr, nullptr, radium_leaky_relu, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, 0 },
+    { "scale_add_bf16", "scale_add", "elem", "x * scale + r",
+      "any n; the three row pitches read off the operands, y may alias x or r",
+      "bf16 in and out, f32 product and sum unfused, one rounding",
+      RAD_DOMAIN_DEVICE, kPrioOnly, ROW(cBf16Row), NOTUNE,
+      nullptr, nullptr, radium_scale_add, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, 0 },
 };
 
 }  // namespace
@@ -97,7 +124,7 @@ extern "C" uint32_t rad_plugin_abi_version(void) { return RAD_ABI_VERSION; }
 extern "C" const RadPluginInfo* rad_plugin_info(void) {
     static const RadPluginInfo i = {
         RAD_PLUGIN_KERNEL, "libradium", "0.1",
-        "radman's rows upstream libr4d lacks: the exact full-factor LoKr ops", "gfx1201",
+        "radman's rows upstream libr4d lacks: the exact full-factor LoKr ops, leaky_relu, scale_add", "gfx1201",
     };
     return &i;
 }

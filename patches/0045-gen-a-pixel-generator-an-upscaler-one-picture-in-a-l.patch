@@ -1,0 +1,1082 @@
+From c2819e54c4ee796e8a5e9080e74bf93280e232a1 Mon Sep 17 00:00:00 2001
+From: Jagtesh Chadha <27375+jagtesh@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 04:57:53 +0000
+Subject: [PATCH] gen: a pixel generator (an upscaler) -- one picture in, a
+ larger one out on /v1/images/edits
+
+Upstream's image generators are diffusion pipelines (prompt, sampler, KV, a u8 picture), and its
+only upscale pass is the video latent's. A picture upscaler (radium's ESRGAN family) needs none of
+that: a tile in, the tile times a factor out. This adds it without changing the ABI.
+
+A generator declared with layout 3 (Program::kGenLayoutPixels; abi/rad_builder.h is unchanged, a
+plugin writes 3) reads RadGeneratorDecl's geometry as an upscaler's: latent_scale the factor,
+size_multiple the tile, slot_rows the overlap, ref_area the largest picture, image_out a device bf16
+output tile. The builder validates it on its own branch (no template, no sampler).
+
+core/gen/upscale.{h,cpp}: the host tiler (radium's arch/esrgan/esrgan.cpp upscale(): overlapping
+tiles, a linear feather of factor x overlap, a clamp, the alpha resampled bilinearly from the
+source) and an IPassDriver that runs one RAD_GEN_PASS_DECODE a tile: `px` the tile as bf16 RGB in
+[0, 1] packed at its width, px_h {0, h, w}, dec_height/width the output tile; the output is read
+back from image_out. One picture at a time a model; the engine's generator loop is unchanged.
+
+The server: an IUpscaler in ServerDeps. /v1/images/edits with one picture (multipart or data URL)
+returns it upscaled as b64_json (png, jpeg or webp; alpha kept unless jpeg); the prompt is accepted
+and unused so edit clients work; /v1/images/generations is 501; capabilities say image_edit and
+image_upscale (the factor).
+
+Tests: gen_test (a nearest-neighbour stand-in comes back as the whole picture's upscale whatever
+the cut; alpha kept; oversize, wrong tile output and cancel refused), build_test (layout 3
+declares, and is refused with a short or u8 output, an overlap of half the tile, 4 channels).
+Live: plugins/esrgan's three models, bit-identical to radium (docs/results/upscalers.md).
+
+Radman: candidate
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ core/build/rad_builder.cpp |  37 +++++
+ core/engine.cpp            |  40 ++++-
+ core/engine.h              |   3 +-
+ core/engine_bringup.cpp    |   4 +-
+ core/gen/upscale.cpp       | 299 +++++++++++++++++++++++++++++++++++++
+ core/gen/upscale.h         | 126 ++++++++++++++++
+ core/rad_core.h            |   4 +
+ core/server/admin.cpp      |   5 +-
+ core/server/iface.h        |  21 ++-
+ core/server/images.cpp     | 126 +++++++++++++++-
+ core/server/server.h       |   4 +
+ docs/GUIDE.md              |   2 +-
+ tests/build_test.cpp       |  47 ++++++
+ tests/gen_test.cpp         |  81 ++++++++++
+ 14 files changed, 788 insertions(+), 11 deletions(-)
+ create mode 100644 core/gen/upscale.cpp
+ create mode 100644 core/gen/upscale.h
+
+diff --git a/core/build/rad_builder.cpp b/core/build/rad_builder.cpp
+index d2fddee0..3661d321 100644
+--- a/core/build/rad_builder.cpp
++++ b/core/build/rad_builder.cpp
+@@ -1448,6 +1448,43 @@ int Builder::declare_generator(const RadGeneratorDecl* d) {
+                 : prog_.is_video_generator() ? "a video generator" : "a shape generator");
+         return RAD_E_STATE;
+     }
++    if (d->layout == Program::kGenLayoutPixels) {
++        /* A pixel generator (core/gen/upscale.h): a factor, a tile, an overlap, a largest picture
++         * and a bf16 output tile; no prompt, no sampler, no conditioning. */
++        const int64_t t = d->size_multiple, ov = d->slot_rows;
++        if (d->latent_scale < 1 || d->latent_scale > 16 || t < 16 || t > 4096 || ov < 0 ||
++            2 * ov >= t || d->max_tokens < t * t || d->ref_area < t || d->pixel_channels != 3) {
++            err(RAD_E_INVAL, "declare_generator '%s': a pixel generator needs a factor of 1..16, a "
++                             "tile of 16..4096, an overlap under half the tile, max_tokens the "
++                             "tile's pixels and 3 channels (factor %lld, tile %lld, overlap %lld, "
++                             "max %lld, %lld channels)", nm, (long long)d->latent_scale,
++                (long long)t, (long long)ov, (long long)d->max_tokens, (long long)d->pixel_channels);
++            return RAD_E_INVAL;
++        }
++        if (d->image_out == RAD_NULL_HANDLE || (size_t)d->image_out >= prog_.buffers.size()) {
++            err(RAD_E_INVAL, "declare_generator '%s': image_out %u is not a declared buffer", nm,
++                (unsigned)d->image_out);
++            return RAD_E_INVAL;
++        }
++        const RadBufDecl& pb = prog_.buffers[d->image_out].decl;
++        const int64_t out = t * t * d->latent_scale * d->latent_scale * 3;
++        if (pb.dtype != RAD_BF16 || pb.domain != RAD_DOMAIN_DEVICE ||
++            decl_numel(pb.rank, pb.shape) < out) {
++            err(RAD_E_INVAL, "declare_generator '%s': a pixel generator's image_out '%s' must be a "
++                             "device bf16 buffer of at least %lld values -- the output tile", nm,
++                prog_.buffers[d->image_out].name.c_str(), (long long)out);
++            return RAD_E_INVAL;
++        }
++        prog_.gen_str = Program::GenStrings{};
++        prog_.gen_str.name = nm;
++        prog_.generator = *d;
++        RadGeneratorDecl& c = prog_.generator;
++        c.name = c.tmpl_text = c.tmpl_edit = c.tmpl_image = c.tmpl_image_sep = nullptr;
++        c.drop_prefix = c.tmpl_transparent = c.default_negative = nullptr;
++        c.sigmas = nullptr;
++        c.n_sigmas = 0;
++        return RAD_OK;
++    }
+     if (d->layout != RAD_GEN_LAYOUT_JOINT_GRID && d->layout != RAD_GEN_LAYOUT_JOINT_STEP) {
+         err(RAD_E_INVAL, "declare_generator '%s': layout %d is not one this engine builds", nm,
+             (int)d->layout);
+diff --git a/core/engine.cpp b/core/engine.cpp
+index 5d9d4aff..ba0e9e0f 100644
+--- a/core/engine.cpp
++++ b/core/engine.cpp
+@@ -8,6 +8,7 @@
+ #include "gen/audio_driver.h"
+ #include "gen/video_driver.h"
+ #include "gen/shape_driver.h"
++#include "gen/upscale.h"
+ #include "kld.h"
+ #include "mm/processor.h"
+ #include "mm/media.h"
+@@ -3150,7 +3151,16 @@ int Engine::serve(std::unique_ptr<StallWatch> watch) {
+         rio.push_back({ rk->device, rk->ctx.stream(), &rk->program, rk->pools.kv().base(),
+                         rank_stream_views_[r].data() });
+     }
+-    if (shape_gen) {
++    if (ranks_[0]->program.is_pixel_generator()) {
++        /* An upscaler (gen/upscale.h): tiles from the requesting thread, one pass a tile. */
++        std::vector<gen::UpscaleDriver::RankIO> gio;
++        for (auto& rk : ranks_) gio.push_back({ rk->device, rk->ctx.stream() });
++        auto d = std::make_unique<gen::UpscaleDriver>();
++        RAD_TRY(d->init(ranks_[0]->program, gio));
++        up_gen_ = d.get();
++        gen_ = std::move(d);
++        RAD_TRY(rad_dev_set(ranks_[0]->device));
++    } else if (shape_gen) {
+         /* As for the image generator below. */
+         std::vector<gen::ShapeDriver::RankIO> gio;
+         for (auto& rk : ranks_) gio.push_back({ rk->device, rk->ctx.stream() });
+@@ -4013,7 +4023,7 @@ int Engine::run_server() {
+ 
+     server::ServerOptions o{};
+     o.embedding_model = embedding_;
+-    o.image_model = img_gen_ != nullptr;
++    o.image_model = img_gen_ != nullptr || up_gen_ != nullptr;
+     o.audio_model = aud_gen_ != nullptr;
+     o.video_model = vid_gen_ != nullptr;
+     o.shape_model = shp_gen_ != nullptr;
+@@ -4523,6 +4533,32 @@ int Engine::run_server() {
+         int64_t queued() const override { return drv->queued(); }
+         int64_t running() const override { return drv->running(); }
+     } image_bridge;
++    /* An upscaler's endpoint: /v1/images/edits with one picture. */
++    struct UpscaleBridge final : server::IUpscaler {
++        gen::UpscaleDriver* drv = nullptr;
++        server::UpscaleInfo inf;
++        const server::UpscaleInfo& info() const override { return inf; }
++        int upscale(const mm::FrameRGBA& in, const std::atomic<bool>& cancel, mm::FrameRGBA* out,
++                    std::string* why) override {
++            return drv->upscale(in, cancel, out, why);
++        }
++        int64_t queued() const override { return drv->queued(); }
++        int64_t running() const override { return drv->running(); }
++    } upscale_bridge;
++    if (up_gen_) {
++        const gen::UpscaleGeom& g = up_gen_->geom();
++        upscale_bridge.drv = up_gen_;
++        upscale_bridge.inf = server::UpscaleInfo{ up_gen_->name(), g.scale, g.tile, g.max_pixels };
++        d.upscale = &upscale_bridge;
++        if (cfg_.served_model_name.empty() && !up_gen_->name().empty()) {
++            o.model_id = up_gen_->name();
++            decide("--served-model-name", o.model_id, "an upscaler: its own name");
++        }
++        RAD_INFO("images: '%s' upscales %lldx, tiles of %lld pixels overlapping %lld, pictures up "
++                 "to %lld pixels, on /v1/images/edits", up_gen_->name().c_str(),
++                 (long long)g.scale, (long long)g.tile, (long long)g.overlap,
++                 (long long)g.max_pixels);
++    }
+     if (!img_gen_ && (cfg_.image_gen_max_pixels > 0 || cfg_.image_gen_max_refs > 0))
+         RAD_WARN("--image-gen-max-pixels / --image-gen-max-refs: this model makes no images; "
+                  "ignored");
+diff --git a/core/engine.h b/core/engine.h
+index b8ae7f57..a88d5a2e 100644
+--- a/core/engine.h
++++ b/core/engine.h
+@@ -59,7 +59,7 @@ void sweep_buffers_keep(bool on);
+ 
+ class Kld;
+ class StallWatch;
+-namespace gen { class Driver; class AudioDriver; class VideoDriver; class ShapeDriver; struct IPassDriver; }
++namespace gen { class Driver; class AudioDriver; class VideoDriver; class ShapeDriver; class UpscaleDriver; struct IPassDriver; }
+ namespace server { class Sink; class Front; class Server; }
+ struct TierPump;
+ struct TierJob;
+@@ -730,6 +730,7 @@ private:
+     gen::AudioDriver*                 aud_gen_ = nullptr;
+     gen::VideoDriver*                 vid_gen_ = nullptr;
+     gen::ShapeDriver*                 shp_gen_ = nullptr;
++    gen::UpscaleDriver*               up_gen_ = nullptr;
+     int  gen_loop();
+     /* Zeroes the state slots the KV manager granted since the last step, on every rank's stream,
+      * before the step or pass that first reads them. */
+diff --git a/core/engine_bringup.cpp b/core/engine_bringup.cpp
+index 954fb260..08f856a6 100644
+--- a/core/engine_bringup.cpp
++++ b/core/engine_bringup.cpp
+@@ -13,6 +13,7 @@
+ #include "gen/audio_driver.h"
+ #include "gen/video_driver.h"
+ #include "gen/shape_driver.h"
++#include "gen/upscale.h"
+ 
+ #include "build/startup.h"
+ #include "build/rad_build.h"
+@@ -2176,7 +2177,8 @@ int Engine::plan() {
+                 const int64_t w = probe.state_index_width((int32_t)i);
+                 if (w > 0) kg.g[i].sidx_width = w;
+             }
+-            f.staging = r->program.is_generator()       ? gen::Driver::device_bytes(r->program)
++            f.staging = r->program.is_pixel_generator() ? gen::UpscaleDriver::device_bytes(r->program)
++                      : r->program.is_generator()       ? gen::Driver::device_bytes(r->program)
+                       : r->program.is_audio_generator() ? gen::AudioDriver::device_bytes(r->program)
+                       : r->program.is_video_generator() ? gen::VideoDriver::device_bytes(r->program)
+                       : r->program.is_shape_generator() ? gen::ShapeDriver::device_bytes(r->program)
+diff --git a/core/gen/upscale.cpp b/core/gen/upscale.cpp
+new file mode 100644
+index 00000000..33b73ade
+--- /dev/null
++++ b/core/gen/upscale.cpp
+@@ -0,0 +1,299 @@
++/* upscale.cpp -- a pixel generator's tiler and pass driver (upscale.h). */
++#include "upscale.h"
++#include "rad_internal.h"
++#include "rad_plugin.h"
++
++#include <algorithm>
++#include <cmath>
++#include <cstring>
++#include <new>
++
++namespace rad {
++namespace gen {
++
++namespace {
++
++constexpr int kRgb = 3;
++
++int fail(int code, const std::string& m, std::string* why) {
++    if (why) *why = m;
++    return code;
++}
++
++/* Where an output pixel samples the source's alpha: PyTorch's bilinear, align_corners false. */
++struct Sample {
++    int low, high;
++    float high_weight;
++};
++
++Sample alpha_sample(int dst, int size, int scale) {
++    const float src = std::max(0.0f, (dst + 0.5f) / (float)scale - 0.5f);
++    const int low = std::min((int)src, size - 1);
++    return { low, std::min(low + 1, size - 1), src - (float)low };
++}
++
++float alpha_at(const mm::FrameRGBA& in, Sample x, Sample y) {
++    auto a = [&](int row, int col) { return in.rgba[((size_t)row * in.w + col) * 4 + 3] / 255.0f; };
++    const float top = std::fma(1.0f - x.high_weight, a(y.low, x.low), x.high_weight * a(y.low, x.high));
++    const float bot = std::fma(1.0f - x.high_weight, a(y.high, x.low), x.high_weight * a(y.high, x.high));
++    return std::fma(1.0f - y.high_weight, top, y.high_weight * bot);
++}
++
++uint8_t to_byte(float x) { return (uint8_t)(std::clamp(x, 0.0f, 1.0f) * 255.0f); }
++
++std::vector<int> tile_starts(int length, int tile, int overlap) {
++    if (length <= tile) return { 0 };
++    std::vector<int> starts;
++    for (int p = 0; p < length - overlap; p += tile - overlap) starts.push_back(p);
++    return starts;
++}
++
++/* A tile's weight falls linearly to its edges over `ramp` output pixels. */
++float feather(int at, int length, int ramp) {
++    if (ramp >= length) return 1.0f;
++    const int end = length - at - 1;
++    const int near = std::min(at, end), far = std::max(at, end);
++    float w = 1.0f;
++    if (near < ramp) w *= (near + 1) / (float)ramp;
++    if (far < ramp) w *= (far + 1) / (float)ramp;
++    return w;
++}
++
++}  /* namespace */
++
++int upscale_tiled(const mm::FrameRGBA& in, const UpscaleGeom& g, const TileFn& run,
++                  const std::atomic<bool>& cancel, mm::FrameRGBA* out, std::string* why) try {
++    const int w = in.w, h = in.h, s = (int)g.scale, tile = (int)g.tile, ov = (int)g.overlap;
++    if (!out || !run || s < 1 || tile <= ov || ov < 0)
++        return fail(RAD_E_INVAL, "upscale: no output, tiler or geometry", why);
++    if (w <= 0 || h <= 0 || (int64_t)w * h > g.max_pixels || in.rgba.size() != (size_t)w * h * 4)
++        return fail(RAD_E_SHAPE, "upscale: a picture of at most " + std::to_string(g.max_pixels) +
++                                     " pixels", why);
++    const int ow = w * s, oh = h * s;
++    const size_t opx = (size_t)ow * oh;
++    const bool tiled = w > tile || h > tile;
++    std::vector<float> rgb, trgb, sums(tiled ? opx * kRgb : 0), weights(tiled ? opx : 0);
++    for (const int y0 : tile_starts(h, tile, ov))
++        for (const int x0 : tile_starts(w, tile, ov)) {
++            if (cancel.load()) return fail(RAD_E_CANCELLED, "upscale cancelled", why);
++            const int tw = std::min(tile, w - x0), th = std::min(tile, h - y0);
++            const int tow = tw * s, toh = th * s;
++            rgb.resize((size_t)tw * th * kRgb);
++            for (int y = 0; y < th; ++y)
++                for (int x = 0; x < tw; ++x)
++                    for (int c = 0; c < kRgb; ++c)
++                        rgb[((size_t)y * tw + x) * kRgb + c] =
++                            in.rgba[((size_t)(y0 + y) * w + x0 + x) * 4 + c] / 255.0f;
++            if (const int st = run(rgb, tw, th, &trgb, why); st < 0) return st;
++            if (trgb.size() != (size_t)tow * toh * kRgb)
++                return fail(RAD_E_SHAPE, "upscale: a tile's output is not the tile times the factor", why);
++            for (float& v : trgb) {
++                if (!std::isfinite(v)) return fail(RAD_E_INVAL, "upscale: a non-finite output", why);
++                v = std::clamp(v, 0.0f, 1.0f);
++            }
++            if (!tiled) break;
++            for (int y = 0; y < toh; ++y) {
++                const float fy = feather(y, toh, s * ov);
++                for (int x = 0; x < tow; ++x) {
++                    const float b = fy * feather(x, tow, s * ov);
++                    const size_t i = (size_t)(y0 * s + y) * ow + x0 * s + x, j = (size_t)y * tow + x;
++                    weights[i] += b;
++                    for (int c = 0; c < kRgb; ++c) sums[i * kRgb + c] += trgb[j * kRgb + c] * b;
++                }
++            }
++        }
++    mm::FrameRGBA res{ ow, oh, std::vector<uint8_t>(opx * 4) };
++    for (int y = 0; y < oh; ++y) {
++        const Sample sy = alpha_sample(y, h, s);
++        for (int x = 0; x < ow; ++x) {
++            const size_t i = (size_t)y * ow + x;
++            for (int c = 0; c < kRgb; ++c)
++                res.rgba[i * 4 + c] = to_byte(tiled ? sums[i * kRgb + c] / weights[i] : trgb[i * kRgb + c]);
++            res.rgba[i * 4 + 3] = to_byte(alpha_at(in, alpha_sample(x, w, s), sy));
++        }
++    }
++    *out = std::move(res);
++    if (why) why->clear();
++    return RAD_OK;
++} catch (const std::bad_alloc&) {
++    return fail(RAD_E_NOMEM, "upscale: out of host memory for the picture", why);
++}
++
++/* ================================================================== the driver */
++int64_t UpscaleDriver::device_bytes(const Program& prog) {
++    if (prog.generator.layout != kGenLayoutPixels) return 0;
++    const int64_t t = prog.generator.size_multiple;
++    return t * t * kRgb * 2;
++}
++
++int UpscaleDriver::init(const Program& prog, const std::vector<RankIO>& ranks) {
++    fini();
++    const RadGeneratorDecl& d = prog.generator;
++    if (d.layout != kGenLayoutPixels || ranks.empty()) return RAD_E_STATE;
++    geom_ = UpscaleGeom{ d.latent_scale, d.size_multiple, d.slot_rows, d.ref_area };
++    name_ = prog.gen_str.name;
++    image_out_ = d.image_out;
++    ranks_ = ranks;
++    const int64_t t = geom_.tile, ts = t * geom_.scale;
++    in_bytes_ = t * t * kRgb * 2;
++    out_bytes_ = ts * ts * kRgb * 2;
++    in_host_ = static_cast<uint16_t*>(rad_dev_alloc(in_bytes_, RAD_MEM_HOST_PINNED));
++    out_host_ = static_cast<uint16_t*>(rad_dev_alloc(out_bytes_, RAD_MEM_HOST_PINNED));
++    if (!in_host_ || !out_host_) {
++        RAD_ERR("upscaler: no pinned host memory for a tile's staging (%lld + %lld bytes)",
++                (long long)in_bytes_, (long long)out_bytes_);
++        return RAD_E_NOMEM;
++    }
++    dev_.assign(ranks_.size(), nullptr);
++    for (size_t r = 0; r < ranks_.size(); ++r) {
++        RAD_TRY(rad_dev_set(ranks_[r].device));
++        dev_[r] = rad_dev_alloc(in_bytes_, RAD_MEM_DEVICE);
++        if (!dev_[r]) {
++            RAD_ERR("upscaler: rank %zu has no room for a tile (%lld bytes)", r, (long long)in_bytes_);
++            return RAD_E_NOMEM;
++        }
++    }
++    RAD_TRY(rad_dev_set(ranks_[0].device));
++    out_.assign(ranks_.size(), RadBatch{});
++    gout_.assign(ranks_.size(), RadGenBatch{});
++    std::lock_guard<std::mutex> lk(mu_);
++    closed_ = false;
++    return RAD_OK;
++}
++
++void UpscaleDriver::fini() {
++    shutdown("the upscaler stopped", RAD_E_STATE);
++    for (size_t r = 0; r < dev_.size(); ++r)
++        if (dev_[r]) {
++            (void)rad_dev_set(ranks_[r].device);
++            rad_dev_free(dev_[r], RAD_MEM_DEVICE);
++        }
++    dev_.clear();
++    if (in_host_) rad_dev_free(in_host_, RAD_MEM_HOST_PINNED);
++    if (out_host_) rad_dev_free(out_host_, RAD_MEM_HOST_PINNED);
++    in_host_ = out_host_ = nullptr;
++}
++
++int UpscaleDriver::run_tile(const std::vector<float>& rgb, int w, int h,
++                            const std::atomic<bool>& cancel, std::vector<float>* out,
++                            std::string* why) {
++    if (!out || w <= 0 || h <= 0 || w > geom_.tile || h > geom_.tile ||
++        rgb.size() != (size_t)w * h * kRgb)
++        return fail(RAD_E_SHAPE, "upscaler: a tile is RGB of at most the declared tile", why);
++    if (cancel.load()) return fail(RAD_E_CANCELLED, "upscale cancelled", why);
++    Tile t;
++    t.rgb = &rgb;
++    t.w = w;
++    t.h = h;
++    t.out = out;
++    std::unique_lock<std::mutex> lk(mu_);
++    cv_.wait(lk, [&] { return closed_ || (!pending_ && !active_); });
++    if (closed_) return fail(closed_status_, closed_why_, why);
++    pending_ = &t;
++    cv_.wait(lk, [&] { return t.status != 1; });
++    if (t.status < 0) return fail(t.status, t.why, why);
++    return RAD_OK;
++}
++
++int UpscaleDriver::upscale(const mm::FrameRGBA& in, const std::atomic<bool>& cancel,
++                           mm::FrameRGBA* out, std::string* why) {
++    {
++        std::lock_guard<std::mutex> lk(mu_);
++        ++waiting_;
++    }
++    std::lock_guard<std::mutex> one(picture_mu_);
++    {
++        std::lock_guard<std::mutex> lk(mu_);
++        --waiting_;
++    }
++    const TileFn run = [&](const std::vector<float>& rgb, int w, int h, std::vector<float>* o,
++                           std::string* e) { return run_tile(rgb, w, h, cancel, o, e); };
++    return upscale_tiled(in, geom_, run, cancel, out, why);
++}
++
++void UpscaleDriver::shutdown(const char* why, int status) {
++    std::lock_guard<std::mutex> lk(mu_);
++    if (!closed_) {
++        closed_ = true;
++        closed_why_ = why ? why : "the upscaler is not serving";
++        closed_status_ = status < 0 ? status : RAD_E_STATE;
++    }
++    for (Tile* t : { pending_, active_ })
++        if (t && t->status == 1) {
++            t->status = closed_status_;
++            t->why = closed_why_;
++        }
++    pending_ = active_ = nullptr;
++    cv_.notify_all();
++}
++
++const RadBatch* UpscaleDriver::next(int step) {
++    std::lock_guard<std::mutex> lk(mu_);
++    rb_.clear();
++    if (closed_ || !pending_ || active_) return nullptr;
++    Tile& t = *pending_;
++    const int64_t n_in = (int64_t)t.w * t.h * kRgb, s = geom_.scale;
++    for (int64_t i = 0; i < n_in; ++i) in_host_[i] = rad_f32_to_bf16((*t.rgb)[(size_t)i]);
++    for (size_t r = 0; r < ranks_.size(); ++r)
++        if (const int st = rad_memcpy_async(dev_[r], in_host_, n_in * 2, ranks_[r].stream); st < 0) {
++            fatal_ = st;
++            return nullptr;
++        }
++    px_h_[0] = 0;
++    px_h_[1] = t.h;
++    px_h_[2] = t.w;
++    rb_.push_back(Readback{ image_out_, n_in * s * s * 2, out_host_ });
++    for (size_t r = 0; r < ranks_.size(); ++r) {
++        RadBatch& B = out_[r];
++        B = RadBatch{};
++        B.step = step;
++        B.phase = RAD_PHASE_PREFILL;
++        B.n_tok = 1;
++        B.n_seq = 1;
++        B.max_q_len = 1;
++        B.max_q_len_prefill = 1;
++        B.gen = RAD_GEN_PASS_DECODE;
++        RadGenBatch& G = gout_[r];
++        G = RadGenBatch{};
++        G.n_px = 1;
++        G.px = dev_[r];
++        G.px_h = px_h_;
++        G.dec_lane = 0;
++        G.dec_height = (int32_t)(t.h * s);
++        G.dec_width = (int32_t)(t.w * s);
++        B.gen_b = &G;
++    }
++    active_ = pending_;
++    pending_ = nullptr;
++    return &out_[0];
++}
++
++const RadBatch* UpscaleDriver::batch_for(int rank) const {
++    return rank >= 0 && (size_t)rank < out_.size() ? &out_[(size_t)rank] : nullptr;
++}
++
++int UpscaleDriver::done() {
++    std::lock_guard<std::mutex> lk(mu_);
++    Tile* t = active_;
++    active_ = nullptr;
++    if (!t) return RAD_OK;
++    const int64_t s = geom_.scale, n = (int64_t)t->w * s * t->h * s * kRgb;
++    t->out->resize((size_t)n);
++    for (int64_t i = 0; i < n; ++i) (*t->out)[(size_t)i] = rad_bf16_to_f32(out_host_[i]);
++    t->status = RAD_OK;
++    cv_.notify_all();
++    return RAD_OK;
++}
++
++int64_t UpscaleDriver::queued() const {
++    std::lock_guard<std::mutex> lk(mu_);
++    return waiting_ + (pending_ ? 1 : 0);
++}
++
++int64_t UpscaleDriver::running() const {
++    std::lock_guard<std::mutex> lk(mu_);
++    return active_ ? 1 : 0;
++}
++
++}  /* namespace gen */
++}  /* namespace rad */
+diff --git a/core/gen/upscale.h b/core/gen/upscale.h
+new file mode 100644
+index 00000000..c19bc46d
+--- /dev/null
++++ b/core/gen/upscale.h
+@@ -0,0 +1,126 @@
++/* upscale.h -- a pixel generator (an upscaler): a picture in, a larger picture out, served on
++ * /v1/images/edits.
++ *
++ * A plugin declares one with rad_declare_generator and `layout` kGenLayoutPixels; no conditioning,
++ * no sampler, no KV. The declaration's geometry fields then mean:
++ *
++ *   latent_scale    the factor: an input pixel becomes latent_scale x latent_scale output pixels
++ *   size_multiple   the tile side the plugin's buffers hold, in input pixels
++ *   max_tokens      input pixels of the largest tile (size_multiple squared)
++ *   slot_rows       the overlap between neighbouring tiles, input pixels (the receptive field the
++ *                   feathered blend hides)
++ *   ref_area        the largest picture, input pixels
++ *   pixel_channels  3
++ *   image_out       a device bf16 buffer of at least max_tokens latent_scale^2 x 3: a tile's output
++ *
++ * The core cuts the picture into tiles on the host and runs one DECODE pass a tile: `px` is the
++ * tile, bf16 RGB in [0, 1] packed at the tile's own width ([h, w * 3]), `px_h` {0, h, w},
++ * `dec_height` / `dec_width` the output tile (h and w times the factor). The plugin writes the
++ * output tile into image_out packed at its own width, RGB in [0, 1]; the core reads it back, clamps,
++ * blends overlapping tiles with a linear feather and keeps the source's alpha (bilinear).
++ *
++ * The tiler is radium's (arch/esrgan/esrgan.cpp, upscale()), so pictures blend as there. */
++#pragma once
++#include "pass.h"
++#include "mm/media.h"
++
++#include <atomic>
++#include <condition_variable>
++#include <functional>
++#include <mutex>
++#include <string>
++#include <vector>
++
++namespace rad {
++namespace gen {
++
++/* RadGeneratorDecl::layout of a pixel generator (abi/rad_builder.h has JOINT_GRID 1 and
++ * JOINT_STEP 2; the ABI header is not changed for it, so a plugin writes 3). */
++constexpr int32_t kGenLayoutPixels = Program::kGenLayoutPixels;
++
++struct UpscaleGeom {
++    int64_t scale = 0, tile = 0, overlap = 0, max_pixels = 0;
++};
++
++/* One tile: `rgb` w x h RGB in [0, 1], channels innermost; `out` its (w scale) x (h scale) RGB. */
++using TileFn = std::function<int(const std::vector<float>& rgb, int w, int h,
++                                 std::vector<float>* out, std::string* why)>;
++
++/* The picture in tiles of at most g.tile overlapping by g.overlap, each through `run`, the outputs
++ * clamped to [0, 1], blended with a linear feather of g.scale x g.overlap pixels, alpha resampled
++ * bilinearly from the source. */
++int upscale_tiled(const mm::FrameRGBA& in, const UpscaleGeom& g, const TileFn& run,
++                  const std::atomic<bool>& cancel, mm::FrameRGBA* out, std::string* why);
++
++class UpscaleDriver final : public IPassDriver {
++public:
++    struct RankIO {
++        int       device = 0;
++        RadStream stream = nullptr;
++    };
++
++    /* The bytes init() allocates on each rank's card, for the VRAM budget: one input tile. */
++    static int64_t device_bytes(const Program& prog);
++
++    int  init(const Program& prog, const std::vector<RankIO>& ranks);
++    void fini();
++    ~UpscaleDriver() override { fini(); }
++
++    const UpscaleGeom& geom() const { return geom_; }
++    const std::string& name() const { return name_; }
++
++    /* ---------------------------------------------------------- requesting threads */
++    /* One tile through the next pass; blocks until it has run. A tile already handed to the engine
++     * runs to its end; `cancel` is read before. */
++    int  run_tile(const std::vector<float>& rgb, int w, int h, const std::atomic<bool>& cancel,
++                  std::vector<float>* out, std::string* why);
++    /* A whole picture (upscale_tiled over run_tile). One picture at a time. */
++    int  upscale(const mm::FrameRGBA& in, const std::atomic<bool>& cancel, mm::FrameRGBA* out,
++                 std::string* why);
++    void shutdown(const char* why, int status) override;
++
++    /* ---------------------------------------------------------- the engine thread */
++    const RadBatch* next(int step) override;
++    const RadBatch* batch_for(int rank) const override;
++    const std::vector<Readback>& readbacks() const override { return rb_; }
++    int  done() override;
++
++    int64_t queued() const override;
++    int64_t running() const override;
++
++private:
++    struct Tile {
++        const std::vector<float>* rgb = nullptr;
++        int w = 0, h = 0;
++        std::vector<float>* out = nullptr;
++        int status = 1;              /* 1 waiting, then a RAD_ status */
++        std::string why;
++    };
++
++    UpscaleGeom          geom_;
++    std::string          name_;
++    rad_buf              image_out_ = RAD_NULL_HANDLE;
++    std::vector<RankIO>  ranks_;
++    std::vector<void*>   dev_;                 /* each rank's input tile */
++    uint16_t*            in_host_ = nullptr;   /* pinned, [tile, tile * 3] bf16 */
++    uint16_t*            out_host_ = nullptr;  /* pinned, [tile scale, tile scale * 3] bf16 */
++    int64_t              in_bytes_ = 0, out_bytes_ = 0;
++
++    mutable std::mutex      mu_;
++    std::condition_variable cv_;
++    std::mutex              picture_mu_;       /* one picture at a time */
++    Tile*                   pending_ = nullptr;
++    Tile*                   active_ = nullptr;
++    int64_t                 waiting_ = 0;      /* pictures waiting for picture_mu_ */
++    bool                    closed_ = true;
++    std::string             closed_why_ = "the upscaler is not serving";
++    int                     closed_status_ = RAD_E_STATE;
++
++    std::vector<RadBatch>    out_;
++    std::vector<RadGenBatch> gout_;
++    int32_t                  px_h_[3] = {};
++    std::vector<Readback>    rb_;
++};
++
++}  /* namespace gen */
++}  /* namespace rad */
+diff --git a/core/rad_core.h b/core/rad_core.h
+index be22cd88..953fe88f 100644
+--- a/core/rad_core.h
++++ b/core/rad_core.h
+@@ -520,6 +520,10 @@ public:
+         std::vector<double> sigmas;
+     } gen_str;
+     bool is_generator() const { return generator.layout != 0; }
++    /* A pixel generator (an upscaler, core/gen/upscale.h): `generator` with layout
++     * kGenLayoutPixels, its fields read as that header says; a picture in, a larger one out. */
++    static constexpr int32_t kGenLayoutPixels = 3;
++    bool is_pixel_generator() const { return generator.layout == kGenLayoutPixels; }
+     /* The declared audio generator (rad_declare_audio_generator); `max_lanes` 0 when none. Its
+      * strings point at `agen_str`, as the image generator's do at `gen_str`. */
+     RadAudioGenDecl audio_gen{};
+diff --git a/core/server/admin.cpp b/core/server/admin.cpp
+index 1d01369e..136d12b8 100644
+--- a/core/server/admin.cpp
++++ b/core/server/admin.cpp
+@@ -419,7 +419,10 @@ json Server::capabilities() const {
+     caps["audio"]     = !img && deps_.mm && deps_.mm->accepts(MediaKind::Audio);
+     caps["logprobs"]  = opt_.supports_logprobs;
+     caps["image_generation"] = deps_.images != nullptr;
+-    caps["image_edit"]       = deps_.images != nullptr && deps_.images->info().max_refs > 0;
++    caps["image_edit"]       = (deps_.images != nullptr && deps_.images->info().max_refs > 0) ||
++                               deps_.upscale != nullptr;
++    /* An upscaler's factor: /v1/images/edits returns the picture this many times larger. */
++    caps["image_upscale"]    = deps_.upscale ? json(deps_.upscale->info().scale) : json(nullptr);
+     caps["audio_generation"] = deps_.audio != nullptr;
+     caps["video_generation"] = deps_.videos != nullptr;
+     caps["shape_generation"] = deps_.shapes != nullptr;
+diff --git a/core/server/iface.h b/core/server/iface.h
+index 8309c86a..22585a17 100644
+--- a/core/server/iface.h
++++ b/core/server/iface.h
+@@ -12,6 +12,7 @@
+ #include "rad_core.h"
+ #include "util/json.h"
+ 
++#include <atomic>
+ #include <map>
+ #include <memory>
+ #include <string>
+@@ -23,7 +24,7 @@ struct RadModelMeta;
+ namespace rad {
+ namespace gen { struct Request; struct AudioRequest; class AudioTicket; struct VideoRequest; class VideoTicket;
+                 struct ShapeRequest; struct ShapeGenInfo; }
+-namespace mm { struct Frame; struct Item; }
++namespace mm { struct Frame; struct FrameRGBA; struct Item; }
+ namespace server {
+ 
+ /* The ordered DOM (util/json.h), not a sorted one: a tool's parameter schema is rendered into
+@@ -889,6 +890,24 @@ public:
+     virtual int64_t running() const = 0;
+ };
+ 
++/* A pixel generator (core/gen/upscale.h), for a model that upscales pictures: its factor and
++ * bounds, and the call that runs one picture. Served on /v1/images/edits. */
++struct UpscaleInfo {
++    std::string name;
++    int64_t     scale = 0, tile = 0, max_pixels = 0;
++};
++
++class IUpscaler {
++public:
++    virtual ~IUpscaler() = default;
++    virtual const UpscaleInfo& info() const = 0;
++    /* One picture, blocking until it is done or `cancel` stops it between tiles. */
++    virtual int upscale(const mm::FrameRGBA& in, const std::atomic<bool>& cancel,
++                        mm::FrameRGBA* out, std::string* why) = 0;
++    virtual int64_t queued() const = 0;
++    virtual int64_t running() const = 0;
++};
++
+ /* The shape generator (core/gen/shape_driver.h), for a model that makes a 3-D shape from a
+  * picture: its declared picture, sampler and grid (gen::ShapeGenInfo) and its request queue. The
+  * server prepares the picture (gen::shape_picture), queues the request, and meshes the field the
+diff --git a/core/server/images.cpp b/core/server/images.cpp
+index 69f514a6..0730e02f 100644
+--- a/core/server/images.cpp
++++ b/core/server/images.cpp
+@@ -40,6 +40,7 @@
+ #include <cstring>
+ #include <ctime>
+ #include <functional>
++#include <future>
+ #include <random>
+ 
+ namespace rad {
+@@ -158,13 +159,14 @@ std::vector<uint8_t> on_white(const std::vector<uint8_t>& rgba, int32_t w, int32
+ }  /* namespace */
+ 
+ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
+-    if (!deps_.images || !deps_.tok)
++    if (deps_.upscale && !edit)
++        return error_response(err_not_implemented("this model upscales pictures: send one to "
++                                                  "/v1/images/edits"), req.peer);
++    if (!deps_.upscale && (!deps_.images || !deps_.tok))
+         return error_response(err_not_implemented(
+             "the images API requires an image generation model; this one generates text"),
+             req.peer);
+-    const ImageGenInfo& info = deps_.images->info();
+-    const char* ep = edit ? "/v1/images/edits" : "/v1/images/generations";
+-    if (edit && info.max_refs <= 0)
++    if (!deps_.upscale && edit && deps_.images->info().max_refs <= 0)
+         return error_response(err_not_implemented("this model makes images from text only"),
+                               req.peer);
+ 
+@@ -234,6 +236,10 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
+         }
+     }
+ 
++    if (deps_.upscale) return handle_upscale(req, body, files, have_mask);
++    const ImageGenInfo& info = deps_.images->info();
++    const char* ep = edit ? "/v1/images/edits" : "/v1/images/generations";
++
+     /* ---- the fields */
+     ImgReq r;
+     r.edit = edit;
+@@ -1099,5 +1105,117 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
+     return res;
+ }
+ 
++/* ================================================================== an upscaler
++ * One picture in, the picture times the model's factor out (gen/upscale.h). The prompt is
++ * accepted and unused, so an ordinary edit client works; the alpha channel is kept unless the
++ * format has none. */
++HttpResponse Server::handle_upscale(const HttpRequest& req, const json& body,
++                                    const std::vector<std::vector<uint8_t>>& files, bool have_mask) {
++    const UpscaleInfo& info = deps_.upscale->info();
++    static const char* kKnown[] = { "prompt", "model", "n", "size", "quality", "background",
++                                    "output_format", "output_compression", "response_format",
++                                    "user", "moderation", "input_fidelity" };
++    for (auto it = body.begin(); it != body.end(); ++it) {
++        bool known = false;
++        for (const char* k : kKnown) known = known || it.key() == k;
++        if (!known)
++            return error_response(err_bad(it.key(), "'" + it.key() + "' is not a field of an "
++                                                        "upscale"), req.peer);
++    }
++    auto str = [&](const char* k, std::string* out) -> int {
++        if (!body.contains(k) || body[k].is_null()) return 0;
++        if (!body[k].is_string()) return -1;
++        *out = body[k].get<std::string>();
++        return 1;
++    };
++    if (files.size() != 1)
++        return error_response(err_bad("image", "an upscale takes one picture"), req.peer);
++    if (have_mask)
++        return error_response(err_unsupported("mask", "an upscale takes no mask"), req.peer);
++    if (body.contains("n") && !body["n"].is_null() &&
++        (!body["n"].is_number_integer() || body["n"].get<int64_t>() != 1))
++        return error_response(err_bad("n", "an upscale makes one picture"), req.peer);
++    std::string rf, fmt = "png", size;
++    if (str("response_format", &rf) < 0 || (!rf.empty() && rf != "b64_json"))
++        return error_response(err_bad("response_format", "expected b64_json"), req.peer);
++    if (str("output_format", &fmt) < 0 || (fmt != "png" && fmt != "jpeg" && fmt != "webp")) {
++        ApiError e = err_bad("output_format", "expected png, jpeg or webp");
++        e.supported = { "png", "jpeg", "webp" };
++        return error_response(e, req.peer);
++    }
++    if (str("size", &size) < 0 || (!size.empty() && size != "auto"))
++        return error_response(err_bad("size", "an upscale's size is the picture's times " +
++                                                  std::to_string(info.scale) + "; send auto"),
++                              req.peer);
++    int32_t comp = -1;
++    if (body.contains("output_compression") && !body["output_compression"].is_null()) {
++        const json& c = body["output_compression"];
++        if (!c.is_number_integer() || c.get<int64_t>() < 0 || c.get<int64_t>() > 100)
++            return error_response(err_bad("output_compression", "expected an integer in 0..100"),
++                                  req.peer);
++        comp = (int32_t)c.get<int64_t>();
++    }
++    mm::FrameRGBA src;
++    {
++        std::string why;
++        if (mm::decode_image_rgba(files[0].data(), files[0].size(), info.max_pixels, &src, &why) < 0)
++            return error_response(err_bad("image", why), req.peer);
++    }
++    if ((int64_t)src.w * src.h > info.max_pixels)
++        return error_response(err_bad("image", "at most " + std::to_string(info.max_pixels) +
++                                                   " pixels"), req.peer);
++    if (auto no = admit(1, req.peer)) return *no;
++    const auto t0 = std::chrono::steady_clock::now();
++    std::atomic<bool> cancel{ false };
++    mm::FrameRGBA up;
++    std::string why;
++    std::future<int> job = std::async(std::launch::async, [&] {
++        return deps_.upscale->upscale(src, cancel, &up, &why);
++    });
++    while (job.wait_for(std::chrono::milliseconds(200)) != std::future_status::ready)
++        if (req.peer_gone() || stopping_.load()) cancel.store(true);
++    const int st = job.get();
++    release(1);
++    if (cancel.load() && st < 0) {
++        if (req.peer_gone()) return client_closed();
++        return error_response(err_overloaded("the server is shutting down"), req.peer);
++    }
++    if (st < 0) {
++        ApiError e;
++        e.status = st == RAD_E_SHAPE || st == RAD_E_INVAL ? 400 : 500;
++        e.type = e.status == 400 ? "invalid_request_error" : "server_error";
++        e.message = why.empty() ? "the upscale failed" : why;
++        return error_response(e, req.peer);
++    }
++    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
++    bool alpha = false;
++    for (size_t i = 3; i < src.rgba.size() && !alpha; i += 4) alpha = src.rgba[i] != 255;
++    std::vector<uint8_t> file, px;
++    const int ch = alpha && fmt != "jpeg" ? 4 : 3;
++    if (ch == 3) {
++        px.resize((size_t)up.w * up.h * 3);
++        for (size_t i = 0, n = (size_t)up.w * up.h; i < n; ++i)
++            std::memcpy(&px[i * 3], &up.rgba[i * 4], 3);
++    }
++    if (mm::encode_image(ch == 3 ? px.data() : up.rgba.data(), up.w, up.h, ch, fmt, comp, &file,
++                         &why) < 0) {
++        ApiError e;
++        e.status = 500;
++        e.type = "server_error";
++        e.message = "the picture could not be encoded: " + why;
++        return error_response(e, req.peer);
++    }
++    RAD_INFO("images: upscaled %dx%d to %dx%d in %.1f ms", src.w, src.h, up.w, up.h, ms);
++    json out;
++    out["created"] = (int64_t)std::time(nullptr);
++    out["data"] = json::array({ json{ { "b64_json", base64_encode(file.data(), file.size()) } } });
++    out["background"] = ch == 4 ? "transparent" : "opaque";
++    out["output_format"] = fmt;
++    out["size"] = std::to_string(up.w) + "x" + std::to_string(up.h);
++    out["usage"] = json{ { "total_tokens", 0 }, { "input_tokens", 0 }, { "output_tokens", 0 } };
++    metrics_.observe_http(200);
++    return HttpResponse::json_body(200, json_dump(out));
++}
++
+ }  /* namespace server */
+ }  /* namespace rad */
+diff --git a/core/server/server.h b/core/server/server.h
+index 4e03e0e2..ed61f62b 100644
+--- a/core/server/server.h
++++ b/core/server/server.h
+@@ -53,6 +53,7 @@ struct Deps {
+     IAudioGen*        audio   = nullptr;   /* absent -> /v1/audio/speech is 501 */
+     IVideoGen*        videos  = nullptr;   /* absent -> /v1/videos is 501 */
+     IShapeGen*        shapes  = nullptr;   /* absent -> /generate is 501 */
++    IUpscaler*        upscale = nullptr;   /* a picture upscaler: /v1/images/edits upscales */
+     const SpeechFormat* speech = nullptr;  /* absent -> /v1/audio/transcriptions is 501 */
+ 
+     /* Engine-side state the server cannot see (per-card VRAM, the expert plane), as a snapshot
+@@ -544,6 +545,9 @@ private:
+     HttpResponse run_job(const HttpRequest& q, HttpResponse (Server::*fn)(const HttpRequest&));
+     HttpResponse handle_image_generate(const HttpRequest& q) { return handle_images(q, false); }
+     HttpResponse handle_image_edit(const HttpRequest& q) { return handle_images(q, true); }
++    /* An upscaler's /v1/images/edits: the pictures and fields handle_images parsed. */
++    HttpResponse handle_upscale(const HttpRequest& req, const json& body,
++                                const std::vector<std::vector<uint8_t>>& files, bool have_mask);
+     int64_t              queue_depth_ = 0;
+     std::atomic<int64_t> realtime_sessions_{0};
+     std::atomic<int64_t> speech_sessions_{0};
+diff --git a/docs/GUIDE.md b/docs/GUIDE.md
+index d12b688d..6cbc0eb6 100644
+--- a/docs/GUIDE.md
++++ b/docs/GUIDE.md
+@@ -173,7 +173,7 @@ Run `radiance --help` for the complete schema. Most commonly used keys:
+ | **llama-server Compat** | `POST /completion`, `POST /completions`, `POST /infill`, `POST /apply-template`, `GET /props` |
+ | **Embeddings & Rerank** | `POST /v1/embeddings`, `POST /v1/rerank` |
+ | **Decision Models** | `POST /v1/systemone`, `POST /v1/decisions` |
+-| **Images** | `POST /v1/images/generations`, `POST /v1/images/edits` |
++| **Images** | `POST /v1/images/generations`, `POST /v1/images/edits` (an upscaler: one picture in, the picture times its factor out; `core/gen/upscale.h`) |
+ | **Audio (TTS, ASR, Live)** | `POST /v1/audio/speech`, `WS /v1/audio/speech/stream`, `POST /v1/audio/transcriptions`, `WS /v1/realtime` |
+ | **Video** | `POST /v1/videos`, `GET /v1/videos`, `GET /v1/videos/:id`, `DELETE /v1/videos/:id`, `GET /v1/videos/:id/content` |
+ | **3D Shapes** | `POST /generate`, `POST /send`, `GET /status/:uid` |
+diff --git a/tests/build_test.cpp b/tests/build_test.cpp
+index 549b4393..fb283826 100644
+--- a/tests/build_test.cpp
++++ b/tests/build_test.cpp
+@@ -436,6 +436,53 @@ TEST(a_video_only_declaration_requires_consistent_soundtrack_fields) {
+     CHECK_EQ(declare(incomplete), RAD_E_INVAL);
+ }
+ 
++/* A pixel generator (core/gen/upscale.h, layout 3): a factor, a tile, an overlap under half of it,
++ * three channels and a bf16 output tile; no prompt template and no sampler are asked for. */
++TEST(a_pixel_generator_declares_a_tile_and_a_bf16_output) {
++    RadGeneratorDecl d{};
++    d.name = "upscaler";
++    d.layout = Program::kGenLayoutPixels;
++    d.latent_scale = 4;
++    d.size_multiple = 64;
++    d.max_tokens = 64 * 64;
++    d.slot_rows = 8;
++    d.ref_area = 1 << 20;
++    d.pixel_channels = 3;
++    d.max_lanes = 1;
++    auto declare = [](RadGeneratorDecl decl, uint32_t dtype, int64_t values) {
++        Registry registry;
++        RadModelMeta meta{};
++        RadBuildCtx ctx{};
++        Builder builder(registry, meta, ctx);
++        RadBufDecl out{};
++        out.dtype = dtype;
++        out.rank = 1;
++        out.shape[0] = values;
++        out.kind = RAD_BUF_PERSIST;
++        out.domain = RAD_DOMAIN_DEVICE;
++        decl.image_out = builder.decl_buffer("out", &out);
++        const int st = builder.declare_generator(&decl);
++        if (st == RAD_OK) {
++            CHECK(builder.program().is_pixel_generator());
++            CHECK(builder.program().gen_str.name == "upscaler");
++        }
++        return st;
++    };
++    const int64_t tile_out = 64 * 64 * 16 * 3;
++    CHECK_EQ(declare(d, RAD_BF16, tile_out), RAD_OK);
++    CHECK_EQ(declare(d, RAD_BF16, tile_out - 1), RAD_E_INVAL);
++    CHECK_EQ(declare(d, RAD_U8, tile_out), RAD_E_INVAL);
++    RadGeneratorDecl bad = d;
++    bad.slot_rows = 32;                   /* half the tile */
++    CHECK_EQ(declare(bad, RAD_BF16, tile_out), RAD_E_INVAL);
++    bad = d;
++    bad.pixel_channels = 4;
++    CHECK_EQ(declare(bad, RAD_BF16, tile_out), RAD_E_INVAL);
++    bad = d;
++    bad.max_tokens = 64 * 63;
++    CHECK_EQ(declare(bad, RAD_BF16, tile_out), RAD_E_INVAL);
++}
++
+ TEST(buffer_uses_drive_liveness) {
+     NEED_PLUGIN(reg)
+     Builder b(reg, make_meta(), make_ctx());
+diff --git a/tests/gen_test.cpp b/tests/gen_test.cpp
+index 41841fa9..bdb82705 100644
+--- a/tests/gen_test.cpp
++++ b/tests/gen_test.cpp
+@@ -7,6 +7,7 @@ using namespace sched_fake;
+ 
+ #include "gen/driver.h"
+ #include "gen/gen.h"
++#include "gen/upscale.h"
+ 
+ #include <cmath>
+ #include <string>
+@@ -965,4 +966,84 @@ TEST(registered_outfill_uses_example-ui_flux_schedule_and_zero_reference_timestep)
+     run(7, 64, seven);
+ }
+ 
++/* ================================================================== a pixel generator's tiler
++ * (gen/upscale.h): a nearest-neighbour "model" makes every tile's output known, so a picture larger
++ * than the tile must come back as the whole picture's nearest-neighbour upscale, whatever the
++ * cut, the feather and the blend; and the alpha channel is resampled from the source. */
++namespace {
++
++mm::FrameRGBA test_picture(int w, int h, uint8_t alpha) {
++    mm::FrameRGBA f{ w, h, std::vector<uint8_t>((size_t)w * h * 4) };
++    for (int y = 0; y < h; ++y)
++        for (int x = 0; x < w; ++x) {
++            uint8_t* p = &f.rgba[((size_t)y * w + x) * 4];
++            p[0] = (uint8_t)(x * 7 + y * 3);
++            p[1] = (uint8_t)(x * y);
++            p[2] = (uint8_t)(255 - x);
++            p[3] = alpha;
++        }
++    return f;
++}
++
++gen::TileFn nearest(int s, int* calls) {
++    return [s, calls](const std::vector<float>& rgb, int w, int h, std::vector<float>* out,
++                      std::string*) {
++        ++*calls;
++        out->assign((size_t)w * s * h * s * 3, 0.0f);
++        for (int y = 0; y < h * s; ++y)
++            for (int x = 0; x < w * s; ++x)
++                for (int c = 0; c < 3; ++c)
++                    (*out)[((size_t)y * w * s + x) * 3 + c] = rgb[((size_t)(y / s) * w + x / s) * 3 + c];
++        return RAD_OK;
++    };
++}
++
++}  /* namespace */
++
++TEST(an_upscaled_picture_is_its_tiles_blended_back_to_the_whole) {
++    const gen::UpscaleGeom g{ 4, 32, 8, 1 << 20 };
++    std::atomic<bool> cancel{ false };
++    for (const auto& wh : { std::pair<int, int>{ 20, 17 }, { 32, 32 }, { 75, 41 } }) {
++        const mm::FrameRGBA in = test_picture(wh.first, wh.second, 255);
++        mm::FrameRGBA out;
++        std::string why;
++        int calls = 0;
++        CHECK_EQ(gen::upscale_tiled(in, g, nearest(4, &calls), cancel, &out, &why), RAD_OK);
++        CHECK_EQ(out.w, wh.first * 4);
++        CHECK_EQ(out.h, wh.second * 4);
++        const int tiles_x = wh.first <= 32 ? 1 : (int)((wh.first - 8 + 23) / 24);
++        const int tiles_y = wh.second <= 32 ? 1 : (int)((wh.second - 8 + 23) / 24);
++        CHECK_EQ(calls, tiles_x * tiles_y);
++        int worst = 0;
++        for (int y = 0; y < out.h; ++y)
++            for (int x = 0; x < out.w; ++x)
++                for (int c = 0; c < 4; ++c) {
++                    const int want = in.rgba[((size_t)(y / 4) * in.w + x / 4) * 4 + c];
++                    const int got = out.rgba[((size_t)y * out.w + x) * 4 + c];
++                    worst = std::max(worst, std::abs(want - got));
++                }
++        /* the byte -> [0, 1] -> byte round trip truncates, as radium's tiler did */
++        CHECK(worst <= 1);
++    }
++}
++
++TEST(an_upscale_keeps_the_alpha_and_refuses_what_it_cannot_run) {
++    const gen::UpscaleGeom g{ 2, 16, 4, 64 * 64 };
++    std::atomic<bool> cancel{ false };
++    mm::FrameRGBA out;
++    std::string why;
++    int calls = 0;
++    CHECK_EQ(gen::upscale_tiled(test_picture(30, 10, 128), g, nearest(2, &calls), cancel, &out, &why),
++             RAD_OK);
++    for (size_t i = 3; i < out.rgba.size(); i += 4) CHECK(std::abs((int)out.rgba[i] - 128) <= 1);
++    CHECK_EQ(gen::upscale_tiled(test_picture(65, 64, 255), g, nearest(2, &calls), cancel, &out, &why),
++             RAD_E_SHAPE);
++    const gen::TileFn wrong = [](const std::vector<float>&, int w, int h, std::vector<float>* o,
++                                 std::string*) { o->assign((size_t)w * h * 3, 0.5f); return RAD_OK; };
++    CHECK_EQ(gen::upscale_tiled(test_picture(8, 8, 255), g, wrong, cancel, &out, &why), RAD_E_SHAPE);
++    cancel.store(true);
++    CHECK_EQ(gen::upscale_tiled(test_picture(8, 8, 255), g, nearest(2, &calls), cancel, &out, &why),
++             RAD_E_CANCELLED);
++}
++
+ RAD_TEST_MAIN()
+-- 
+2.53.0
+
