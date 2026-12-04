@@ -1,0 +1,171 @@
+From e44701a9ed2e62e4f21c4b040a01a7c5e4b72b85 Mon Sep 17 00:00:00 2001
+From: Jagtesh Chadha <27375+jagtesh@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 03:41:40 +0000
+Subject: [PATCH] qwenimage21: the Quark MXFP4 container with remote
+ conditioning
+
+- pipeline.external_auxiliary (a container without Qwen3-VL): neither the language model nor the
+  vision tower is declared; the COND pass's txt_in reads the last-layer rows from ext_cond, which
+  the core fills from --image-encoder-url (the template's system turn already dropped by the
+  encoder). txt_in's declaration moves to its own function, shared by both modes.
+- MXFP4 linears (Geom::mxfp4, patch 0001) when the first DiT projection is MXFP4.
+- The modulated norms quantise to E4M3 in a separate pass where no library serves
+  ln_mod_quant_fp8 (upstream's libr4d no longer does).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Radman: carry
+---
+ arch/qwenimage21/qwenimage21.cpp | 83 ++++++++++++++++++++++----------
+ 1 file changed, 57 insertions(+), 26 deletions(-)
+
+diff --git a/arch/qwenimage21/qwenimage21.cpp b/arch/qwenimage21/qwenimage21.cpp
+index eb740556..f2e20c0d 100644
+--- a/arch/qwenimage21/qwenimage21.cpp
++++ b/arch/qwenimage21/qwenimage21.cpp
+@@ -133,6 +133,10 @@ struct Model {
+     int64_t max_refs = kMaxRefs;
+     int64_t max_ref_rows = 0;  /* every reference picture's latent tokens together */
+     bool  media = false;
++    /* The conditioning comes from outside (`pipeline.external_auxiliary`, a container without
++     * Qwen3-VL): the core writes the language model's last-layer rows, the template's system turn
++     * already dropped, into `ext_cond` before the COND pass, and only txt_in runs here. */
++    bool  external = false;
+     VisionTower vit{};
+     rad_kvgroup kv = 0;
+ 
+@@ -230,11 +234,48 @@ static int declare_act(RadBuilder* b, Names& nm, const Geom& g, const Model& m,
+     return a.declare_pair(b, nm, g, name, n, 0, m.i8, m.g8, fed_op);
+ }
+ 
++/* txt_in over every prompt row, from `b_tx`: the language model's last layer, or the remote
++ * encoder's rows in `ext_cond`. */
++static int declare_txt_in(RadBuilder* b, const RadModelMeta* meta, Model& m) {
++    const Geom& g = m.gt;
++    Names& nm = m.nm;
++    const int64_t T = g.max_tok;
++    /* ---- txt_in, over every prompt row. Its output must survive across the conditioning's
++     * segments, each of which runs the DiT's blocks over the same buffers, so it is PERSIST. */
++    const int gti = kGrpTxtIn;
++    const int64_t D = m.gd.n_embd;
++    m.b_txa = decl_b(b, nm.f("txt.a"), RAD_BF16, { T, D });
++    m.b_txb = decl_b(b, nm.f("txt.b"), RAD_BF16, { T, D });
++    m.b_txt = decl_b(b, nm.f("txt.out"), RAD_BF16, { T, D }, RAD_BUF_PERSIST);
++    RAD_ARCH_TRY(map_copy(b, nm.f("txt.norm.weight"), nm.ckpt("transformer.txt_in.text_norm.weight")));
++    m.w_txn = decl_w(b, nm.f("txt.norm.weight"), RAD_F32, { g.n_embd }, RAD_ACCESS_PER_REQUEST,
++                     RAD_SHARD_NONE, grp_layer(gti));
++    /* ZeroCenterRMSNorm: the effective gain is 1 + w, in f32 -- rmsnorm's `wadd`. */
++    m.op_txn = rw(b, RAD_OP(b, "rmsnorm",
++                            RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n", g.n_embd),
++                                       RAD_F64("eps", rad_meta_getf(meta, "transformer.eps", 1e-6)),
++                                       RAD_STR("dtype", "bf16"), RAD_F64("wadd", 1.0)),
++                            RAD_WEIGHTS(m.w_txn)),
++                  { m.b_tx }, { m.b_txa });
++    m.op_tx1 = dense(b, nm.f("txt.in.weight"), nm.ckpt("transformer.txt_in.in_layer.weight"),
++                     D, g.n_embd, T, m.b_txa, m.b_txb, &m.w_tx1, gti);
++    m.op_txg = unary(b, "gelu_tanh", T, D, m.b_txb, m.b_txa);
++    m.op_tx2 = dense(b, nm.f("txt.out.weight"), nm.ckpt("transformer.txt_in.out_layer.weight"),
++                     D, D, T, m.b_txa, m.b_txt, &m.w_tx2, gti);
++    if (!m.op_tx1 || !m.op_txg || !m.op_tx2 || !m.op_txn) return RAD_E_INVAL;
++    return RAD_OK;
++}
++
+ static int declare_te(RadBuilder* b, const RadModelMeta* meta, Model& m) {
+     Geom& g = m.gt;
+     Names& nm = m.nm;
+     const int64_t T = g.max_tok;
+     const int64_t q_dim = g.q_dim(), kv_dim = g.kv_dim();
++    if (m.external) {
++        m.b_tx = decl_b(b, nm.f("ext_cond"), RAD_BF16, { T, g.n_embd }, RAD_BUF_PERSIST);
++        if (!m.b_tx) return RAD_E_INVAL;
++        return declare_txt_in(b, meta, m);
++    }
+ 
+     /* The embedding is replicated: each rank looks up every token itself, so no collective sums
+      * it, and the vision tower's rows overwrite it identically on every rank. */
+@@ -369,30 +410,7 @@ static int declare_te(RadBuilder* b, const RadModelMeta* meta, Model& m) {
+                        { m.b_tx, m.b_th2 }, { m.b_tx });
+     }
+ 
+-    /* ---- txt_in, over every prompt row. Its output must survive across the conditioning's
+-     * segments, each of which runs the DiT's blocks over the same buffers, so it is PERSIST. */
+-    const int gti = kGrpTxtIn;
+-    const int64_t D = m.gd.n_embd;
+-    m.b_txa = decl_b(b, nm.f("txt.a"), RAD_BF16, { T, D });
+-    m.b_txb = decl_b(b, nm.f("txt.b"), RAD_BF16, { T, D });
+-    m.b_txt = decl_b(b, nm.f("txt.out"), RAD_BF16, { T, D }, RAD_BUF_PERSIST);
+-    RAD_ARCH_TRY(map_copy(b, nm.f("txt.norm.weight"), nm.ckpt("transformer.txt_in.text_norm.weight")));
+-    m.w_txn = decl_w(b, nm.f("txt.norm.weight"), RAD_F32, { g.n_embd }, RAD_ACCESS_PER_REQUEST,
+-                     RAD_SHARD_NONE, grp_layer(gti));
+-    /* ZeroCenterRMSNorm: the effective gain is 1 + w, in f32 -- rmsnorm's `wadd`. */
+-    m.op_txn = rw(b, RAD_OP(b, "rmsnorm",
+-                            RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n", g.n_embd),
+-                                       RAD_F64("eps", rad_meta_getf(meta, "transformer.eps", 1e-6)),
+-                                       RAD_STR("dtype", "bf16"), RAD_F64("wadd", 1.0)),
+-                            RAD_WEIGHTS(m.w_txn)),
+-                  { m.b_tx }, { m.b_txa });
+-    m.op_tx1 = dense(b, nm.f("txt.in.weight"), nm.ckpt("transformer.txt_in.in_layer.weight"),
+-                     D, g.n_embd, T, m.b_txa, m.b_txb, &m.w_tx1, gti);
+-    m.op_txg = unary(b, "gelu_tanh", T, D, m.b_txb, m.b_txa);
+-    m.op_tx2 = dense(b, nm.f("txt.out.weight"), nm.ckpt("transformer.txt_in.out_layer.weight"),
+-                     D, D, T, m.b_txa, m.b_txt, &m.w_tx2, gti);
+-    if (!m.op_tx1 || !m.op_txg || !m.op_tx2 || !m.op_txn) return RAD_E_INVAL;
+-    return RAD_OK;
++    return declare_txt_in(b, meta, m);
+ }
+ 
+ /* The VAE encoder (Wan 2.2's residual one on a single frame) and the latent's normalisation. */
+@@ -662,7 +680,10 @@ static int declare_dit(RadBuilder* b, const RadModelMeta* meta, Model& m) {
+      * twin, ln_mod_had_quant_i8g, where the kernels serve it and the codes are fed; otherwise it
+      * takes the three apart. */
+     const bool fuse_i8 = m.i8 && m.a_hm.q8_fed && rad_op_declared(b, "ln_mod_had_quant_i8g");
+-    const bool fuse_norm = m.i8 ? fuse_i8 : !g.w_bf16;
++    /* E4M3 linears: the fused norm where a library serves ln_mod_quant_fp8 (upstream's libr4d no
++     * longer does), else ln_mod and a separate quantiser. */
++    const bool fuse_norm =
++        m.i8 ? fuse_i8 : !g.w_bf16 && rad_op_declared(b, "ln_mod_quant_fp8") != 0;
+     auto ln_mod_q = [&](rad_buf delta) {
+         rad_op op = RAD_OP(b, m.i8 ? "ln_mod_had_quant_i8g" : "ln_mod_quant_fp8",
+                            RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n", D), RAD_F64("eps", eps),
+@@ -814,6 +835,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
+         return RAD_E_INVAL;
+     }
+     RAD_ARCH_TRY(check_format(meta));
++    m.external = rad_meta_geti(meta, "pipeline.external_auxiliary", 0) != 0;
+     RAD_ARCH_TRY(geom_from(m.gt, meta, ctx, "bf16", RAD_BF16));
+     Names& nm = m.nm;
+ 
+@@ -860,6 +882,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
+         const bool plain = known && rad_enc_is(&e, "plain");
+         gd.w_bf16 = plain;
+         m.gt.w_bf16 = plain;
++        /* Or OCP MXFP4 (AMD Quark's release), read against the E4M3 activation pair. */
++        gd.mxfp4 = m.gt.mxfp4 = known && linear_is_mxfp4(e);
+         m.i8 = known && (linear_is_w8h(e) || linear_is_wnh(e));
+         if (m.i8) m.g8 = linear_w8h_group(e);
+     }
+@@ -908,7 +932,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
+ 
+     /* ---- in issue order: the tower, the language model, the encoder, the DiT, the decoder.
+      * (Vae says why the order matters.) */
+-    m.media = VisionTower::present(meta) && ctx->max_enc_patches > 0;
++    m.media = VisionTower::present(meta) && ctx->max_enc_patches > 0 && !m.external;
+     if (m.media) RAD_ARCH_TRY(m.vit.declare(b, meta, ctx, nm, m.gt.n_embd, kGrpVision, true));
+     /* ---- adapter key names. The DiT's LoRA files use the checkpoint's own names, or
+      * ComfyUI's, which join the SwiGLU's gate and up projections as `img_mlp.gate_up` [gate; up]
+@@ -994,6 +1018,13 @@ static void step_te(RadCtx* c, const RadBatch* batch, const Model& m) {
+     const Geom& g = m.gt;
+     const int64_t T = batch->n_tok;
+     const int64_t q_dim = g.q_dim(), kv_dim = g.kv_dim();
++    if (m.external) {
++        RAD_ISSUE(c, m.op_txn, brows(m.b_tx, T), RAD_W(m.w_txn), brows(m.b_txa, T));
++        RAD_ISSUE(c, m.op_tx1, brows(m.b_txa, T), RAD_W(m.w_tx1), brows(m.b_txb, T));
++        RAD_ISSUE(c, m.op_txg, brows(m.b_txb, T), brows(m.b_txa, T));
++        RAD_ISSUE(c, m.op_tx2, brows(m.b_txa, T), RAD_W(m.w_tx2), brows(m.b_txt, T));
++        return;
++    }
+     RAD_ISSUE(c, m.op_embed, praw(batch->token_ids, RAD_I32, T), RAD_W(m.w_tok), brows(m.b_tx, T));
+     const int64_t nmm = batch->n_mm_rows;
+     if (m.media && nmm > 0)
+-- 
+2.53.0
+
