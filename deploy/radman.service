@@ -12,8 +12,8 @@ Conflicts=radiance-manager.service  radiance-swift.service example-llm.service
 WorkingDirectory=/path/to/radman/conf
 Environment="PATH=/opt/rocm/core-10.0/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 Environment=RADIANCE_HOME=/path/to/radman/build/engine/radiance_home
-ExecStartPre=/path/to/radman/build/gateway/release/radman-gateway --config /path/to/radman/conf/gateway.toml --check
-ExecStart=/path/to/radman/build/gateway/release/radman-gateway --config /path/to/radman/conf/gateway.toml
+ExecStartPre=/path/to/radman/build/gateway-target/release/radman-gateway --config /path/to/radman/conf/gateway.toml --check
+ExecStart=/path/to/radman/build/gateway-target/release/radman-gateway --config /path/to/radman/conf/gateway.toml
 ExecReload=/bin/kill -HUP $MAINPID
 KillMode=mixed
 TimeoutStopSec=120
