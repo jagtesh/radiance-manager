@@ -1,0 +1,197 @@
+From 117d4602a5c7252e9592c37e16faf8cf8ad9da26 Mon Sep 17 00:00:00 2001
+From: radman <radman@localhost>
+Date: Fri, 4 Dec 2026 08:17:25 +0000
+Subject: [PATCH] libquant: GPTQ's Hessian factor on the card (rocSOLVER) where
+ no host LAPACK was found
+
+Without OpenBLAS at build time, gptq_factor took the single-threaded reference loops
+(chol_lower, inv_from_chol, chol_upper). On example-moe-30b's down projection (K = 19968) the
+Cholesky alone ran for over 20 minutes per weight with the card idle, so a calibrated
+example-moe-30b-iq4r-v4 conversion would take a day of host time.
+
+Where libquant has its card path (LQ_HIP_SRC) and OpenBLAS is absent, lq_chol_gpu.hip runs the
+LAPACK path's arithmetic (inv_upper_lapack) on the card through rocSOLVER, which ROCm ships beside
+the HIP runtime: the reversed Hessian is factored by dpotrf, inverted by dtrtri, and U is read back
+in f64 and rounded to f32 as on the host. One factor at a time (a 21504-wide f64 Hessian is 3.7 GB
+of VRAM), on the first card --gpus names. A failure rounds the weight to nearest, as a failed host
+factor does; RAD_LQ_ROCSOLVER=0 takes the reference loops.
+
+Measured: blk.N.ffn_down (K 19968) and ffn_gate_up (K 6656) of example-moe-30b, a layer's MLP
+in about 45 s including the trellis GPTQ, against more than 20 minutes for one down factor before.
+
+Radman: candidate
+---
+ libquant/CMakeLists.txt  | 13 +++++++
+ libquant/lq_chol_gpu.h   | 15 ++++++++
+ libquant/lq_chol_gpu.hip | 76 ++++++++++++++++++++++++++++++++++++++++
+ libquant/lq_gptq.cpp     | 22 ++++++++++++
+ 4 files changed, 126 insertions(+)
+ create mode 100644 libquant/lq_chol_gpu.h
+ create mode 100644 libquant/lq_chol_gpu.hip
+
+diff --git a/libquant/CMakeLists.txt b/libquant/CMakeLists.txt
+index 3a9e6068..df0a2f71 100644
+--- a/libquant/CMakeLists.txt
++++ b/libquant/CMakeLists.txt
+@@ -54,3 +54,16 @@ if(LQ_OPENBLAS)
+   target_compile_definitions(libquant PRIVATE RAD_LQ_LAPACK=1)
+   target_link_libraries(libquant PRIVATE ${LQ_OPENBLAS})
+ endif()
++# Without OpenBLAS, where the card path is built: the factor on the card through rocSOLVER
++# (lq_chol_gpu.hip), which ROCm ships beside the HIP runtime.
++if(NOT LQ_OPENBLAS AND LQ_HIP_SRC)
++  find_library(LQ_ROCSOLVER rocsolver HINTS ${ROCM_PATH}/lib $ENV{ROCM_PATH}/lib)
++  find_library(LQ_ROCBLAS rocblas HINTS ${ROCM_PATH}/lib $ENV{ROCM_PATH}/lib)
++  if(LQ_ROCSOLVER AND LQ_ROCBLAS)
++    target_sources(libquant PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/lq_chol_gpu.hip)
++    set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/lq_chol_gpu.hip PROPERTIES LANGUAGE HIP)
++    target_compile_definitions(libquant PRIVATE RAD_LQ_ROCSOLVER=1)
++    target_link_libraries(libquant PRIVATE ${LQ_ROCSOLVER} ${LQ_ROCBLAS})
++    message(STATUS "libquant: GPTQ's Hessian factor on the card (rocSOLVER)")
++  endif()
++endif()
+diff --git a/libquant/lq_chol_gpu.h b/libquant/lq_chol_gpu.h
+new file mode 100644
+index 00000000..bd15b8fb
+--- /dev/null
++++ b/libquant/lq_chol_gpu.h
+@@ -0,0 +1,15 @@
++/* lq_chol_gpu.h -- GPTQ's Hessian factor on the card (lq_chol_gpu.hip), built where radiance has a
++ * device build and no host LAPACK was found (RAD_LQ_ROCSOLVER). */
++#pragma once
++#include <cstdint>
++#include <string>
++#include <vector>
++
++namespace lq {
++
++/* inv_upper_lapack's contract (lq_gptq.cpp): `a` is the damped Hessian, row-major K x K (it is
++ * overwritten); `u` receives the upper U with H^-1 = U^T U, row-major K x K f32. False, with the
++ * reason in *why, when the factor fails or the card cannot run it. */
++bool gpu_inv_upper(std::vector<double>& a, int64_t k, float* u, int device, std::string* why);
++
++}  /* namespace lq */
+diff --git a/libquant/lq_chol_gpu.hip b/libquant/lq_chol_gpu.hip
+new file mode 100644
+index 00000000..42e7492e
+--- /dev/null
++++ b/libquant/lq_chol_gpu.hip
+@@ -0,0 +1,76 @@
++/* lq_chol_gpu.hip -- GPTQ's Hessian factorisation on the card (rocSOLVER), where no host LAPACK
++ * was found at build time.
++ *
++ * lq_gptq.cpp needs U, the upper factor of H^-1 (H^-1 = U^T U), for every calibrated weight.
++ * Without OpenBLAS its only path is the single-threaded reference loops: a 19968-wide down
++ * projection (example-moe-30b) took over 20 minutes in the Cholesky alone, per weight, with the
++ * card idle. This is the LAPACK path's arithmetic (inv_upper_lapack) on the card: the reversed
++ * matrix (J H J) is factored as L L^T by dpotrf, inverted by dtrtri, and U[i][j] = L^-1[K-1-i]
++ * [K-1-j] is read back in f64 and rounded to f32 as the host path does. A failure (not positive
++ * definite, no card, out of memory) answers false with the reason, and the caller rounds to
++ * nearest as it does when the host factor fails. */
++#include "lq_chol_gpu.h"
++
++#include <hip/hip_runtime.h>
++#include <rocblas/rocblas.h>
++#include <rocsolver/rocsolver.h>
++
++#include <algorithm>
++#include <cmath>
++#include <mutex>
++
++namespace lq {
++
++namespace {
++/* One factorisation at a time: a 21504-wide f64 Hessian is 3.7 GB of VRAM, and the converter's
++ * workers may reach this from several threads. */
++std::mutex g_mu;
++}
++
++bool gpu_inv_upper(std::vector<double>& a, int64_t k, float* u, int device, std::string* why) {
++    std::lock_guard<std::mutex> lk(g_mu);
++    auto fail = [&](const char* m) { if (why) *why = m; return false; };
++    if (k <= 0 || k > 0x7fffffff / 2) return fail("K out of range");
++    if (hipSetDevice(device) != hipSuccess) return fail("hipSetDevice failed");
++    std::reverse(a.begin(), a.end());
++    const size_t bytes = (size_t)k * (size_t)k * sizeof(double);
++    double* d = nullptr;
++    rocblas_int* info = nullptr;
++    rocblas_handle h = nullptr;
++    bool ok = false;
++    rocblas_int hinfo = 0;
++    do {
++        if (hipMalloc(&d, bytes) != hipSuccess) { fail("hipMalloc of the Hessian failed"); break; }
++        if (hipMalloc(&info, sizeof(rocblas_int)) != hipSuccess) { fail("hipMalloc failed"); break; }
++        if (rocblas_create_handle(&h) != rocblas_status_success) { fail("rocblas_create_handle failed"); break; }
++        if (hipMemcpy(d, a.data(), bytes, hipMemcpyHostToDevice) != hipSuccess) { fail("copy to card failed"); break; }
++        /* Row-major symmetric is column-major symmetric: "lower" here is LAPACK's "L". */
++        if (rocsolver_dpotrf(h, rocblas_fill_lower, (rocblas_int)k, d, (rocblas_int)k, info) !=
++            rocblas_status_success) { fail("rocsolver_dpotrf failed"); break; }
++        if (hipMemcpy(&hinfo, info, sizeof hinfo, hipMemcpyDeviceToHost) != hipSuccess) { fail("copy failed"); break; }
++        if (hinfo != 0) { fail("not positive definite (dpotrf)"); break; }
++        if (rocsolver_dtrtri(h, rocblas_fill_lower, rocblas_diagonal_non_unit, (rocblas_int)k, d,
++                             (rocblas_int)k, info) != rocblas_status_success) { fail("rocsolver_dtrtri failed"); break; }
++        if (hipMemcpy(&hinfo, info, sizeof hinfo, hipMemcpyDeviceToHost) != hipSuccess) { fail("copy failed"); break; }
++        if (hinfo != 0) { fail("singular factor (dtrtri)"); break; }
++        if (hipMemcpy(a.data(), d, bytes, hipMemcpyDeviceToHost) != hipSuccess) { fail("copy from card failed"); break; }
++        ok = true;
++    } while (false);
++    if (h) rocblas_destroy_handle(h);
++    if (info) (void)hipFree(info);
++    if (d) (void)hipFree(d);
++    if (!ok) return false;
++    const double* l = a.data();
++#pragma omp parallel for schedule(static) reduction(&& : ok)
++    for (int64_t i = 0; i < k; ++i) {
++        float* ur = u + i * k;
++        for (int64_t j = 0; j < i; ++j) ur[j] = 0.0f;
++        /* Column-major (r, c) is l[r + c * k]; here r = k-1-i and c = k-1-j. */
++        for (int64_t j = i; j < k; ++j) ur[j] = (float)l[(k - 1 - i) + (k - 1 - j) * k];
++        ok = ok && ur[i] > 0.0f && std::isfinite(ur[i]);
++    }
++    if (!ok) return fail("non-finite factor");
++    return true;
++}
++
++}  /* namespace lq */
+diff --git a/libquant/lq_gptq.cpp b/libquant/lq_gptq.cpp
+index 13c56327..52b61a71 100644
+--- a/libquant/lq_gptq.cpp
++++ b/libquant/lq_gptq.cpp
+@@ -1,5 +1,9 @@
+ /* lq_gptq.cpp -- the Hessian side of GPTQ and the sequential loop. See lq_gptq.h. */
+ #include "lq_gptq.h"
++#ifdef RAD_LQ_ROCSOLVER
++#include "lq_chol_gpu.h"
++#include "lq_gpu.h"
++#endif
+ #include "lq_gpu.h"
+ #include "lq_hess.h"
+ 
+@@ -339,6 +343,24 @@ Gram factor_impl(const char* dir, const char* name, int64_t K, int64_t domain, d
+                                  "K=%lld\n", stem.c_str(), found, (long long)K);
+         return keep(u);
+     }
++#endif
++#ifdef RAD_LQ_ROCSOLVER
++    /* No host LAPACK: the same factor on the card (lq_chol_gpu.hip), the reference loops only
++     * when RAD_LQ_ROCSOLVER=0 is set or the card cannot run it. */
++    if (!(std::getenv("RAD_LQ_ROCSOLVER") && std::getenv("RAD_LQ_ROCSOLVER")[0] == '0')) {
++        std::string why;
++        const int dev = gpu_device_count() > 0 ? gpu_device(0) : 0;
++        if (gpu_inv_upper(acc, K, u->data(), dev, &why)) {
++            if (layer)
++                std::fprintf(stderr, "libquant: GPTQ quantises '%s' against %d calibration file(s), "
++                                     "K=%lld (factored on card %d)\n", stem.c_str(), found,
++                             (long long)K, dev);
++            return keep(u);
++        }
++        std::fprintf(stderr, "libquant: the card's factor of the Hessian for '%s' failed (%s); "
++                             "rounding it to nearest\n", stem.c_str(), why.c_str());
++        return keep(nullptr);
++    }
+ #endif
+     if (!chol_lower(acc, K)) {
+         std::fprintf(stderr, "libquant: the Hessian for '%s' is not positive definite even "
+-- 
+2.53.0
+
