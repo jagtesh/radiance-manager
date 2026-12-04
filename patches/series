@@ -32,3 +32,9 @@
 0040-fleet-a-park-keeps-the-prefix-cache-s-conversations-.patch
 # a pixel generator: the ESRGAN upscalers (plugins/esrgan) through /v1/images/edits
 0045-gen-a-pixel-generator-an-upscaler-one-picture-in-a-l.patch
+# adapters at run time on every model (docs/results/adapters.md): slot load, module aliases,
+# narrower rank variants, full LoKr on int8 trunks and row-pieced modules
+0060-lora-a-low-rank-delta-s-energy-computed-only-where-c.patch
+0061-lora-lora-alias-a-text-adapter-s-module-paths-read-i.patch
+0062-lora-a-generator-s-narrower-rank-pairs-down-to-a-six.patch
+0063-lora-full-LoKr-through-a-rotated-int8-GEMM-over-row-.patch
