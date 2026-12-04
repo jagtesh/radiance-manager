@@ -1,0 +1,398 @@
+From 8d20e772e047607ddcdd7a43e1dd058f010184ae Mon Sep 17 00:00:00 2001
+From: Jagtesh Chadha <27375+jagtesh@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 04:27:48 +0000
+Subject: [PATCH] fleet: a park keeps the prefix cache's conversations in its
+ host tier (park-keep-kv)
+
+A park reset the prefix cache, so a parked text model lost every conversation and the first turn
+after it came back prefilled its whole prompt again (tens of seconds at 20K+ tokens). Upstream
+already has what it takes to keep them: the idle tiers copy a finished turn's KV to host memory as
+soon as it is published (--prefix-cache-mib), a lookup that hits off the card restores the chain
+over the link, and the linear-state snapshots live in pinned host memory already.
+
+With --park-keep-kv on (YAML `park-keep-kv: true`, off by default, needs prefix-cache-mib), the
+park no longer resets the cache: PrefixCache::to_host_all takes every VRAM copy as evict_lru does,
+so an entry whose host copy has landed stays indexed on the host tier and one without is forgotten
+(its copy was never taken: the tier was full of context worth more), and the pool can be discarded
+as before. The step loop rests for a park only once the copies it had planned have landed, so
+nothing is waited for. A cache a live sequence still holds is cleared as before. The next turn
+after the model returns restores its KV through the existing restore path.
+
+The copies are the tier's own pinned arena, already counted in the fleet's host ledger
+(Fleet::host_held). What keeping costs on top is a hybrid model's snapshot store, which a parked
+model otherwise gives back when the fleet needs host memory (release_host_spare refuses while
+snapshots are held). So Fleet::make_host_room, after the parked models' weight copies and before
+unloading any parked model, has a parked model drop its kept conversations
+(Engine::drop_parked_kv) so its store can go: a turn prefilled again costs less than a model
+unloaded.
+
+Tests: mem_test (a park keeps every copied entry and its snapshot, frees the pool, and the chain
+restores into new blocks and hits; a live sequence or no host tier clears), config_test (off by
+default, on/true, refused without the host tier).
+
+Radman: candidate
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ core/config.cpp       | 19 ++++++++++++++
+ core/engine.cpp       | 45 +++++++++++++++++++++++++++++++-
+ core/engine.h         |  9 +++++++
+ core/fleet/fleet.cpp  |  5 ++++
+ core/mem/prefix.cpp   | 15 +++++++++++
+ core/mem/prefix.h     |  8 ++++++
+ core/rad_core.h       |  8 ++++++
+ docs/MULTIMODEL.md    |  1 +
+ tests/config_test.cpp | 26 +++++++++++++++++++
+ tests/mem_test.cpp    | 60 +++++++++++++++++++++++++++++++++++++++++++
+ 10 files changed, 195 insertions(+), 1 deletion(-)
+
+diff --git a/core/config.cpp b/core/config.cpp
+index 8b2c23e2..95e4b084 100644
+--- a/core/config.cpp
++++ b/core/config.cpp
+@@ -151,6 +151,12 @@ static const Flag g_flags[] = {
+     { "--prefix-cache-ttl",   "S",      "seconds a cached conversation no request uses is kept, in VRAM\n"
+     "                                    or host memory (default 3600). 0 keeps it until the memory\n"
+     "                                    is wanted" },
++    { "--park-keep-kv",       "MODE",   "off (default) | on -- a park keeps the prefix cache's\n"
++    "                                    conversations in its host tier (needs\n"
++    "                                    --prefix-cache-mib) instead of dropping them, so the next\n"
++    "                                    turn after the model returns restores its KV instead of\n"
++    "                                    prefilling it again. Dropped if the fleet needs the host\n"
++    "                                    memory they hold" },
+ 
+     { "--lora",               "ADAPTER", "NAME=PATH: serve a LoRA adapter beside the base model\n"
+     "                                    (repeatable). A text model takes a PEFT directory and\n"
+@@ -928,6 +934,13 @@ int config_parse(int argc, char** argv, Config* c) {
+         else if (S("--weights-disk-tier"))     { c->weights_disk_tier = true; }
+         else if (S("--prefix-cache-mib"))      { if (!num(0, INT32_MAX, &c->prefix_cache_mib)) return RAD_E_INVAL; }
+         else if (S("--prefix-cache-ttl"))      { if (!num(0, INT32_MAX, &c->prefix_cache_ttl)) return RAD_E_INVAL; }
++        else if (S("--park-keep-kv")) {
++            /* YAML writes `park-keep-kv: true` as the word true. */
++            if (!(v = need(i))) return RAD_E_INVAL;
++            if      (!std::strcmp(v, "on")  || !std::strcmp(v, "true"))  c->park_keep_kv = true;
++            else if (!std::strcmp(v, "off") || !std::strcmp(v, "false")) c->park_keep_kv = false;
++            else { RAD_ERR("--park-keep-kv takes on or off, not '%s'", v); return RAD_E_INVAL; }
++        }
+         else if (S("--lora")) {
+             if (!(v = need(i))) return RAD_E_INVAL;
+             const char* eq = std::strchr(v, '=');
+@@ -1877,6 +1890,11 @@ int config_parse(int argc, char** argv, Config* c) {
+                 "law Q, which only a coupled draft carries");
+         return RAD_E_INVAL;
+     }
++    if (c->park_keep_kv && (c->prefix_cache_mib <= 0 || !c->prefix_cache)) {
++        RAD_ERR("--park-keep-kv needs the prefix cache's host tier (--prefix-cache-mib N): the "
++                "kept conversations are its host copies");
++        return RAD_E_INVAL;
++    }
+     /* --host-pool-mib is what the model pins for its weights in all; Config::host_pool_mib is a
+      * rank's share of it, whichever of the two options came first. */
+     if (pool_all) c->host_pool_mib /= std::max(c->tp, 1);
+@@ -1970,6 +1988,7 @@ const ShowRow kShow[] = {
+     { "--weights-disk-tier",  [](const Config& c) { return onoff(c.weights_disk_tier); } },
+     { "--prefix-cache-mib",   [](const Config& c) {
+           return c.prefix_cache_mib ? num(c.prefix_cache_mib) : std::string("0 (off)"); } },
++    { "--park-keep-kv",       [](const Config& c) { return onoff(c.park_keep_kv); } },
+     { "--prefix-cache-ttl",   [](const Config& c) {
+           return c.prefix_cache_ttl ? num(c.prefix_cache_ttl) + " s" : std::string("0 (never)"); } },
+     { "--lora",               [](const Config& c) {
+diff --git a/core/engine.cpp b/core/engine.cpp
+index 43747c27..5d9d4aff 100644
+--- a/core/engine.cpp
++++ b/core/engine.cpp
+@@ -499,7 +499,10 @@ int Engine::park(int64_t drain_ms, const PageOut& req, PageResult* got, std::str
+     if (!spare.empty()) dev_page_discard(owner_, spare);
+     xflex_restore_.clear();
+     (void)xflex_settle();
+-    if (cfg_.prefix_cache) (void)sched_.reset_prefix_cache();
++    if (cfg_.prefix_cache) {
++        if (cfg_.park_keep_kv) park_keep_kv();
++        else (void)sched_.reset_prefix_cache();
++    }
+     const auto t2 = clk::now();
+     const int rc = page_out();
+     got->quiet_s = secs(t0, t1);
+@@ -519,6 +522,46 @@ int Engine::park(int64_t drain_ms, const PageOut& req, PageResult* got, std::str
+     return RAD_OK;
+ }
+ 
++/* --park-keep-kv: the conversations go to the host tier instead of being forgotten. The step loop
++ * rests at hold_point only once every host copy it had planned has landed (the tier tick), so
++ * what has no copy now never got one: the tier was full of context worth more. */
++void Engine::park_keep_kv() {
++    PrefixCache& pc = ranks_[0]->prefix;
++    IdleTiers& t = ranks_[0]->tiers;
++    kv_kept_ = false;
++    const auto lk = sched_.hold();
++    if (!pc.enabled()) return;
++    const int64_t lost0 = pc.stats().evictions;
++    const int64_t kept = pc.to_host_all();
++    const int64_t lost = pc.stats().evictions - lost0;
++    IdleTiers::Occupancy occ;
++    const auto rows = t.sessions(&occ);
++    if (kept < 0) {
++        RAD_WARN("model %s: the park could not keep the prefix cache (%s); %lld entries dropped",
++                 cfg_.served_model_name.c_str(),
++                 t.host_on() ? "a sequence still held cache blocks" : "its host tier is off",
++                 (long long)lost);
++        return;
++    }
++    kv_kept_ = kept > 0;
++    RAD_INFO("model %s: park keeps %lld prefix-cache entries (%zu conversations) in host memory "
++             "(%s of the host tier and snapshot store's %s)%s", cfg_.served_model_name.c_str(), (long long)kept, rows.size(),
++             humanb(occ.host_bytes).c_str(), humanb(occ.host_cap_bytes).c_str(),
++             lost > 0 ? (", " + std::to_string(lost) + " with no host copy dropped").c_str() : "");
++}
++
++int64_t Engine::drop_parked_kv() {
++    if (!parked_.load() || !kv_kept_ || ck_released_.load() || !ck_store_.enabled()) return 0;
++    EngineScope es(owner_, cfg_.served_model_name.c_str());
++    const int64_t n = sched_.reset_prefix_cache();
++    kv_kept_ = false;
++    const int64_t freed = release_host_spare();
++    RAD_INFO("model %s: its kept conversations (%lld entries) dropped while parked, so its snapshot "
++             "store's %s of pinned host memory could go", cfg_.served_model_name.c_str(),
++             (long long)std::max<int64_t>(n, 0), humanb(freed).c_str());
++    return freed;
++}
++
+ int64_t Engine::flex_bytes() const {
+     const int64_t x = xflex_bytes_.load(std::memory_order_acquire);
+     if (ranks_.empty() || !ranks_[0]->kv.flex()) return x;
+diff --git a/core/engine.h b/core/engine.h
+index 08a67c00..b8ae7f57 100644
+--- a/core/engine.h
++++ b/core/engine.h
+@@ -152,6 +152,11 @@ public:
+      * weights it makes room for would cost to read back from the drive). The bytes released; 0
+      * when not parked, already released, or a snapshot is still held. From the fleet's thread. */
+     int64_t release_host_spare();
++    /* --park-keep-kv: a parked model's kept conversations hold snapshots, so release_host_spare
++     * gives nothing back. When the fleet needs the host memory they are dropped (the next turn
++     * prefills again) and the store released; the bytes released, 0 when that frees nothing (no
++     * snapshot store, already released, nothing kept, not parked). From the fleet's thread. */
++    int64_t drop_parked_kv();
+     /* While parked: up to about `max_bytes` of the parked memory with no host copy comes into
+      * host memory at its own addresses, so the next restore copies it over the link: chunks
+      * whose copy is on the drive are read back, and the weights pool's chunks are filled from the
+@@ -972,6 +977,10 @@ private:
+      * kernel reads a snapshot; it is only copied back into a sequence's state. */
+     HostArena ck_store_;
+     std::atomic<bool> ck_released_{ false };   /* release_host_spare closed it; unpark opens it */
++    /* --park-keep-kv: the last park kept conversations in host memory (park_keep_kv). Fleet
++     * thread only: set by park, read and cleared by drop_parked_kv while parked. */
++    bool kv_kept_ = false;
++    void park_keep_kv();
+     int64_t           ck_slot_ = 0, ck_cap_ = 0;
+     int  repin_host_spare(std::string* why);
+     int  run_server();
+diff --git a/core/fleet/fleet.cpp b/core/fleet/fleet.cpp
+index 1fa843f5..b8105210 100644
+--- a/core/fleet/fleet.cpp
++++ b/core/fleet/fleet.cpp
+@@ -1745,6 +1745,11 @@ bool Fleet::make_host_room(int64_t need, const Model* keep, bool force, bool unl
+         dev_page_drop_host(m->engine->owner());
+         if (fits()) return true;
+     }
++    /* Conversations parked models kept (--park-keep-kv) hold their snapshot stores: dropped, the
++     * stores go as above. A turn prefilled again costs less than a model unloaded. */
++    for (Model* m : parked) {
++        if (m->engine->drop_parked_kv() > 0 && fits()) return true;
++    }
+     /* Without a disk tier the longest-parked models unload. With one, a park that finds no host
+      * room writes straight to disk instead. Not for a park's own copy (`evict` false): the model
+      * being parked unloads when its copy has no room, which costs one model its place where this
+diff --git a/core/mem/prefix.cpp b/core/mem/prefix.cpp
+index d9ab3285..df6c9795 100644
+--- a/core/mem/prefix.cpp
++++ b/core/mem/prefix.cpp
+@@ -1028,6 +1028,21 @@ void PrefixCache::clear() {
+     }
+ }
+ 
++int64_t PrefixCache::to_host_all() {
++    if (!tiers_ || !tiers_->host_on() || !demotable_) {
++        clear();
++        return -1;
++    }
++    (void)evict_lru((int64_t)lru_.size());
++    if (!lru_.empty()) {
++        clear();
++        return -1;
++    }
++    drop_wait_.clear();
++    (void)sweep_dead();
++    return (int64_t)map_.size();
++}
++
+ std::vector<BlockHash> PrefixCache::lru_order() const {
+     return std::vector<BlockHash>(lru_.begin(), lru_.end());
+ }
+diff --git a/core/mem/prefix.h b/core/mem/prefix.h
+index 464831b5..13152195 100644
+--- a/core/mem/prefix.h
++++ b/core/mem/prefix.h
+@@ -327,6 +327,14 @@ public:
+     int64_t unshared_tokens() const;
+     /* Forget every entry, in VRAM or off it, and give back whatever the tiers held for them. */
+     void    clear();
++    /* A park that keeps the conversations (--park-keep-kv): every VRAM copy goes, as evict_lru
++     * takes it, so the pool can be discarded. An entry whose host copy has landed stays indexed
++     * on the host tier and its snapshot in its slot; one without (its copy never taken: the tier
++     * was full of context worth more) is forgotten, and on a hybrid model whatever a lost block
++     * leaves unreachable with it (sweep_dead). Entries a live sequence holds cannot leave and
++     * would hold blocks the discard takes, so with any such the whole cache is cleared instead.
++     * Without the tiers on it is clear(). Returns the entries kept, -1 when it had to clear. */
++    int64_t to_host_all();
+     /* Diagnostic: the LRU order, oldest first. */
+     std::vector<BlockHash> lru_order() const;
+     /* Diagnostic: clean entries drop_clean() is waiting to recheck, each listed once. */
+diff --git a/core/rad_core.h b/core/rad_core.h
+index 21eff7da..be22cd88 100644
+--- a/core/rad_core.h
++++ b/core/rad_core.h
+@@ -1207,6 +1207,14 @@ struct Config {
+     /* Seconds an unused conversation is kept in any tier (VRAM, host memory, its snapshots). 0
+      * keeps everything until the memory is needed. */
+     int64_t prefix_cache_ttl = 3600;
++    /* --park-keep-kv: a park keeps the prefix cache's conversations in the host tier (every entry
++     * whose host copy has landed leaves VRAM and stays indexed; the linear-state snapshots stay in
++     * their store) instead of resetting the cache, so the next turn after the model comes back
++     * restores its KV over the link instead of prefilling it again. Needs --prefix-cache-mib. The
++     * copies are the tier's own pinned memory, already on the fleet's host ledger; a parked model
++     * whose kept snapshots stop its store from being released gives them up when the fleet needs
++     * the host memory (Engine::drop_parked_kv), rather than being unloaded. Off by default. */
++    bool    park_keep_kv = false;
+ 
+     /* The cache always lends; there is no flag. It keeps the blocks in use plus a derived buffer
+      * and lends the rest to the expert plane at addresses it already owns (core/mem/kv.h). The
+diff --git a/docs/MULTIMODEL.md b/docs/MULTIMODEL.md
+index ed430829..1f9356c2 100644
+--- a/docs/MULTIMODEL.md
++++ b/docs/MULTIMODEL.md
+@@ -76,6 +76,7 @@ groups:
+ - **Virtual Pool IDs (`pool:`):** Tag multiple models with the same `pool: <name>`. A client requesting `"model": "pool:<name>"` is routed to whichever pool member is currently resident (avoiding unnecessary swaps), or loads the highest-priority member if none is loaded.
+ - **Swap Hold (`scheduler.swap-hold`):** Prevents thrashing under mixed traffic by holding a model resident for at least `swap-hold` after serving a request before evicting it for another model.
+ - **Live Concurrency Caps (`max-in-flight`):** Set globally under `scheduler.max-in-flight`, per model under `models.<id>.max-in-flight`, or updated live at runtime via `POST /admin/max-in-flight` and `POST /admin/models/:name/max-in-flight`.
++- **Conversations Through a Park (`park-keep-kv: true`, with `prefix-cache-mib`):** A park normally resets the model's prefix cache, so the first turn after it comes back prefills its whole prompt again. With `park-keep-kv` the cache's entries leave VRAM for its host tier instead (a finished turn is copied there anyway once `prefix-cache-mib` is set), linear-state snapshots stay in their store, and the next turn restores its KV over the link. The tier is pinned host memory on the fleet's host ledger; when the fleet needs host memory, a parked model's kept conversations are dropped before any parked model is unloaded.
+ - **Two Models on One Card:** Possible whenever the sum of fixed footprints fits in VRAM (`gpu-headroom-mib` respected) and `flex: true` is enabled so KV pools share the remaining card memory.
+ 
+ ---
+diff --git a/tests/config_test.cpp b/tests/config_test.cpp
+index 01a77612..c3a94006 100644
+--- a/tests/config_test.cpp
++++ b/tests/config_test.cpp
+@@ -383,6 +383,31 @@ TEST(the_prefix_cache_disk_flags_are_gone_and_the_host_size_was_renamed) {
+     CHECK_EQ(parse({ "--prefix-cache-ttl", "1h" }, &h), RAD_E_INVAL);
+ }
+ 
++/* --park-keep-kv: off by default; on (or YAML's true) needs the host tier it keeps the
++ * conversations in. */
++TEST(park_keep_kv_is_off_by_default_and_needs_the_host_tier) {
++    LogGuard lg;
++    Config d;
++    CHECK_EQ(parse({}, &d), RAD_OK);
++    CHECK(!d.park_keep_kv);
++    Config on;
++    CHECK_EQ(parse({ "--park-keep-kv", "on", "--prefix-cache-mib", "4096" }, &on), RAD_OK);
++    CHECK(on.park_keep_kv);
++    Config yaml;
++    CHECK_EQ(parse({ "--prefix-cache-mib", "4096", "--park-keep-kv", "true" }, &yaml), RAD_OK);
++    CHECK(yaml.park_keep_kv);
++    Config off;
++    CHECK_EQ(parse({ "--park-keep-kv", "off" }, &off), RAD_OK);
++    CHECK(!off.park_keep_kv);
++    Config no_tier;
++    CHECK_EQ(parse({ "--park-keep-kv", "on" }, &no_tier), RAD_E_INVAL);
++    Config no_cache;
++    CHECK_EQ(parse({ "--park-keep-kv", "on", "--prefix-cache-mib", "4096", "--no-prefix-cache" }, &no_cache),
++             RAD_E_INVAL);
++    Config bad;
++    CHECK_EQ(parse({ "--park-keep-kv", "yes" }, &bad), RAD_E_INVAL);
++}
++
+ TEST(the_sizes_and_counts_reach_the_fields_they_name) {
+     Config c;
+     CHECK_EQ(parse({ "--tp", "2",
+@@ -795,6 +820,7 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
+         { "--image-gen-max-refs", { "2" } },
+         { "--image-encoder-url", { "http://127.0.0.1:8201/encode" } },
+         { "--lora-fast", { "on" } },
++        { "--park-keep-kv", { "on", "--prefix-cache-mib", "256" } },
+         { "--lora", { "a=/adapters/a" } },
+         { "--lora-dir", { "/" } },
+         { "--max-loras", { "2", "--lora-target-modules", "q_proj" } },
+diff --git a/tests/mem_test.cpp b/tests/mem_test.cpp
+index 5a94fa02..78f2812e 100644
+--- a/tests/mem_test.cpp
++++ b/tests/mem_test.cpp
+@@ -5184,6 +5184,66 @@ TEST(pressure_on_the_pool_moves_a_clean_entry_and_drops_one_with_no_copy) {
+     CHECK_EQ(x.f.pc.size(), 20ll);
+ }
+ 
++/* --park-keep-kv: a park takes every VRAM copy (the pool is discarded) and keeps what has a host
++ * copy, with its snapshot, so the conversation restores after the model returns. */
++TEST(a_park_that_keeps_the_cache_moves_every_copied_entry_to_host_and_frees_the_pool) {
++    TierFixture x;
++    CHECK_OK(x.build(/*with_linear=*/true, /*ckpt_slots=*/4));
++    const auto a = tok_run(7600, 336);
++    const auto b = tok_run(9600, 336);
++    const auto ka = chain_of(a);
++    publish(x.f, 1, a, 320);
++    const int32_t snapshot = ckpt_at(x.f, 1, ka, 320);
++    x.f.kv.free_sequence(1);
++    copy_now(x.t);                                  /* a is clean */
++    publish(x.f, 2, b, 320);
++    x.f.kv.free_sequence(2);                        /* b's copy never came */
++
++    CHECK_EQ(x.f.pc.to_host_all(), 20);
++    CHECK_EQ(x.f.kv.pool_bytes_used(G_FULL), 0ll);  /* nothing left in the pool to discard */
++    CHECK_EQ(x.f.pc.resident(), 0ll);
++    CHECK_EQ(x.f.pc.restorable_from(a, {}).size(), 20u);
++    CHECK_EQ(x.f.pc.restorable_from(b, {}).size(), 0u);
++    CHECK(x.f.kv.checkpoint_held(snapshot));       /* the linear half stays in its slot */
++    CHECK_EQ(x.f.pc.stats().evictions, 20ll);       /* b, and only b */
++
++    /* The model comes back: the restore brings the chain into new blocks and a lookup hits it,
++     * linear state included. */
++    const std::vector<BlockHash> keys = x.f.pc.restorable_from(a, {});
++    REQUIRE(keys.size() == 20u);
++    for (const BlockHash& k : keys) {
++        int32_t blk = -1;
++        CHECK_OK(x.f.kv.reserve_block(G_FULL, &blk));
++        CHECK_OK(x.f.pc.rebind(k, { blk }));
++    }
++    const CacheHit h = x.f.pc.lookup(a, {});
++    CHECK_EQ(h.n_attn_tokens, 320);
++    CHECK_EQ(h.n_linear_tokens, 320);
++    CHECK_EQ(h.checkpoint_slot, snapshot);
++}
++
++/* A cache a live sequence still reads cannot be kept: those blocks would be discarded under it.
++ * The park then forgets everything, as without the option; without the host tier likewise. */
++TEST(a_park_that_cannot_keep_the_cache_clears_it) {
++    TierFixture x;
++    CHECK_OK(x.build());
++    const auto a = tok_run(7600, 336);
++    publish(x.f, 1, a, 320);                        /* sequence 1 still runs */
++    copy_now(x.t);
++    CHECK_EQ(x.f.pc.to_host_all(), -1);
++    CHECK_EQ(x.f.pc.size(), 0ll);
++    CHECK_EQ(x.f.pc.restorable_from(a, {}).size(), 0u);
++    x.f.kv.free_sequence(1);
++    CHECK_EQ(x.f.kv.pool_bytes_used(G_FULL), 0ll);
++
++    Fixture plain;
++    CHECK_OK(plain.build(/*with_linear=*/false));
++    publish(plain, 1, a, 320);
++    plain.kv.free_sequence(1);
++    CHECK_EQ(plain.pc.to_host_all(), -1);
++    CHECK_EQ(plain.kv.pool_bytes_used(G_FULL), 0ll);
++}
++
+ /* The reserve's trim loses no conversation. It runs right after a publish, while the publishing
+  * sequence holds its blocks and before host copies land, so it must skip entries a sequence holds
+  * and entries with no copy yet. */
+-- 
+2.53.0
+
