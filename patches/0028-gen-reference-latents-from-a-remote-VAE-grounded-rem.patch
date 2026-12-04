@@ -1,0 +1,625 @@
+From 2d65a52173d138918bbba94d1a7f971c85d54d2a Mon Sep 17 00:00:00 2001
+From: Jagtesh Chadha <27375+jagtesh@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 04:39:04 +0000
+Subject: [PATCH] gen: reference latents from a remote VAE, grounded remote
+ conditioning, reference_position
+
+Three generic pieces for an edit whose container carries neither a text encoder nor a VAE
+encoder:
+
+- --image-vae-url / --image-vae-sha256: each reference picture, at the size the generator
+  reads it, is POSTed to the remote VAE (operation "encode", expected_vae_sha256; the reply
+  must name the same weights) and its raw [h, w, C] latent uploaded into `ext_ref_lat`, a
+  buffer a plugin opts into by declaring it. Startup refuses a plugin that declares it
+  without the URL, the URL without such a plugin, and a URL without its SHA-256.
+- Grounded remote conditioning: for a grounded joint edit (Krea's), the encoder is sent the
+  generator's own edit template with a Qwen-VL picture marker per picture
+  (<|vision_start|><|image_pad|><|vision_end|>) and keep_vision; the vision rows come back
+  inside the rows where the template put them, so the layout counts the pictures from the
+  reply (Branch::ext_pics) instead of media runs.
+- reference_position "aligned" | "beside" on a grounded edit: beside puts the last
+  reference's grid to the right of the target (x offset = target width) instead of centred.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Radman: candidate
+---
+ core/config.cpp        |  22 +++++++++
+ core/engine.cpp        |  15 ++++++
+ core/gen/driver.cpp    |  23 ++++++++-
+ core/gen/driver.h      |   4 ++
+ core/gen/gen.cpp       |  10 ++--
+ core/gen/gen.h         |  13 ++++-
+ core/gen/remote.cpp    | 105 +++++++++++++++++++++++++++++++++++++++--
+ core/gen/remote.h      |  23 ++++++++-
+ core/rad_core.h        |   3 ++
+ core/server/iface.h    |   2 +
+ core/server/images.cpp |  57 ++++++++++++++++++++--
+ tests/config_test.cpp  |   2 +
+ tests/gen_test.cpp     |  22 +++++++++
+ 13 files changed, 288 insertions(+), 13 deletions(-)
+
+diff --git a/core/config.cpp b/core/config.cpp
+index 585418cc..d5e7954c 100644
+--- a/core/config.cpp
++++ b/core/config.cpp
+@@ -386,6 +386,10 @@ static const Flag g_flags[] = {
+       "                              arena with them, are sized for it; larger requests are refused" },
+     { "--image-gen-max-refs", "N",      "the reference pictures an image generator takes a request. Default: the\n"
+       "                              model's; its conditioning buffers are sized for them" },
++    { "--image-vae-url",      "URL",    "an image generator whose container holds no VAE encoder: http://HOST:PORT/PATH\n"
++      "                              of the remote VAE its reference pictures are encoded by (core/gen/remote.h);\n"
++      "                              needs --image-vae-sha256" },
++    { "--image-vae-sha256",   "HEX",    "the SHA-256 of the weights the --image-vae-url VAE must serve (64 hex digits)" },
+     { "--image-encoder-url",  "URL",    "an image generator whose container holds no text encoder: http://HOST:PORT/PATH\n"
+       "                              of the remote encoder its prompts are sent to (core/gen/remote.h)" },
+     { "--generation-config",  "PATH",   "a generation_config.json whose sampler settings become the default\n"
+@@ -1296,6 +1300,22 @@ int config_parse(int argc, char** argv, Config* c) {
+             if (!(v = need(i)) || !parse_int(a.c_str(), v, 256, INT64_MAX, &c->image_gen_max_pixels))
+                 return RAD_E_INVAL;
+         }
++        else if (S("--image-vae-url")) {
++            if (!(v = need(i))) return RAD_E_INVAL;
++            if (std::strncmp(v, "http://", 7) != 0) {
++                RAD_ERR("--image-vae-url takes http://HOST:PORT/PATH, got '%s'", v);
++                return RAD_E_INVAL;
++            }
++            c->image_vae_url = v;
++        }
++        else if (S("--image-vae-sha256")) {
++            if (!(v = need(i))) return RAD_E_INVAL;
++            if (std::strlen(v) != 64 || std::strspn(v, "0123456789abcdef") != 64) {
++                RAD_ERR("--image-vae-sha256 takes 64 lowercase hex digits, got '%s'", v);
++                return RAD_E_INVAL;
++            }
++            c->image_vae_sha256 = v;
++        }
+         else if (S("--image-encoder-url")) {
+             if (!(v = need(i))) return RAD_E_INVAL;
+             if (std::strncmp(v, "http://", 7) != 0) {
+@@ -2018,6 +2038,8 @@ const ShowRow kShow[] = {
+     { "--image-gen-max-pixels", [](const Config& c) { return c.image_gen_max_pixels > 0 ? num(c.image_gen_max_pixels) : std::string("the model's"); } },
+     { "--image-gen-max-refs", [](const Config& c) { return c.image_gen_max_refs > 0 ? num(c.image_gen_max_refs) : std::string("the model's"); } },
+     { "--image-encoder-url",  [](const Config& c) { return or_none(c.image_encoder_url, "none (the container's own encoder)"); } },
++    { "--image-vae-url",      [](const Config& c) { return or_none(c.image_vae_url, "none (the container's own VAE encoder)"); } },
++    { "--image-vae-sha256",   [](const Config& c) { return or_none(c.image_vae_sha256, "none"); } },
+     { "--generation-config",  [](const Config& c) { return or_none(c.generation_config, "none"); } },
+     { "--override-chat-template", [](const Config& c) { return or_none(c.override_chat_template, "none (the container's)"); } },
+     { "--temp",               [](const Config& c) { return c.sample_temp < 0 ? std::string("unset") : fnum(c.sample_temp); } },
+diff --git a/core/engine.cpp b/core/engine.cpp
+index e970c723..e9d9cf21 100644
+--- a/core/engine.cpp
++++ b/core/engine.cpp
+@@ -4526,6 +4526,21 @@ int Engine::run_server() {
+             return RAD_E_INVAL;
+         }
+         in.encoder_url = cfg_.image_encoder_url;
++        /* Likewise a plugin reading its references' latents from outside (`ext_ref_lat`) needs
++         * the remote VAE, and only such a plugin takes one. */
++        if (img_gen_->takes_ext_refs() != !cfg_.image_vae_url.empty()) {
++            RAD_ERR("images: '%s' %s", in.name.c_str(),
++                    img_gen_->takes_ext_refs()
++                        ? "reads its references' latents from a remote VAE; set image-vae-url"
++                        : "encodes its own references; image-vae-url does not apply");
++            return RAD_E_INVAL;
++        }
++        if (cfg_.image_vae_url.empty() != cfg_.image_vae_sha256.empty()) {
++            RAD_ERR("images: image-vae-url and image-vae-sha256 go together");
++            return RAD_E_INVAL;
++        }
++        in.vae_url = cfg_.image_vae_url;
++        in.vae_sha256 = cfg_.image_vae_sha256;
+         /* A remote encoder reads the pictures in place of a vision tower (core/gen/remote.h). */
+         if (!in.encoder_url.empty()) in.max_refs = gd.max_refs;
+         in.fixed_schedule = !pg.gen_str.sigmas.empty();
+diff --git a/core/gen/driver.cpp b/core/gen/driver.cpp
+index 2ba56e10..7ad6df7f 100644
+--- a/core/gen/driver.cpp
++++ b/core/gen/driver.cpp
+@@ -164,6 +164,14 @@ int Driver::init(const Program& prog, IKVManager* kv, const std::vector<RankIO>&
+             ext_buf_ = (rad_buf)i;
+             ext_bytes_ = prog.buffers[i].bytes;
+         }
++    /* ... and the one it reads its references' latents from, when a remote VAE encodes them. */
++    ref_buf_ = RAD_NULL_HANDLE;
++    ref_bytes_ = 0;
++    for (size_t i = 1; i < prog.buffers.size(); ++i)
++        if (prog.buffers[i].name == "ext_ref_lat" && prog.buffers[i].decl.dtype == RAD_BF16) {
++            ref_buf_ = (rad_buf)i;
++            ref_bytes_ = prog.buffers[i].bytes;
++        }
+     const Sizes z = sizes_of(prog, block_size_);
+     max_tok_   = z.T;
+     max_seqs_  = z.S;
+@@ -231,6 +239,8 @@ int Driver::submit(std::unique_ptr<Request> r, std::string* why) {
+         return no("the reference log bias must be finite and in [-16, 16]");
+     if (r->ref_log_bias != 0.0f && (!grounded_joint_ || r->refs.empty()))
+         return no("reference boost needs grounded reference conditioning");
++    if (r->ref_beside && (!grounded_joint_ || r->refs.empty() || r->outfill.w))
++        return no("a reference placed beside the target needs a grounded edit");
+     if (r->width <= 0 || r->height <= 0 || r->width % d.size_multiple || r->height % d.size_multiple)
+         return no("the size must be whole multiples of " + std::to_string(d.size_multiple) +
+                   " pixels");
+@@ -262,6 +272,15 @@ int Driver::submit(std::unique_ptr<Request> r, std::string* why) {
+                         (int64_t)r->outfill.x + r->outfill.w > r->width ||
+                         (int64_t)r->outfill.y + r->outfill.h > r->height))
+         return no("the outfill reference does not fit its destination");
++    if (!r->ext_ref_lat.empty() &&
++        (!takes_ext_refs() || r->refs.empty() || (int64_t)r->ext_ref_lat.size() * 2 > ref_bytes_))
++        return no(takes_ext_refs() ? "the references' latents are " +
++                                         std::to_string(r->ext_ref_lat.size() * 2) +
++                                         " bytes; this model's buffer holds " +
++                                         std::to_string(ref_bytes_)
++                                   : std::string("this model encodes its own references"));
++    if (r->ext_ref_lat.empty() && !r->refs.empty() && takes_ext_refs())
++        return no("this model's references are encoded by a remote VAE (image-vae-url)");
+     for (const Branch* b : { &r->pos, &r->neg }) {
+         if (b == &r->neg && !r->has_neg) continue;
+         if (!b->ext.empty() && (!takes_external() || b->tokens.empty() ||
+@@ -402,7 +421,7 @@ int Driver::admit_locked() {
+                     ? build_joint_layout(b ? r.neg : r.pos, decl_.pad_multiple,
+                                          decl_.rope_hw_scale, decl_.rope_text_l != 0, j.ref_hw,
+                                          &j.cond[b].lay, &why, grounded_joint_, j.h_lat, j.w_lat,
+-                                         r.outfill)
++                                         r.outfill, r.ref_beside)
+                     : build_layout(b ? r.neg : r.pos, decl_.slot_rows, j.ref_hw, &j.cond[b].lay,
+                                    &why);
+                 if (s < 0) { fail_locked(j, s, why); break; }
+@@ -879,6 +898,8 @@ const RadBatch* Driver::build_cond(Job& j, int branch, int step) {
+     pass_.kind = RAD_GEN_PASS_COND;
+     if (!br.ext.empty())
+         up_.push_back({ ext_buf_, (int64_t)br.ext.size() * 2, br.ext.data() });
++    if (!r.ext_ref_lat.empty())
++        up_.push_back({ ref_buf_, (int64_t)r.ext_ref_lat.size() * 2, r.ext_ref_lat.data() });
+     pass_.job = j.id;
+     pass_.lora_slot = j.req->lora_slot;
+     pass_.branch = branch;
+diff --git a/core/gen/driver.h b/core/gen/driver.h
+index 84b00c8b..61c592f3 100644
+--- a/core/gen/driver.h
++++ b/core/gen/driver.h
+@@ -67,6 +67,8 @@ public:
+     const std::vector<Upload>& uploads() const override { return up_; }
+     /* The plugin declares `ext_cond`: its conditioning comes from outside (--image-encoder-url). */
+     bool takes_external() const { return ext_buf_ != RAD_NULL_HANDLE; }
++    /* The plugin declares `ext_ref_lat`: its references' latents come from a remote VAE. */
++    bool takes_ext_refs() const { return ref_buf_ != RAD_NULL_HANDLE; }
+     int  done() override;
+     bool busy() const;
+ 
+@@ -178,6 +180,8 @@ private:
+     std::vector<Upload>   up_;
+     rad_buf               ext_buf_ = RAD_NULL_HANDLE;
+     int64_t               ext_bytes_ = 0;
++    rad_buf               ref_buf_ = RAD_NULL_HANDLE;
++    int64_t               ref_bytes_ = 0;
+ 
+     std::vector<RadBatch>        out_;     /* one per rank */
+     std::vector<RadGenBatch>     gout_;
+diff --git a/core/gen/gen.cpp b/core/gen/gen.cpp
+index d5e427fe..e72e6aff 100644
+--- a/core/gen/gen.cpp
++++ b/core/gen/gen.cpp
+@@ -255,7 +255,7 @@ void grid_rope_f(double hw_scale, float l, int32_t h, int32_t w, float* planes,
+ int build_joint_layout(const Branch& b, int32_t pad_multiple, double hw_scale, bool text_l,
+                        const std::vector<std::pair<int32_t, int32_t>>& ref_hw, Layout* out,
+                        std::string* why, bool grounded, int32_t target_h, int32_t target_w,
+-                       const Request::Outfill& outfill) {
++                       const Request::Outfill& outfill, bool beside) {
+     *out = Layout{};
+     const int64_t T = (int64_t)b.tokens.size();
+     if (b.n_drop < 0 || b.n_drop >= T) {
+@@ -266,7 +266,8 @@ int build_joint_layout(const Branch& b, int32_t pad_multiple, double hw_scale, b
+         if (why) *why = "the joint layout reads no pictures in the prompt";
+         return RAD_E_INVAL;
+     }
+-    if (grounded && !outfill.w && (b.media ? b.media->rope.runs.size() : 0) != ref_hw.size()) {
++    const size_t grounds = b.media ? b.media->rope.runs.size() : (size_t)b.ext_pics;
++    if (grounded && !outfill.w && grounds != ref_hw.size()) {
+         if (why) *why = "the prompt must ground every reference picture";
+         return RAD_E_INVAL;
+     }
+@@ -295,7 +296,10 @@ int build_joint_layout(const Branch& b, int32_t pad_multiple, double hw_scale, b
+         grid_rope_f(hw_scale, grounded ? 0.0f : -(float)(1 + k), h, w, pl.data(), n);
+         if (grounded) {
+             const float dy = (float)(hw_scale * (target_h - h) / 2.0);
+-            const float dx = (float)(hw_scale * (target_w - w) / 2.0);
++            /* Beside: the last reference to the right of the target, not centred on it. */
++            const float dx = beside && k + 1 == ref_hw.size()
++                                 ? (float)(hw_scale * target_w)
++                                 : (float)(hw_scale * (target_w - w) / 2.0);
+             for (int64_t i = 0; i < n; ++i) {
+                 pl[i] = (float)(1 + k);
+                 pl[n + i] += dy;
+diff --git a/core/gen/gen.h b/core/gen/gen.h
+index 6908cd87..de6c5307 100644
+--- a/core/gen/gen.h
++++ b/core/gen/gen.h
+@@ -59,6 +59,10 @@ struct Branch {
+     /* With `ext` and pictures: per picture, the conditioning row its latent rows precede (the
+      * encoder returns the text rows only and places the pictures among them). */
+     std::vector<int32_t>             ext_slots;
++    /* With `ext`: the pictures its rows ground (their vision rows inside the rows, where the
++     * encoder put them), for a generator that reads them as part of the text (Krea's grounded
++     * edit). */
++    int32_t                          ext_pics = 0;
+ };
+ 
+ /* One finished image, or a preview of one. */
+@@ -117,7 +121,14 @@ struct Request {
+     int32_t  previews = 0;              /* partial images per image, 0..3 */
+     /* The reference pictures' encoder view, one per media item of `pos`, in order. */
+     std::vector<Pixels> refs;
++    /* The references' latents from a remote VAE (--image-vae-url), for a plugin that declares
++     * `ext_ref_lat`: each picture's raw [h, w, C] rows, the pictures one after another in `refs`'
++     * order. Empty when the plugin encodes them itself. */
++    std::vector<uint16_t> ext_ref_lat;
+     float ref_log_bias = 0.0f;
++    /* A grounded edit's last reference placed beside the target (reference_position "beside")
++     * rather than centred on it ("aligned"). */
++    bool ref_beside = false;
+     /* Destination rectangle in output pixels, empty for an ordinary instruction edit. */
+     struct Outfill { int32_t x = 0, y = 0, w = 0, h = 0; } outfill;
+     /* Inpainting (an edit with a mask): the source picture at the output size, and per latent
+@@ -198,7 +209,7 @@ int build_joint_layout(const Branch& b, int32_t pad_multiple, double hw_scale, b
+                        const std::vector<std::pair<int32_t, int32_t>>& ref_hw, Layout* out,
+                        std::string* why, bool grounded = false, int32_t target_h = 0,
+                        int32_t target_w = 0,
+-                       const Request::Outfill& outfill = {});
++                       const Request::Outfill& outfill = {}, bool beside = false);
+ /* The f32 positions (0, s h, s w, l) of an h x w grid: [4, h * w] component-major. */
+ void grid_rope_f(double hw_scale, float l, int32_t h, int32_t w, float* planes, int64_t n_total);
+ 
+diff --git a/core/gen/remote.cpp b/core/gen/remote.cpp
+index 428ddc34..804306aa 100644
+--- a/core/gen/remote.cpp
++++ b/core/gen/remote.cpp
+@@ -33,7 +33,8 @@ int fail(std::string* why, int status, const std::string& w) {
+ }  /* namespace */
+ 
+ int remote_condition(const std::string& url, const std::string& prompt, int64_t max_rows,
+-                     RemoteRows* out, std::string* why, const std::vector<RemoteImage>& images) {
++                     RemoteRows* out, std::string* why, const std::vector<RemoteImage>& images,
++                     bool grounded) {
+     /* http://HOST:PORT/PATH: the origin for the client, the path for the POST. */
+     const size_t slash = url.rfind("http://", 0) == 0 ? url.find('/', 7) : std::string::npos;
+     if (slash == std::string::npos) return fail(why, RAD_E_INVAL, "'" + url + "' is not http://HOST:PORT/PATH");
+@@ -46,7 +47,7 @@ int remote_condition(const std::string& url, const std::string& prompt, int64_t
+     meta["prompt"] = prompt;
+     meta["negative_prompt"] = "";
+     meta["images"] = Json::array();
+-    meta["keep_vision"] = images.empty();
++    meta["keep_vision"] = images.empty() || grounded;
+     meta["encode_negative"] = false;
+     Json th = Json::object();
+     uint64_t at = 0;
+@@ -126,7 +127,7 @@ int remote_condition(const std::string& url, const std::string& prompt, int64_t
+ 
+     /* Where each picture sat among the text rows, in prompt order. */
+     out->slots.clear();
+-    if (!images.empty()) {
++    if (!images.empty() && !grounded) {
+         try {
+             const Json md = Json::parse(std::string_view(b.data() + 8, mn));
+             const Json& sl = md.at("positive").at("image_slots");
+@@ -165,5 +166,103 @@ int remote_condition(const std::string& url, const std::string& prompt, int64_t
+     return RAD_OK;
+ }
+ 
++int remote_vae_encode(const std::string& url, const std::string& sha256, const RemoteImage& image,
++                      RemoteLatent* out, std::string* why) {
++    auto vfail = [&](int st, const std::string& w) {
++        if (why) *why = "image VAE: " + w;
++        return st;
++    };
++    const size_t slash = url.rfind("http://", 0) == 0 ? url.find('/', 7) : std::string::npos;
++    if (slash == std::string::npos) return vfail(RAD_E_INVAL, "'" + url + "' is not http://HOST:PORT/PATH");
++    const uint64_t n = (uint64_t)image.w * image.h * 3 * 4;
++    if (image.w < 1 || image.h < 1 || image.rgb.size() * 4 != n)
++        return vfail(RAD_E_INVAL, "a picture's pixels and size disagree");
++    httplib::Client cli(url.substr(0, slash));
++    cli.set_connection_timeout(std::chrono::seconds(10));
++    cli.set_read_timeout(std::chrono::seconds(300));
++    cli.set_write_timeout(std::chrono::seconds(60));
++
++    Json meta = Json::object();
++    meta["operation"] = "encode";
++    meta["options"] = Json::object();
++    meta["expected_vae_sha256"] = sha256;
++    Json t = Json::object();
++    t["dtype"] = "F32";
++    t["shape"] = Json::array({ 1, image.h, image.w, 3 });
++    t["data_offsets"] = Json::array({ (uint64_t)0, n });
++    Json th = Json::object();
++    th["input"] = t;
++    const std::string m = meta.dump();
++    std::string h = th.dump();
++    h.resize((h.size() + 7) / 8 * 8, ' ');
++    std::string body;
++    body.reserve(16 + m.size() + h.size() + n);
++    put64(body, m.size());
++    body += m;
++    put64(body, h.size());
++    body += h;
++    body.append((const char*)image.rgb.data(), n);
++
++    auto res = cli.Post(url.substr(slash), body, "application/octet-stream");
++    if (!res) return vfail(RAD_E_IO, url + " did not answer (" + httplib::to_string(res.error()) + ")");
++    const std::string& b = res->body;
++    if (res->status != 200)
++        return vfail(RAD_E_IO, url + " answered HTTP " + std::to_string(res->status) + ": " +
++                                   b.substr(0, 300));
++    if (b.size() < 16) return vfail(RAD_E_INVAL, "a reply shorter than its framing");
++    const uint64_t mn = get64(b, 0);
++    if (mn > b.size() - 16) return vfail(RAD_E_INVAL, "the reply's metadata overruns it");
++    const uint64_t hn = get64(b, 8 + mn);
++    if (hn > b.size() - 16 - mn) return vfail(RAD_E_INVAL, "the reply's tensor header overruns it");
++    const size_t base = 16 + mn + hn;
++    std::string dtype;
++    std::vector<uint64_t> sh;
++    uint64_t a = 0, z = 0;
++    try {
++        const Json md = Json::parse(std::string_view(b.data() + 8, mn));
++        if (!md.contains("operation") || md["operation"].get<std::string>() != "encode" ||
++            !md.contains("vae_sha256") || md["vae_sha256"].get<std::string>() != sha256)
++            return vfail(RAD_E_INVAL, "the reply is not an encode by the weights " + sha256);
++        const Json hdr = Json::parse(std::string_view(b.data() + 16 + mn, hn));
++        const Json& o = hdr.at("output");
++        dtype = o.at("dtype").get<std::string>();
++        for (const Json& d : o.at("shape")) sh.push_back(d.get<uint64_t>());
++        a = o.at("data_offsets")[0].get<uint64_t>();
++        z = o.at("data_offsets")[1].get<uint64_t>();
++    } catch (const std::exception& e) {
++        return vfail(RAD_E_INVAL, std::string("the reply: ") + e.what());
++    }
++    /* [1, C, h, w] or [1, C, 1, h, w] */
++    if (sh.size() == 5 && sh[2] == 1) sh.erase(sh.begin() + 2);
++    const size_t el = dtype == "F32" ? 4 : dtype == "BF16" || dtype == "F16" ? 2 : 0;
++    if (sh.size() != 4 || sh[0] != 1 || !el || !sh[1] || !sh[2] || !sh[3] || sh[1] > 1024 ||
++        sh[2] > 4096 || sh[3] > 4096 || z < a || z - a != sh[1] * sh[2] * sh[3] * el ||
++        z > b.size() - base)
++        return vfail(RAD_E_INVAL, "the latent is not [1, C, h, w] with its bytes");
++    const size_t C = sh[1], H = sh[2], W = sh[3];
++    out->channels = (int32_t)C;
++    out->h = (int32_t)H;
++    out->w = (int32_t)W;
++    out->bf16.resize(C * H * W);
++    const char* src = b.data() + base + a;
++    for (size_t c = 0; c < C; ++c)
++        for (size_t i = 0; i < H * W; ++i) {
++            const size_t k = c * H * W + i;
++            float v;
++            if (el == 4) {
++                std::memcpy(&v, src + 4 * k, 4);
++            } else {
++                uint16_t hb;
++                std::memcpy(&hb, src + 2 * k, 2);
++                v = dtype == "BF16" ? rad_bf16_to_f32(hb) : rad_f16_to_f32(hb);
++            }
++            const uint16_t o = rad_f32_to_bf16(v);
++            if (!std::isfinite(rad_bf16_to_f32(o)))
++                return vfail(RAD_E_INVAL, "the latent holds a value bf16 cannot carry");
++            out->bf16[i * C + c] = o;
++        }
++    return RAD_OK;
++}
++
+ }  /* namespace gen */
+ }  /* namespace rad */
+diff --git a/core/gen/remote.h b/core/gen/remote.h
+index 37b70e72..d3820722 100644
+--- a/core/gen/remote.h
++++ b/core/gen/remote.h
+@@ -13,7 +13,8 @@
+  * `positive.cond` [1, rows, width], F32, BF16 or F16, which becomes bf16 rows here. With pictures
+  * the encoder reads them but returns the text rows only (`keep_vision` false) and says where each
+  * picture sat among them (`positive.image_slots`): the generator puts the picture's own latent
+- * rows there.
++ * rows there. `grounded` (Krea's edit): the prompt is the generator's own rendered template, the
++ * vision rows stay in the reply where the template put them, and no slots are read.
+  */
+ #pragma once
+ #include <cstdint>
+@@ -35,12 +36,30 @@ struct RemoteImage {
+     std::vector<float> rgb;        /* [h, w, 3] */
+ };
+ 
++/* A picture's place in a grounded prompt sent to the remote encoder (a Qwen-VL): its vision rows
++ * come back there, between the two markers. */
++inline constexpr const char* kRemotePicture = "<|vision_start|><|image_pad|><|vision_end|>";
++
++/* A remote VAE's latent for one picture: [h, w, channels] bf16, the VAE's raw (unnormalised)
++ * output, rows in raster order. */
++struct RemoteLatent {
++    int32_t               w = 0, h = 0, channels = 0;
++    std::vector<uint16_t> bf16;
++};
++
++/* Encode `image` with the VAE at `url` (the same protocol: metadata {operation: "encode",
++ * expected_vae_sha256}, tensor `input` F32 [1, h, w, 3] in [0, 1]; the reply's `output` is
++ * [1, C, h', w'] or [1, C, 1, h', w'] and its metadata names the weights it served, which must be
++ * `sha256`). The status and `why` as remote_condition's. */
++int remote_vae_encode(const std::string& url, const std::string& sha256, const RemoteImage& image,
++                      RemoteLatent* out, std::string* why);
++
+ /* POST `prompt` to `url` (http://HOST:PORT/PATH) and read its conditioning. RAD_E_IO with `why`
+  * when the encoder cannot be reached or refuses, RAD_E_INVAL when its reply is malformed, longer
+  * than `max_rows`, or holds a value bf16 cannot (not finite). */
+ int remote_condition(const std::string& url, const std::string& prompt, int64_t max_rows,
+                      RemoteRows* out, std::string* why,
+-                     const std::vector<RemoteImage>& images = {});
++                     const std::vector<RemoteImage>& images = {}, bool grounded = false);
+ 
+ }  /* namespace gen */
+ }  /* namespace rad */
+diff --git a/core/rad_core.h b/core/rad_core.h
+index 8fc4a03e..d5076a6f 100644
+--- a/core/rad_core.h
++++ b/core/rad_core.h
+@@ -1385,6 +1385,9 @@ struct Config {
+     /* --image-encoder-url: an image generator's conditioning from a remote text encoder (POST,
+      * core/gen/remote.h) in place of a conditioning network on the card. Empty: none. */
+     std::string image_encoder_url;
++    /* --image-vae-url / --image-vae-sha256: an edit's reference pictures encoded by a remote VAE
++     * (core/gen/remote.h) for a plugin that reads them from `ext_ref_lat`. Empty: none. */
++    std::string image_vae_url, image_vae_sha256;
+     /* The audio encoder's pass in frames, resolved at bring-up from the plugin's probe when the
+      * container carries an audio encoder; --mm-max-patches 0 (text only) turns it off too. */
+     int64_t mm_audio_frames = -1;
+diff --git a/core/server/iface.h b/core/server/iface.h
+index 076e44d1..f5798b01 100644
+--- a/core/server/iface.h
++++ b/core/server/iface.h
+@@ -774,6 +774,8 @@ struct ImageGenInfo {
+     uint32_t cond_opts = 0;
+     /* --image-encoder-url: prompts are encoded there (core/gen/remote.h), not tokenised here. */
+     std::string encoder_url;
++    /* --image-vae-url / --image-vae-sha256: an edit's reference pictures are encoded there. */
++    std::string vae_url, vae_sha256;
+ };
+ 
+ class IImageGen {
+diff --git a/core/server/images.cpp b/core/server/images.cpp
+index 69f514a6..f18e1179 100644
+--- a/core/server/images.cpp
++++ b/core/server/images.cpp
+@@ -243,7 +243,7 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
+         "style", "user", "input_fidelity", "seed", "negative_prompt", "true_cfg_scale",
+         "guidance_scale",
+         "num_inference_steps", "width", "height", "loras", "lora", "sampler", "scheduler",
+-        "rebalance", "ref_boost", "outfill",
++        "rebalance", "ref_boost", "outfill", "reference_position",
+     };
+     for (auto it = body.begin(); it != body.end(); ++it) {
+         bool known = false;
+@@ -576,6 +576,17 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
+             return error_response(err_bad("ref_boost", "expected a number in 0.0001..16"), req.peer);
+         g->ref_log_bias = (float)std::log(boost);
+     }
++    if (body.contains("reference_position") && !body["reference_position"].is_null()) {
++        const json& p = body["reference_position"];
++        if (!edit || !info.refs_fit_output)
++            return error_response(err_unsupported("reference_position",
++                                                  "this model places no reference picture"),
++                                  req.peer);
++        if (!p.is_string() || (p.get<std::string>() != "aligned" && p.get<std::string>() != "beside"))
++            return error_response(err_bad("reference_position", "expected aligned or beside"),
++                                  req.peer);
++        g->ref_beside = p.get<std::string>() == "beside";
++    }
+     /* The driver guides as uncond + cfg (cond - uncond); a card's cond + s (cond - uncond) is
+      * that at s + 1. */
+     g->cfg = (float)(info.cfg_original ? r.cfg + 1.0 : r.cfg);
+@@ -675,6 +686,32 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
+             mm::resize_lanczos_rgba(f, rw, rh, &rs);
+         }
+         g->refs.push_back(to_pixels(rs, pch));
++        /* A remote VAE encodes the reference the generator reads (core/gen/remote.h). */
++        if (!info.vae_url.empty()) {
++            gen::RemoteImage vi;
++            vi.w = rs.w;
++            vi.h = rs.h;
++            vi.rgb.resize((size_t)rs.w * rs.h * 3);
++            for (size_t px = 0; px < (size_t)rs.w * rs.h; ++px)
++                for (int c = 0; c < 3; ++c)
++                    vi.rgb[px * 3 + c] = (float)rs.rgba[px * 4 + c] / 255.0f;
++            gen::RemoteLatent lat;
++            std::string why;
++            const int s = gen::remote_vae_encode(info.vae_url, info.vae_sha256, vi, &lat, &why);
++            if (s < 0)
++                return error_response(s == RAD_E_IO ? err_overloaded(why) : err_bad("image", why),
++                                      req.peer);
++            /* One downscale on both axes; the plugin checks it is its VAE's. */
++            if (lat.w < 1 || lat.h < 1 || rs.w % lat.w || rs.h % lat.h ||
++                rs.w / lat.w != rs.h / lat.h)
++                return error_response(err_bad("image", "the remote VAE returned a " +
++                                                           std::to_string(lat.w) + "x" +
++                                                           std::to_string(lat.h) + " latent for a " +
++                                                           std::to_string(rs.w) + "x" +
++                                                           std::to_string(rs.h) + " picture"),
++                                      req.peer);
++            g->ext_ref_lat.insert(g->ext_ref_lat.end(), lat.bf16.begin(), lat.bf16.end());
++        }
+         if (info.refs_encoder_only || outfill.w) continue;
+         mm::Frame rgb;
+         if (info.refs_fit_output && std::max(f.w, f.h) > 768) {
+@@ -838,8 +875,21 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
+                       ApiError* err) -> int {
+         gen::RemoteRows rows;
+         std::string why;
+-        const int s = gen::remote_condition(info.encoder_url, prompt, info.max_cond_tokens, &rows,
+-                                            &why, remote_pics);
++        /* A grounded edit (Krea's): the encoder reads the generator's own edit template, its
++         * pictures' vision rows staying in the rows where the template puts them. */
++        const bool grounded = edit && info.refs_fit_output && !remote_pics.empty();
++        std::string text = prompt;
++        if (grounded) {
++            std::string imgs;
++            for (size_t i = 0; i < remote_pics.size(); ++i) {
++                if (i) imgs += info.tmpl_image_sep;
++                imgs += replace_all(replace_all(info.tmpl_image, "{n}", std::to_string(i + 1)),
++                                    "{image}", gen::kRemotePicture);
++            }
++            text = replace_all(replace_all(info.tmpl_edit, "{images}", imgs), "{prompt}", prompt);
++        }
++        const int s = gen::remote_condition(info.encoder_url, text, info.max_cond_tokens, &rows,
++                                            &why, remote_pics, grounded);
+         if (s < 0) {
+             *err = s == RAD_E_IO ? err_overloaded(why) : err_bad(field, why);
+             return s;
+@@ -848,6 +898,7 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
+         out->tokens.assign((size_t)rows.rows, 0);
+         out->n_drop = 0;
+         out->ext_slots = std::move(rows.slots);
++        out->ext_pics = grounded ? (int32_t)remote_pics.size() : 0;
+         return RAD_OK;
+     };
+     {
+diff --git a/tests/config_test.cpp b/tests/config_test.cpp
+index 4a87f27e..ef2bfac5 100644
+--- a/tests/config_test.cpp
++++ b/tests/config_test.cpp
+@@ -738,6 +738,8 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
+         { "--image-gen-max-pixels", { "1048576" } },
+         { "--image-gen-max-refs", { "2" } },
+         { "--image-encoder-url", { "http://127.0.0.1:8201/encode" } },
++        { "--image-vae-url", { "http://127.0.0.1:8199/vae" } },
++        { "--image-vae-sha256", { "2413554bbec24215185662d009893cf4666b8e777efece2d895e03e1a6b63e06" } },
+         { "--lora-fast", { "on" } },
+         { "--lora", { "a=/adapters/a" } },
+         { "--lora-dir", { "/" } },
+diff --git a/tests/gen_test.cpp b/tests/gen_test.cpp
+index 41841fa9..f376c5fe 100644
+--- a/tests/gen_test.cpp
++++ b/tests/gen_test.cpp
+@@ -375,6 +375,28 @@ TEST(remote_rows_place_pictures_at_their_slots) {
+     CHECK_EQ(gen::build_layout(b, 4, { { 2, 2 }, { 1, 2 } }, &L, &why), (int)RAD_E_STATE);
+ }
+ 
++/* Remote grounded rows: the pictures are counted from the reply, not from media runs, and
++ * "beside" puts the last reference to the right of the target instead of centred on it. */
++TEST(remote_grounded_rows_place_references_aligned_or_beside) {
++    gen::Branch b;
++    b.tokens.assign(6, 0);
++    b.ext.assign(6 * 4, 0);
++    gen::Layout L;
++    std::string why;
++    CHECK_EQ(gen::build_joint_layout(b, 0, 1.0, false, { { 2, 2 } }, &L, &why, true, 4, 6),
++             (int)RAD_E_INVAL);
++    b.ext_pics = 1;
++    REQUIRE_EQ(gen::build_joint_layout(b, 0, 1.0, false, { { 2, 2 } }, &L, &why, true, 4, 6),
++               (int)RAD_OK);
++    CHECK_EQ(L.rows, (int64_t)10);
++    const float aligned_x = L.rope_f[(size_t)(2 * L.rows + 6)];
++    REQUIRE_EQ(gen::build_joint_layout(b, 0, 1.0, false, { { 2, 2 } }, &L, &why, true, 4, 6, {},
++                                       true),
++               (int)RAD_OK);
++    CHECK_EQ(L.rope_f[(size_t)(2 * L.rows + 6)] - aligned_x, 4.0f);   /* 6 - (6 - 2) / 2 */
++    CHECK_EQ(L.rope_f[(size_t)(L.rows + 6)], 1.0f);                   /* dy (4 - 2) / 2, row 0 */
++}
++
+ /* ================================================================== the ticket */
+ /* Images pushed before the end are all delivered, the first finish wins, and an empty ticket
+  * that has not ended times out rather than reporting the end. */
+-- 
+2.53.0
+

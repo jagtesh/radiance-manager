@@ -1,0 +1,284 @@
+From bc173481e69190bbdaf7843019ee69ad82f88691 Mon Sep 17 00:00:00 2001
+From: Jagtesh Chadha <27375+jagtesh@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 04:53:16 +0000
+Subject: [PATCH] gen: image to image (`strength`) through the repaint
+ machinery
+
+A /v1/images/edits request with one picture and `strength` in (0, 1] (diffusers' img2img
+name) starts the image from that picture instead of noise: the schedule is cut to its last
+max(1, floor(steps * strength)) steps, and the image starts at (1 - sigma) source + sigma noise
+at the cut. No new ABI: the picture is the request's repaint source (`inp_src`, encoded by the
+plugin's own VAE encoder, or by --image-vae-url into `ext_ref_lat`) with a mask of 0, and the
+driver flags RAD_GEN_F_INPAINT only on a first step from the cut's sigma to itself, whose
+velocity the mask discards; the steps after it run unflagged. The cost is one extra model
+evaluation a request.
+
+The picture is not a reference (the prompt is the text template), so strength refuses a mask,
+outfill, ref_boost, reference_position and more than one picture, and the driver refuses a
+plugin that declares no `lat_repaint` buffer (it could not start from the picture) and the
+discrete schedulers. A masked edit with --image-vae-url now sends its picture to the remote
+VAE too.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Radman: candidate
+---
+ core/gen/driver.cpp    | 25 +++++++++--
+ core/gen/driver.h      |  1 +
+ core/gen/gen.h         |  6 +++
+ core/server/images.cpp | 98 ++++++++++++++++++++++++++++++------------
+ 4 files changed, 100 insertions(+), 30 deletions(-)
+
+diff --git a/core/gen/driver.cpp b/core/gen/driver.cpp
+index 7ad6df7f..d2606d29 100644
+--- a/core/gen/driver.cpp
++++ b/core/gen/driver.cpp
+@@ -164,6 +164,10 @@ int Driver::init(const Program& prog, IKVManager* kv, const std::vector<RankIO>&
+             ext_buf_ = (rad_buf)i;
+             ext_bytes_ = prog.buffers[i].bytes;
+         }
++    /* A plugin that repaints (the sampler puts a kept picture back) declares `lat_repaint`. */
++    repaints_ = false;
++    for (size_t i = 1; i < prog.buffers.size(); ++i)
++        repaints_ = repaints_ || prog.buffers[i].name == "lat_repaint";
+     /* ... and the one it reads its references' latents from, when a remote VAE encodes them. */
+     ref_buf_ = RAD_NULL_HANDLE;
+     ref_bytes_ = 0;
+@@ -273,13 +277,14 @@ int Driver::submit(std::unique_ptr<Request> r, std::string* why) {
+                         (int64_t)r->outfill.y + r->outfill.h > r->height))
+         return no("the outfill reference does not fit its destination");
+     if (!r->ext_ref_lat.empty() &&
+-        (!takes_ext_refs() || r->refs.empty() || (int64_t)r->ext_ref_lat.size() * 2 > ref_bytes_))
++        (!takes_ext_refs() || (r->refs.empty() && !r->inpaint) ||
++         (int64_t)r->ext_ref_lat.size() * 2 > ref_bytes_))
+         return no(takes_ext_refs() ? "the references' latents are " +
+                                          std::to_string(r->ext_ref_lat.size() * 2) +
+                                          " bytes; this model's buffer holds " +
+                                          std::to_string(ref_bytes_)
+                                    : std::string("this model encodes its own references"));
+-    if (r->ext_ref_lat.empty() && !r->refs.empty() && takes_ext_refs())
++    if (r->ext_ref_lat.empty() && (!r->refs.empty() || r->inpaint) && takes_ext_refs())
+         return no("this model's references are encoded by a remote VAE (image-vae-url)");
+     for (const Branch* b : { &r->pos, &r->neg }) {
+         if (b == &r->neg && !r->has_neg) continue;
+@@ -323,6 +328,11 @@ int Driver::submit(std::unique_ptr<Request> r, std::string* why) {
+     if (r->inpaint && ((int64_t)r->inp_mask.size() != tokens || r->inp_src.w != r->width ||
+                        r->inp_src.h != r->height))
+         return no("the mask's picture is not at the size being made");
++    if (r->strength < 0.0f || r->strength > 1.0f ||
++        (r->strength > 0.0f && (!r->inpaint || !r->refs.empty() || r->outfill.w || discrete())))
++        return no("image to image takes one starting picture and no references");
++    if (r->strength > 0.0f && !repaints_)
++        return no("this model cannot start from a picture (its plugin declares no repaint buffer)");
+     if (r->previews < 0 || r->previews > 3) return no("partial_images must be 0..3");
+     if (discrete() && (r->sampler < 0 || r->sampler >= RAD_GEN_SAMPLER_COUNT ||
+                        !(decl_.samplers & (1u << r->sampler)) || r->scheduler < 0 ||
+@@ -493,6 +503,15 @@ int Driver::admit_locked() {
+         } else {
+             j.sigmas = schedule(decl_, fixed_, r.steps, j.tokens);
+         }
++        if (r.strength > 0.0f && j.sigmas.size() > 1) {
++            /* diffusers' img2img: the last floor(steps * strength) steps, and before them the
++             * step from the cut to itself that starts the image there (gen::Request::strength). */
++            const size_t steps = j.sigmas.size() - 1;
++            const size_t keep = std::clamp<size_t>((size_t)((double)steps * r.strength), 1, steps);
++            const size_t cut = steps - keep;
++            j.sigmas.erase(j.sigmas.begin(), j.sigmas.begin() + (std::ptrdiff_t)cut);
++            j.sigmas.insert(j.sigmas.begin(), j.sigmas.front());
++        }
+         const int32_t n_steps = (int32_t)j.sigmas.size() - 1;
+         for (int b = 0; b < j.n_branch; ++b) {
+             Cond& c = j.cond[b];
+@@ -1028,7 +1047,7 @@ const RadBatch* Driver::build_denoise(const std::vector<int32_t>& take, int step
+         bool mark = false;
+         if (!neg) {
+             if (ln.step == 0) f |= RAD_GEN_F_FIRST;
+-            if (j.req->inpaint) f |= RAD_GEN_F_INPAINT;
++            if (j.req->inpaint && (j.req->strength <= 0.0f || ln.step == 0)) f |= RAD_GEN_F_INPAINT;
+             if (ln.previews_done < (int32_t)ln.preview_at.size() &&
+                 ln.step + 1 == ln.preview_at[(size_t)ln.previews_done]) {
+                 f |= RAD_GEN_F_PREVIEW;
+diff --git a/core/gen/driver.h b/core/gen/driver.h
+index 61c592f3..145f143b 100644
+--- a/core/gen/driver.h
++++ b/core/gen/driver.h
+@@ -180,6 +180,7 @@ private:
+     std::vector<Upload>   up_;
+     rad_buf               ext_buf_ = RAD_NULL_HANDLE;
+     int64_t               ext_bytes_ = 0;
++    bool                  repaints_ = false;
+     rad_buf               ref_buf_ = RAD_NULL_HANDLE;
+     int64_t               ref_bytes_ = 0;
+ 
+diff --git a/core/gen/gen.h b/core/gen/gen.h
+index de6c5307..b7abba2d 100644
+--- a/core/gen/gen.h
++++ b/core/gen/gen.h
+@@ -126,6 +126,12 @@ struct Request {
+      * order. Empty when the plugin encodes them itself. */
+     std::vector<uint16_t> ext_ref_lat;
+     float ref_log_bias = 0.0f;
++    /* Image to image (request field `strength`, as diffusers' img2img names it), 0 for off: the
++     * schedule cut to its last max(1, floor(steps * strength)) steps, and the image started from
++     * `inp_src` noised to the cut, (1 - sigma) source + sigma noise. That start is made by the
++     * repaint machinery: `inpaint` with a mask of 0, flagged on a first step from the cut's sigma
++     * to itself (one extra model evaluation whose velocity is discarded), unflagged after it. */
++    float strength = 0.0f;
+     /* A grounded edit's last reference placed beside the target (reference_position "beside")
+      * rather than centred on it ("aligned"). */
+     bool ref_beside = false;
+diff --git a/core/server/images.cpp b/core/server/images.cpp
+index f18e1179..3535d580 100644
+--- a/core/server/images.cpp
++++ b/core/server/images.cpp
+@@ -84,7 +84,7 @@ json form_value(const std::string& key, const std::string& v) {
+             if (e && *e == 0 && !v.empty()) return json(x);
+             return json(v);
+         }
+-    if (key == "true_cfg_scale" || key == "guidance_scale" || key == "ref_boost") {
++    if (key == "true_cfg_scale" || key == "guidance_scale" || key == "ref_boost" || key == "strength") {
+         char* e = nullptr;
+         const double x = std::strtod(v.c_str(), &e);
+         if (e && *e == 0 && !v.empty()) return json(x);
+@@ -243,7 +243,7 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
+         "style", "user", "input_fidelity", "seed", "negative_prompt", "true_cfg_scale",
+         "guidance_scale",
+         "num_inference_steps", "width", "height", "loras", "lora", "sampler", "scheduler",
+-        "rebalance", "ref_boost", "outfill", "reference_position",
++        "rebalance", "ref_boost", "outfill", "reference_position", "strength",
+     };
+     for (auto it = body.begin(); it != body.end(); ++it) {
+         bool known = false;
+@@ -576,6 +576,20 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
+             return error_response(err_bad("ref_boost", "expected a number in 0.0001..16"), req.peer);
+         g->ref_log_bias = (float)std::log(boost);
+     }
++    if (body.contains("strength") && !body["strength"].is_null()) {
++        const json& s = body["strength"];
++        if (!edit)
++            return error_response(err_bad("strength", "image to image takes its picture on /v1/images/edits"),
++                                  req.peer);
++        if (!s.is_number() || !(s.get<double>() > 0.0 && s.get<double>() <= 1.0))
++            return error_response(err_bad("strength", "expected a number in (0, 1]"), req.peer);
++        if (r.images.size() != 1 || r.has_mask || body.contains("outfill") ||
++            body.contains("ref_boost") || body.contains("reference_position"))
++            return error_response(err_bad("strength", "image to image takes one picture and no mask, "
++                                                      "outfill, ref_boost or reference_position"),
++                                  req.peer);
++        g->strength = (float)s.get<double>();
++    }
+     if (body.contains("reference_position") && !body["reference_position"].is_null()) {
+         const json& p = body["reference_position"];
+         if (!edit || !info.refs_fit_output)
+@@ -638,7 +652,39 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
+         mm::resize_lanczos_rgb(source, box.w, box.h, &outfill_source);
+     }
+     const auto outfill = g->outfill;
++    /* A picture through the remote VAE (--image-vae-url), its latent appended to the ones the
++     * generator reads from `ext_ref_lat`: the references in order, then a repainted picture. */
++    auto vae_encode = [&](const mm::FrameRGBA& pic, ApiError* err) -> int {
++        gen::RemoteImage vi;
++        vi.w = pic.w;
++        vi.h = pic.h;
++        vi.rgb.resize((size_t)pic.w * pic.h * 3);
++        for (size_t px = 0; px < (size_t)pic.w * pic.h; ++px)
++            for (int c = 0; c < 3; ++c) vi.rgb[px * 3 + c] = (float)pic.rgba[px * 4 + c] / 255.0f;
++        gen::RemoteLatent lat;
++        std::string why;
++        const int s = gen::remote_vae_encode(info.vae_url, info.vae_sha256, vi, &lat, &why);
++        if (s < 0) {
++            *err = s == RAD_E_IO ? err_overloaded(why) : err_bad("image", why);
++            return s;
++        }
++        /* One downscale on both axes; the plugin checks it is its VAE's. */
++        if (lat.w < 1 || lat.h < 1 || pic.w % lat.w || pic.h % lat.h || pic.w / lat.w != pic.h / lat.h) {
++            *err = err_bad("image", "the remote VAE returned a " + std::to_string(lat.w) + "x" +
++                                        std::to_string(lat.h) + " latent for a " +
++                                        std::to_string(pic.w) + "x" + std::to_string(pic.h) +
++                                        " picture");
++            return RAD_E_INVAL;
++        }
++        g->ext_ref_lat.insert(g->ext_ref_lat.end(), lat.bf16.begin(), lat.bf16.end());
++        return RAD_OK;
++    };
++    /* `strength`: image to image. The picture is the starting point, not a reference: no
++     * pictures in the prompt, and the generator starts from it noised to where the schedule
++     * is cut (gen::Request::strength). */
++    const bool init_only = g->strength > 0.0f;
+     for (const mm::FrameRGBA& f : r.images) {
++        if (init_only) break;
+         int32_t rw = 0, rh = 0;
+         mm::FrameRGBA rs;
+         if (outfill.w) {
+@@ -688,29 +734,8 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
+         g->refs.push_back(to_pixels(rs, pch));
+         /* A remote VAE encodes the reference the generator reads (core/gen/remote.h). */
+         if (!info.vae_url.empty()) {
+-            gen::RemoteImage vi;
+-            vi.w = rs.w;
+-            vi.h = rs.h;
+-            vi.rgb.resize((size_t)rs.w * rs.h * 3);
+-            for (size_t px = 0; px < (size_t)rs.w * rs.h; ++px)
+-                for (int c = 0; c < 3; ++c)
+-                    vi.rgb[px * 3 + c] = (float)rs.rgba[px * 4 + c] / 255.0f;
+-            gen::RemoteLatent lat;
+-            std::string why;
+-            const int s = gen::remote_vae_encode(info.vae_url, info.vae_sha256, vi, &lat, &why);
+-            if (s < 0)
+-                return error_response(s == RAD_E_IO ? err_overloaded(why) : err_bad("image", why),
+-                                      req.peer);
+-            /* One downscale on both axes; the plugin checks it is its VAE's. */
+-            if (lat.w < 1 || lat.h < 1 || rs.w % lat.w || rs.h % lat.h ||
+-                rs.w / lat.w != rs.h / lat.h)
+-                return error_response(err_bad("image", "the remote VAE returned a " +
+-                                                           std::to_string(lat.w) + "x" +
+-                                                           std::to_string(lat.h) + " latent for a " +
+-                                                           std::to_string(rs.w) + "x" +
+-                                                           std::to_string(rs.h) + " picture"),
+-                                      req.peer);
+-            g->ext_ref_lat.insert(g->ext_ref_lat.end(), lat.bf16.begin(), lat.bf16.end());
++            ApiError err;
++            if (vae_encode(rs, &err) < 0) return error_response(err, req.peer);
+         }
+         if (info.refs_encoder_only || outfill.w) continue;
+         mm::Frame rgb;
+@@ -758,7 +783,26 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
+                 if (edit_px) g->inp_mask[(size_t)(y / ls) * lw + x / ls] += 1.0f;
+             }
+         for (float& m : g->inp_mask) m /= (float)(ls * ls);
++        if (!info.vae_url.empty()) {
++            ApiError err;
++            if (vae_encode(src, &err) < 0) return error_response(err, req.peer);
++        }
+         src_px = std::move(src.rgba);
++    } else if (init_only) {
++        /* The whole picture kept at the start (mask 0) and nothing kept after it. */
++        mm::FrameRGBA src;
++        const auto& f = r.images[0];
++        const double scale = std::max((double)r.w / f.w, (double)r.h / f.h);
++        const int32_t cw = std::clamp((int32_t)std::lround(r.w / scale), 1, f.w);
++        const int32_t ch = std::clamp((int32_t)std::lround(r.h / scale), 1, f.h);
++        mm::resize_lanczos_rgba(cw == f.w && ch == f.h ? f : crop_centre(f, cw, ch), r.w, r.h, &src);
++        g->inpaint = true;
++        g->inp_src = to_pixels(src, pch);
++        g->inp_mask.assign((size_t)(r.w / (int32_t)ls) * (r.h / (int32_t)ls), 0.0f);
++        if (!info.vae_url.empty()) {
++            ApiError err;
++            if (vae_encode(src, &err) < 0) return error_response(err, req.peer);
++        }
+     }
+ 
+     auto render = [&](const std::string& prompt, const char* field, gen::Branch* out,
+@@ -774,8 +818,8 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
+         std::string text = r.background == "transparent" && !info.tmpl_transparent.empty()
+                                ? replace_all(info.tmpl_transparent, "{prompt}", prompt)
+                                : prompt;
+-        std::string tmpl = edit && !outfill.w ? info.tmpl_edit : info.tmpl_text;
+-        if (edit) {
++        std::string tmpl = edit && !init_only && !outfill.w ? info.tmpl_edit : info.tmpl_text;
++        if (edit && !init_only) {
+             std::string imgs;
+             for (size_t i = 0; i < items.size(); ++i) {
+                 if (i) imgs += info.tmpl_image_sep;
+-- 
+2.53.0
+

@@ -1,0 +1,129 @@
+From 052d195729fffcb69cd6c5d3bb5e7618b25c217c Mon Sep 17 00:00:00 2001
+From: Jagtesh Chadha <27375+jagtesh@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 04:53:16 +0000
+Subject: [PATCH] krea2: repaint buffers, so a picture can start the image
+ (strength)
+
+With references enabled krea2 declares `lat_repaint` / `lat_mask`: a request's last picture
+(RadGenBatch::inpaint) is encoded and packed as a reference is, then lane-stored with its mask
+instead of projected into the conditioning, and flow_euler reads them. In external mode the
+latent is the last one in `ext_ref_lat`, whose buffer gains one output-sized picture.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Radman: carry
+---
+ arch/krea2/krea2.cpp | 49 +++++++++++++++++++++++++++++++++++---------
+ 1 file changed, 39 insertions(+), 10 deletions(-)
+
+diff --git a/arch/krea2/krea2.cpp b/arch/krea2/krea2.cpp
+index f9e091a8..7ad81c82 100644
+--- a/arch/krea2/krea2.cpp
++++ b/arch/krea2/krea2.cpp
+@@ -265,6 +265,10 @@ struct Model {
+     /* External mode: the references' raw latents from the remote VAE, [rows, Z] a picture after
+      * another (the core's `ext_ref_lat`). */
+     rad_buf b_ext_ref = 0;
++    /* With references: a picture to start from or repaint (RAD_GEN_F_INPAINT), its latent and
++     * mask in each lane its images run in. */
++    rad_buf b_inp = 0, b_mask = 0;
++    rad_op  op_lstore_lat = 0, op_lstore_mask = 0;
+     rad_op  op_enc_cu = 0, op_enc_norm = 0, op_enc_zero = 0, op_enc_pack = 0;
+     rad_op  op_enc_project = 0, op_enc_store = 0;
+     std::string enc_mean, enc_std;
+@@ -1035,12 +1039,14 @@ static int declare_dit(RadBuilder* b, const RadModelMeta* meta, Model& m) {
+                  { m.b_fmod, m.b_hi }, { m.b_hi, m.b_fz });
+     m.op_pout = dense_bias(b, nm, "dit.proj_out", "transformer.final_layer.linear", C, D, NI,
+                            m.b_fz, m.b_v, &m.w_pout, &m.b_pout, RAD_ACCESS_PER_TOKEN, gx);
+-    m.op_euler = rw(b, RAD_OP(b, "flow_euler",
+-                              RAD_PARAMS(RAD_RANGE("M", 1, NI), RAD_INT("n", C),
+-                                         RAD_INT("stride", (int64_t)m.max_image_tokens),
+-                                         RAD_STR("dtype", "bf16")),
+-                              RAD_NOWEIGHTS),
+-                    { m.b_v, m.b_state, m.b_prev }, { m.b_state, m.b_prev });
++    const rad_op euler = RAD_OP(b, "flow_euler",
++                                RAD_PARAMS(RAD_RANGE("M", 1, NI), RAD_INT("n", C),
++                                           RAD_INT("stride", (int64_t)m.max_image_tokens),
++                                           RAD_STR("dtype", "bf16")),
++                                RAD_NOWEIGHTS);
++    m.op_euler = m.b_inp ? rw(b, euler, { m.b_v, m.b_inp, m.b_mask, m.b_state, m.b_prev },
++                              { m.b_state, m.b_prev })
++                         : rw(b, euler, { m.b_v, m.b_state, m.b_prev }, { m.b_state, m.b_prev });
+     return m.op_g2 && m.op_gimg && m.w_fn && m.op_fn && m.op_pout && m.op_euler ? RAD_OK
+                                                                                : RAD_E_INVAL;
+ }
+@@ -1137,7 +1143,16 @@ static int declare_reference_tokens(RadBuilder* b, const RadModelMeta* meta, Mod
+                                              RAD_INT("stride", 2 * m.store_rows),
+                                              RAD_STR("dtype", "bf16")),
+                                   RAD_NOWEIGHTS), {m.b_enc_embed, m.b_store}, {m.b_store});
+-    return (m.op_enc_cu || m.external) && m.op_enc_norm && m.op_enc_zero && m.op_enc_pack &&
++    /* A picture to start from or repaint: its packed latent and its mask into the lanes. */
++    m.op_lstore_lat = rw(b, RAD_OP(b, "lane_store",
++                                   RAD_PARAMS(RAD_RANGE("M", 1, N), RAD_INT("n", C),
++                                              RAD_INT("stride", N), RAD_STR("dtype", "bf16")),
++                                   RAD_NOWEIGHTS), {m.b_enc_pack, m.b_inp}, {m.b_inp});
++    m.op_lstore_mask = rw(b, RAD_OP(b, "lane_store",
++                                    RAD_PARAMS(RAD_RANGE("M", 1, N), RAD_INT("n", 1),
++                                               RAD_INT("stride", N), RAD_STR("dtype", "f32")),
++                                    RAD_NOWEIGHTS), {m.b_mask}, {m.b_mask});
++    return m.op_lstore_lat && m.op_lstore_mask && (m.op_enc_cu || m.external) && m.op_enc_norm && m.op_enc_zero && m.op_enc_pack &&
+            m.op_enc_project && m.op_enc_store
+                ? RAD_OK : RAD_E_INVAL;
+ }
+@@ -1390,6 +1405,11 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
+     const int64_t lane_rows = m.lanes * m.max_image_tokens;
+     m.b_state = decl_b(b, nm.f("lat_state"), RAD_BF16, { lane_rows, m.C }, RAD_BUF_PERSIST);
+     m.b_prev  = decl_b(b, nm.f("lat_preview"), RAD_BF16, { lane_rows, m.C }, RAD_BUF_PERSIST);
++    if (m.max_refs) {
++        m.b_inp  = decl_b(b, nm.f("lat_repaint"), RAD_BF16, { lane_rows, m.C }, RAD_BUF_PERSIST);
++        m.b_mask = decl_b(b, nm.f("lat_mask"), RAD_F32, { lane_rows, 1 }, RAD_BUF_PERSIST);
++        if (!m.b_inp || !m.b_mask) return RAD_E_INVAL;
++    }
+     m.b_store = decl_b(b, nm.f("cond_store"), RAD_BF16,
+                        { 2 * m.lanes * m.store_rows, gd.n_embd }, RAD_BUF_PERSIST);
+     RAD_ARCH_TRY(declare_lora_names(b));
+@@ -1406,7 +1426,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
+     if (references && !m.external) RAD_ARCH_TRY(declare_reference_encoder(b, meta, m));
+     if (m.max_refs && m.external) {
+         m.b_ext_ref = decl_b(b, nm.f("ext_ref_lat"), RAD_BF16,
+-                             { m.max_refs * 4 * m.max_image_tokens, m.C / 4 }, RAD_BUF_PERSIST);
++                             { (m.max_refs + 1) * 4 * m.max_image_tokens, m.C / 4 },
++                             RAD_BUF_PERSIST);
+         if (!m.b_ext_ref) return RAD_E_INVAL;
+     }
+     if (m.max_refs) RAD_ARCH_TRY(declare_reference_tokens(b, meta, m));
+@@ -1594,6 +1615,7 @@ static void step_cond(RadCtx* c, const RadBatch* batch, const Model& m) {
+     RAD_ISSUE_N(c, m.op_store, P, brows(m.b_txt, P), lanes,
+                 brow_slice(m.b_store, base, rows - base, Dd));
+     int64_t row = P, ext_row = 0;
++    const int64_t n_ref = G->n_px - (G->inpaint ? 1 : 0);   /* a repainted picture comes last */
+     for (int64_t i = 0; i < G->n_px; ++i) {
+         const int64_t h = G->px_h[3 * i + 1], w = G->px_h[3 * i + 2];
+         const int64_t H = h / 8, W = w / 8, Z = m.C / 4, n = H * W / 4;
+@@ -1614,6 +1636,13 @@ static void step_cond(RadCtx* c, const RadBatch* batch, const Model& m) {
+         RAD_ISSUE_N(c, m.op_enc_pack, n,
+                     RAD_P_T2(rad_buf_ptr(c, m.b_enc_norm), RAD_BF16, H, W * Z),
+                     RAD_P_T2(rad_buf_ptr(c, m.b_enc_pack), RAD_BF16, H / 2, (W / 2) * m.C));
++        if (i >= n_ref) {
++            RAD_ISSUE_N(c, m.op_lstore_lat, n, brows(m.b_enc_pack, n), lanes,
++                        brows(m.b_inp, m.lanes * m.max_image_tokens));
++            RAD_ISSUE_N(c, m.op_lstore_mask, n, praw2(G->inp_mask, RAD_F32, n, 1), lanes,
++                        brows(m.b_mask, m.lanes * m.max_image_tokens));
++            continue;
++        }
+         RAD_ISSUE_N(c, m.op_enc_project, n, brows(m.b_enc_pack, n), RAD_W(m.w_imgin), RAD_W(m.b_imgin),
+                     RAD_NONE, brows(m.b_enc_embed, n));
+         RAD_ISSUE_N(c, m.op_enc_store, n, brows(m.b_enc_embed, n), lanes,
+@@ -1737,8 +1766,8 @@ static void step_denoise(RadCtx* c, const RadBatch* batch, const Model& m) {
+     RAD_ISSUE_N(c, m.op_euler, NI, brows(m.b_v, NI), praw(G->sigma, RAD_F32, S),
+                 praw(G->sigma_next, RAD_F32, S), praw(G->cfg, RAD_F32, S),
+                 praw(G->pair, RAD_I32, S), lanes, praw(G->flags, RAD_I32, S),
+-                praw(G->seed, RAD_U32, 2 * S), icu, RAD_NONE, RAD_NONE, brows(m.b_state, LR),
+-                brows(m.b_prev, LR));
++                praw(G->seed, RAD_U32, 2 * S), icu, m.b_inp ? brows(m.b_inp, LR) : RAD_NONE,
++                m.b_mask ? brows(m.b_mask, LR) : RAD_NONE, brows(m.b_state, LR), brows(m.b_prev, LR));
+ }
+ 
+ /* One image's latent to RGB: denormalised, unpacked to the VAE's grid, decoded (in row bands
+-- 
+2.53.0
+

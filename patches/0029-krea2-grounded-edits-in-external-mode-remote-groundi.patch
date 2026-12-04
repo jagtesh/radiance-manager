@@ -1,0 +1,121 @@
+From 7e089c0a09d565782113b9010e4ee41af9223af9 Mon Sep 17 00:00:00 2001
+From: Jagtesh Chadha <27375+jagtesh@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 04:39:04 +0000
+Subject: [PATCH] krea2: grounded edits in external mode (remote grounding,
+ remote VAE latents)
+
+With pipeline.external_auxiliary and --image-gen-max-refs, krea2 takes upstream's grounded
+edit route without the vision tower or the VAE encoder in the container: the conditioning
+(vision rows included) comes from the remote encoder, and the references' latents from the
+core's `ext_ref_lat` (--image-vae-url), normalised, packed and projected by the same ops as
+the in-container encoder's output. The Qwen3-VL merge is the container's
+vision_config.spatial_merge_size, 2 when it names none.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Radman: carry
+---
+ arch/krea2/krea2.cpp | 50 ++++++++++++++++++++++++++++++++------------
+ 1 file changed, 37 insertions(+), 13 deletions(-)
+
+diff --git a/arch/krea2/krea2.cpp b/arch/krea2/krea2.cpp
+index 80f7ac57..f9e091a8 100644
+--- a/arch/krea2/krea2.cpp
++++ b/arch/krea2/krea2.cpp
+@@ -262,6 +262,9 @@ struct Model {
+     Vae     enc{}, dec{};
+     VImg    enc_out{};
+     rad_buf b_enc_cu = 0, b_enc_norm = 0, b_enc_pack = 0, b_enc_embed = 0;
++    /* External mode: the references' raw latents from the remote VAE, [rows, Z] a picture after
++     * another (the core's `ext_ref_lat`). */
++    rad_buf b_ext_ref = 0;
+     rad_op  op_enc_cu = 0, op_enc_norm = 0, op_enc_zero = 0, op_enc_pack = 0;
+     rad_op  op_enc_project = 0, op_enc_store = 0;
+     std::string enc_mean, enc_std;
+@@ -1113,7 +1116,8 @@ static int declare_reference_tokens(RadBuilder* b, const RadModelMeta* meta, Mod
+                                             RAD_STR("mul", m.enc_std.c_str()),
+                                             RAD_STR("add", m.enc_mean.c_str()),
+                                             RAD_STR("mode", "inv"), RAD_STR("dtype", "bf16")),
+-                                 RAD_NOWEIGHTS), {m.enc_out.buf}, {m.b_enc_norm});
++                                 RAD_NOWEIGHTS), {m.external ? m.b_ext_ref : m.enc_out.buf},
++                         {m.b_enc_norm});
+     m.op_enc_zero = rw(b, RAD_OP(b, "fill",
+                                  RAD_PARAMS(RAD_RANGE("M", 1, N), RAD_INT("n", C),
+                                             RAD_STR("dtype", "bf16"), RAD_F64("value", 0.0)),
+@@ -1133,7 +1137,7 @@ static int declare_reference_tokens(RadBuilder* b, const RadModelMeta* meta, Mod
+                                              RAD_INT("stride", 2 * m.store_rows),
+                                              RAD_STR("dtype", "bf16")),
+                                   RAD_NOWEIGHTS), {m.b_enc_embed, m.b_store}, {m.b_store});
+-    return m.op_enc_cu && m.op_enc_norm && m.op_enc_zero && m.op_enc_pack &&
++    return (m.op_enc_cu || m.external) && m.op_enc_norm && m.op_enc_zero && m.op_enc_pack &&
+            m.op_enc_project && m.op_enc_store
+                ? RAD_OK : RAD_E_INVAL;
+ }
+@@ -1359,10 +1363,17 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
+         if (m.i8) m.g8 = linear_w8h_group(e);
+     }
+ 
+-    const bool references = has_reference_encoder(meta) && !m.external;
+-    if (references && VisionTower::present(meta) && ctx->max_enc_patches > 0) {
+-        RAD_ARCH_TRY(m.vision.declare(b, meta, ctx, nm, m.gt.n_embd, kGrpVision, true, false,
+-                                      m.te_pre == "language_model" ? "visual" : "model.visual"));
++    /* External mode grounds its references through the remote encoder (their vision rows come
++     * inside the conditioning) and reads their latents from the remote VAE (`ext_ref_lat`); it
++     * needs neither the tower nor the VAE encoder in the container, only --image-gen-max-refs. */
++    const bool references = m.external ? ctx->gen_max_refs > 0 : has_reference_encoder(meta);
++    if (references && (m.external || (VisionTower::present(meta) && ctx->max_enc_patches > 0))) {
++        if (m.external)  /* the remote Qwen3-VL's merge, 2 unless the container names it */
++            m.vision.merge = rad_meta_geti(meta, "vision_config.spatial_merge_size", 2);
++        else
++            RAD_ARCH_TRY(m.vision.declare(b, meta, ctx, nm, m.gt.n_embd, kGrpVision, true, false,
++                                          m.te_pre == "language_model" ? "visual" : "model.visual"));
++        if (m.vision.merge <= 0) return RAD_E_INVAL;
+         m.max_refs = reference_count(ctx->gen_max_refs);
+         if (m.max_refs > kMaxReferences) {
+             std::fprintf(stderr, "radiance: krea2: --image-gen-max-refs supports at most two references\n");
+@@ -1392,7 +1403,12 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
+     }
+     RAD_ARCH_TRY(declare_fusion(b, meta, m));
+     RAD_ARCH_TRY(declare_dit(b, meta, m));
+-    if (references) RAD_ARCH_TRY(declare_reference_encoder(b, meta, m));
++    if (references && !m.external) RAD_ARCH_TRY(declare_reference_encoder(b, meta, m));
++    if (m.max_refs && m.external) {
++        m.b_ext_ref = decl_b(b, nm.f("ext_ref_lat"), RAD_BF16,
++                             { m.max_refs * 4 * m.max_image_tokens, m.C / 4 }, RAD_BUF_PERSIST);
++        if (!m.b_ext_ref) return RAD_E_INVAL;
++    }
+     if (m.max_refs) RAD_ARCH_TRY(declare_reference_tokens(b, meta, m));
+     RAD_ARCH_TRY(declare_decoder(b, meta, m));
+ 
+@@ -1577,15 +1593,23 @@ static void step_cond(RadCtx* c, const RadBatch* batch, const Model& m) {
+     const RadOperand lanes = praw(G->lane, RAD_I32, G->n_lane);
+     RAD_ISSUE_N(c, m.op_store, P, brows(m.b_txt, P), lanes,
+                 brow_slice(m.b_store, base, rows - base, Dd));
+-    int64_t row = P;
++    int64_t row = P, ext_row = 0;
+     for (int64_t i = 0; i < G->n_px; ++i) {
+         const int64_t h = G->px_h[3 * i + 1], w = G->px_h[3 * i + 2];
+         const int64_t H = h / 8, W = w / 8, Z = m.C / 4, n = H * W / 4;
+-        const auto* px = (const uint16_t*)G->px + 3LL * G->px_h[3 * i];
+-        RAD_ISSUE_N(c, m.op_enc_cu, 2, praw(G->px_cu + 2 * i + 1, RAD_I32, 1), brows(m.b_enc_cu, 2));
+-        m.enc.issue(c, h, w, brows(m.b_enc_cu, 2), px);
+-        RAD_ISSUE_N(c, m.op_enc_norm, H * W, bcol(m.enc_out.buf, 0, Z, H * W),
+-                    brows(m.b_enc_norm, H * W));
++        if (m.external) {
++            /* The remote VAE's latent, in the core's upload of the pictures in order. */
++            RAD_ISSUE_N(c, m.op_enc_norm, H * W, brow_slice(m.b_ext_ref, ext_row, H * W, Z),
++                        brows(m.b_enc_norm, H * W));
++            ext_row += H * W;
++        } else {
++            const auto* px = (const uint16_t*)G->px + 3LL * G->px_h[3 * i];
++            RAD_ISSUE_N(c, m.op_enc_cu, 2, praw(G->px_cu + 2 * i + 1, RAD_I32, 1),
++                        brows(m.b_enc_cu, 2));
++            m.enc.issue(c, h, w, brows(m.b_enc_cu, 2), px);
++            RAD_ISSUE_N(c, m.op_enc_norm, H * W, bcol(m.enc_out.buf, 0, Z, H * W),
++                        brows(m.b_enc_norm, H * W));
++        }
+         RAD_ISSUE_N(c, m.op_enc_zero, n, brows(m.b_enc_pack, n));
+         RAD_ISSUE_N(c, m.op_enc_pack, n,
+                     RAD_P_T2(rad_buf_ptr(c, m.b_enc_norm), RAD_BF16, H, W * Z),
+-- 
+2.53.0
+
