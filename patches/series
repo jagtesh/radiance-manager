@@ -5,3 +5,8 @@
 # an image generator's conditioning from a remote encoder
 0021-gen-an-image-generator-s-conditioning-from-a-remote-.patch
 0022-krea2-serve-the-Quark-MXFP4-container-with-remote-co.patch
+# text behaviours radium had (docs/results/text-behaviours.md); a series: 0031-0033 need 0030
+0030-sample-a-loop-guard-that-closes-or-escapes-a-reply-t.patch
+0031-server-thinking-wrap-up-one-reminder-to-finish-reaso.patch
+0032-chat-strict-tool-grammars-that-hold-calls-to-their-p.patch
+0033-server-an-admission-wait-room-so-a-full-queue-holds-.patch
