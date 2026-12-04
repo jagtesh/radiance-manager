@@ -47,7 +47,7 @@ echo "build-engine: $(git -C "$SRC" describe --tags --always) + $(grep -cvE '^[[
 # package prefix (no install of the engine), then put in the engine's home beside its own.
 # RADMAN_PLUGINS="a b" builds only those (a plugin still being written is left out).
 for PL in "$ROOT"/plugins/*/; do
-    case " ${RADMAN_PLUGINS:-$(ls "$ROOT/plugins")} " in *" $(basename "$PL") "*) ;; *) continue ;; esac
+    case " ${RADMAN_PLUGINS:-$(ls "$ROOT/plugins" | tr "\n" " ")} " in *" $(basename "$PL") "*) ;; *) continue ;; esac
     [ -f "$PL/CMakeLists.txt" ] || continue
     N=$(basename "$PL")
     "$ROOT/plugins/libradium/sdk.sh" "$OUT" "$SRC" "$ROOT/build/radiance-sdk"
