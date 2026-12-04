@@ -15,6 +15,8 @@
 # container as it is), both with the Mac as the encoder
 0025-mossimage-conditioning-from-a-remote-encoder-pipelin.patch
 0026-qwenimage21-the-Quark-MXFP4-container-with-remote-co.patch
+# edits with a remote encoder (qwen-image)
+0027-gen-edits-with-a-remote-encoder-pictures-to-the-enco.patch
 # text behaviours radium had (docs/results/text-behaviours.md); a series: 0031-0033 need 0030
 0030-sample-a-loop-guard-that-closes-or-escapes-a-reply-t.patch
 0031-server-thinking-wrap-up-one-reminder-to-finish-reaso.patch
