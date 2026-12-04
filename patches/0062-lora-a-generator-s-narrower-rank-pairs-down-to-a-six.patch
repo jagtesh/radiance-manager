@@ -1,0 +1,60 @@
+From c06326ad142a796b243390e1c131da283e3025e4 Mon Sep 17 00:00:00 2001
+From: radman <radman@localhost>
+Date: Fri, 4 Dec 2026 20:21:42 +0000
+Subject: [PATCH 62/63] lora: a generator's narrower rank pairs down to a
+ sixteenth of the slot
+
+A generator's slot packs its ranks from 0 and the pass takes the narrowest declared pair that
+holds them (Program::lora_rused). Two narrower pairs (R/2, R/4) left a rank-32 adapter in Krea 2's
+slot of 320 -- sized for the identity edit's rank 256 beside two rank-32 LoRAs -- running at R 80.
+Four (down to R/16, multiples of 16) run it at 32: example_style_v2 alone 4209 -> 3828 ms of denoise at
+768x768, 8 steps (2903 ms without an adapter).
+
+Radman: candidate
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ core/lora/declare.cpp | 8 +++++---
+ core/rad_core.h       | 5 +++--
+ 2 files changed, 8 insertions(+), 5 deletions(-)
+
+diff --git a/core/lora/declare.cpp b/core/lora/declare.cpp
+index 6455a9ee..85c579e6 100644
+--- a/core/lora/declare.cpp
++++ b/core/lora/declare.cpp
+@@ -361,11 +361,13 @@ int lora_declare(Builder& b, const LoraDeclare& d) {
+ 
+         LoraIssueSite is;
+         /* A generator's slot packs its ranks from 0 (lora::pack_modules, compact): pairs that read
+-         * the first half and quarter of R, so a rank-16 adapter in a slot sized 64 a module costs
+-         * a quarter. Multiples of 16, the WMMA's step. */
++         * the first half, quarter, eighth and sixteenth of R, so a rank-16 adapter in a slot sized
++         * 64 a module costs a quarter, and a rank-32 one in Krea 2's slot of 320 (sized for the
++         * identity edit's 256 beside a 32 and a 32) a tenth, not a quarter. Multiples of 16, the
++         * WMMA's step. */
+         if (gen) {
+             int64_t prev = x.R;
+-            for (int v = 0; v < 2; ++v) {
++            for (int v = 0; v < LoraIssueSite::kVariants; ++v) {
+                 const int64_t rv = ((x.R >> (v + 1)) + 15) / 16 * 16;
+                 if (rv < 16 || rv >= prev) break;
+                 RadParam vs[6];
+diff --git a/core/rad_core.h b/core/rad_core.h
+index 4d2c1b98..84e5d1cc 100644
+--- a/core/rad_core.h
++++ b/core/rad_core.h
+@@ -351,8 +351,9 @@ struct LoraIssueSite {
+     int64_t  R = 0, K = 0, N = 0;
+     /* A generator's narrower pairs: the same pools read to rank R_v[i] < R, the pass taking the
+      * narrowest that holds its slot's ranks (Program::lora_rused). */
+-    uint32_t shrink_v[2] = { 0, 0 }, expand_v[2] = { 0, 0 };
+-    int64_t  R_v[2] = { 0, 0 };
++    static constexpr int kVariants = 4;
++    uint32_t shrink_v[kVariants] = {}, expand_v[kVariants] = {};
++    int64_t  R_v[kVariants] = {};
+     int8_t   n_v = 0;
+ };
+ /* One targeted weight's adapter slots: A [S, R, K], B [S, N, R] bf16 and the per-column scale
+-- 
+2.53.0
+

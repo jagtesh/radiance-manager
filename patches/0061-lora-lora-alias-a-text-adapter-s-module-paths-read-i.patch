@@ -1,0 +1,229 @@
+From cf6fce7465d9e7c62d5a7c7fab3ca38461c5fea9 Mon Sep 17 00:00:00 2001
+From: radman <radman@localhost>
+Date: Fri, 4 Dec 2026 19:35:04 +0000
+Subject: [PATCH 61/63] lora: --lora-alias, a text adapter's module paths read
+ in the checkpoint's spelling
+
+A PEFT adapter names its modules the way the tool that trained it loaded the model: Inkling 2
+Mini's runtime adapter names Transformers' self_attn.q_proj.linear and o_proj.gate_proj, while
+arch/inkling2 maps its weights from the release's attn.wq_du and attn.gate_attn. The modules then
+target nothing ("no GEMM of this model multiplies a weight of the targeted modules") and the
+only way to serve the adapter was a renamed copy of the file.
+
+--lora-alias FROM=TO (repeatable; a list under lora-alias in a model's YAML) rewrites every run of
+whole dotted components equal to FROM into TO, in the order given, in the adapter's module names
+and in its target_modules before the leaf is taken. The existing model./model.language_model.
+spelling candidates still apply after it. Without the option nothing changes.
+
+Radman: candidate
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ core/config.cpp       | 17 +++++++++++++++++
+ core/engine_lora.cpp  |  9 +++++----
+ core/fleet/config.cpp |  2 +-
+ core/lora/config.h    |  5 +++++
+ core/lora/lora.cpp    | 22 +++++++++++++++++++++-
+ core/lora/lora.h      |  9 ++++++++-
+ tests/lora_test.cpp   | 16 ++++++++++++++++
+ 7 files changed, 73 insertions(+), 7 deletions(-)
+
+diff --git a/core/config.cpp b/core/config.cpp
+index d6e9e940..f1cbae2b 100644
+--- a/core/config.cpp
++++ b/core/config.cpp
+@@ -176,6 +176,9 @@ static const Flag g_flags[] = {
+     "                                    through its site's MXFP4 GEMM (krea2_lokr_mx) where it fits:\n"
+     "                                    ~3x faster at Krea2's shapes, W2 rounded to MXFP4. Off is\n"
+     "                                    the exact path"},
++    { "--lora-alias",         "FROM=TO", "a text adapter's module path spelled another way than the\n"
++    "                                    checkpoint's: dotted components FROM read as TO\n"
++    "                                    (self_attn.q_proj.linear=attn.wq_du). Repeatable, in order"},
+     { "--lora-target-modules", "LIST",  "comma-separated HF module leaf names adapters may\n"
+     "                                    target (q_proj,k_proj,...). Default: what the --lora\n"
+     "                                    adapters target. Needed with --max-loras and no --lora"},
+@@ -954,6 +957,16 @@ int config_parse(int argc, char** argv, Config* c) {
+             }
+             c->lora.adapters.emplace_back(std::string(v, eq), std::string(eq + 1));
+         }
++        else if (S("--lora-alias")) {
++            if (!(v = need(i))) return RAD_E_INVAL;
++            const char* eq = std::strchr(v, '=');
++            if (!eq || eq == v || !eq[1] || v[0] == '.' || eq[-1] == '.' || eq[1] == '.' ||
++                v[std::strlen(v) - 1] == '.') {
++                RAD_ERR("--lora-alias wants FROM=TO, each dotted module components, got '%s'", v);
++                return RAD_E_INVAL;
++            }
++            c->lora.alias.emplace_back(std::string(v, eq), std::string(eq + 1));
++        }
+         else if (S("--lora-dir"))              { if (!(v = need(i))) return RAD_E_INVAL; c->lora.dir = v; }
+         else if (S("--max-loras"))             { if (!num(0, 64, &c->lora.max_loras)) return RAD_E_INVAL; }
+         else if (S("--max-lora-rank"))         { if (!num(1, 512, &c->lora.max_rank)) return RAD_E_INVAL; }
+@@ -2022,6 +2035,10 @@ const ShowRow kShow[] = {
+     { "--max-lora-rank",      [](const Config& c) {
+           return c.lora.max_rank > 0 ? num(c.lora.max_rank) : std::string("auto (16 text, 64 generator)"); } },
+     { "--lora-fast",          [](const Config& c) { return std::string(c.lora.fast ? "on" : "off"); } },
++    { "--lora-alias",         [](const Config& c) {
++          std::string o;
++          for (const auto& [f, t] : c.lora.alias) o += (o.empty() ? "" : ",") + f + "=" + t;
++          return o.empty() ? std::string("none") : o; } },
+     { "--lora-target-modules", [](const Config& c) {
+           std::string o;
+           for (const std::string& t : c.lora.targets) o += (o.empty() ? "" : ",") + t;
+diff --git a/core/engine_lora.cpp b/core/engine_lora.cpp
+index 134d4627..2109c2a4 100644
+--- a/core/engine_lora.cpp
++++ b/core/engine_lora.cpp
+@@ -36,7 +36,8 @@ namespace {
+ /* adapter_config.json's target_modules as leaf names. PEFT also accepts a regex string and
+  * "all-linear"; neither names leaves this engine can check before declare, so both are refused
+  * with the flag that does. */
+-int read_targets(const std::string& dir, std::set<std::string>* out, std::string* err) {
++int read_targets(const std::string& dir, std::set<std::string>* out, std::string* err,
++                 const std::vector<std::pair<std::string, std::string>>& alias) {
+     const std::string path = dir + "/adapter_config.json";
+     std::ifstream f(path);
+     if (!f) { *err = "cannot read " + path; return RAD_E_NOTFOUND; }
+@@ -55,7 +56,7 @@ int read_targets(const std::string& dir, std::set<std::string>* out, std::string
+     if (!it->is_array()) { *err = path + ": target_modules is not a list"; return RAD_E_INVAL; }
+     for (const auto& m : *it) {
+         if (!m.is_string()) { *err = path + ": a target_modules entry is not a string"; return RAD_E_INVAL; }
+-        std::string s = m.get<std::string>();
++        std::string s = lora::alias_module(m.get<std::string>(), alias);
+         const size_t dot = s.rfind('.');
+         if (dot != std::string::npos) s = s.substr(dot + 1);
+         if (!s.empty()) out->insert(s);
+@@ -146,7 +147,7 @@ int Engine::lora_targets() {
+         for (const auto& [name, dir] : cfg_.lora.adapters) {
+             if (is_file(dir)) { lora_targets_.insert("*"); continue; }
+             std::string err;
+-            const int s = read_targets(dir, &lora_targets_, &err);
++            const int s = read_targets(dir, &lora_targets_, &err, cfg_.lora.alias);
+             if (s < 0) {
+                 RAD_ERR("lora: adapter '%s': %s", name.c_str(), err.c_str());
+                 return s;
+@@ -289,7 +290,7 @@ int Engine::lora_load(const std::string& name, const std::string& dir, std::stri
+     std::vector<std::vector<lora::PackedSite>> packed(ranks_.size());
+     for (size_t ri = 0; ri < ranks_.size(); ++ri) {
+         const int s = lora::load_adapter(dir, ranks_[ri]->lora_sites, cfg_.lora.rank(false), &infos[ri],
+-                                         &packed[ri], err);
++                                         &packed[ri], err, &cfg_.lora.alias);
+         if (s < 0) {
+             if (ranks_.size() > 1) *err = fmt("rank %zu: ", ri) + *err;
+             return s;
+diff --git a/core/fleet/config.cpp b/core/fleet/config.cpp
+index 564f6c09..9b4d1ad6 100644
+--- a/core/fleet/config.cpp
++++ b/core/fleet/config.cpp
+@@ -59,7 +59,7 @@ const Replaced kReplaced[] = {
+ };
+ 
+ /* Flags given more than once on a command line; a YAML sequence repeats them. */
+-const char* const kRepeatable[] = { "lora", "allow-host", "trusted-proxy" };
++const char* const kRepeatable[] = { "lora", "lora-alias", "allow-host", "trusted-proxy" };
+ 
+ /* The fleet's own keys on a model. `defaults:` may carry every one but aliases, pool and cards
+  * (read_model_keys). */
+diff --git a/core/lora/config.h b/core/lora/config.h
+index 93076c72..451c75c2 100644
+--- a/core/lora/config.h
++++ b/core/lora/config.h
+@@ -40,6 +40,11 @@ struct LoraConfig {
+     /* HF module leaf names (q_proj, gate_proj, in_proj_qkv, ...) the sites are built for, sorted
+      * and unique. Empty: the union of the startup adapters' target_modules. */
+     std::vector<std::string> targets;
++    /* --lora-alias FROM=TO, in the order given: a text adapter's module paths (and its
++     * target_modules) spelled by another tool than the one the checkpoint was saved with, e.g.
++     * Transformers' `self_attn.q_proj.linear` for a release's `attn.wq_du`. Each rule rewrites a
++     * dotted run of path components equal to FROM into TO (lora::alias_module). */
++    std::vector<std::pair<std::string, std::string>> alias;
+ 
+     bool enabled() const { return max_loras > 0 || !adapters.empty() || !dir.empty(); }
+     int  slots() const {
+diff --git a/core/lora/lora.cpp b/core/lora/lora.cpp
+index e030dcbf..16cdcac0 100644
+--- a/core/lora/lora.cpp
++++ b/core/lora/lora.cpp
+@@ -843,8 +843,27 @@ struct Slot { int32_t pool; int32_t source; };
+ 
+ }  /* namespace */
+ 
++std::string alias_module(const std::string& name,
++                         const std::vector<std::pair<std::string, std::string>>& alias) {
++    std::string s = name;
++    for (const auto& [from, to] : alias) {
++        if (from.empty()) continue;
++        for (size_t at = 0; (at = s.find(from, at)) != std::string::npos;) {
++            const size_t end = at + from.size();
++            if ((at == 0 || s[at - 1] == '.') && (end == s.size() || s[end] == '.')) {
++                s.replace(at, from.size(), to);
++                at += to.size();
++            } else {
++                ++at;
++            }
++        }
++    }
++    return s;
++}
++
+ int load_adapter(const std::string& dir, const std::vector<Site>& sites, int max_rank,
+-                 AdapterInfo* info, std::vector<PackedSite>* packed, std::string* err) {
++                 AdapterInfo* info, std::vector<PackedSite>* packed, std::string* err,
++                 const std::vector<std::pair<std::string, std::string>>* alias) {
+     if (!info || !packed) return fail(err, RAD_E_INVAL, "load_adapter: null output");
+     *info = AdapterInfo{};
+     packed->clear();
+@@ -998,6 +1017,7 @@ int load_adapter(const std::string& dir, const std::vector<Site>& sites, int max
+         std::string mod = m[1].str();
+         const size_t at = mod.find("base_model.model.");   /* the first one, as rad-export strips it */
+         if (at != std::string::npos) mod.erase(at, 17);
++        if (alias && !alias->empty()) mod = alias_module(mod, *alias);
+         AdModule& am = mods[mod];
+         am.name = mod;
+         const StTensor*& slot = m[2].str() == "A" ? am.A : am.B;
+diff --git a/core/lora/lora.h b/core/lora/lora.h
+index 9b5a5b7e..0dbdcc3e 100644
+--- a/core/lora/lora.h
++++ b/core/lora/lora.h
+@@ -169,7 +169,14 @@ int build_sites(const Program& prog, const TargetSet& targets, int max_rank,
+  * found. A module with no site on THIS rank is not refused here -- an attention-zero rank holds no
+  * q/k/v/o -- it is listed in info->absent; check_placed() refuses one no rank took. */
+ int load_adapter(const std::string& dir, const std::vector<Site>& sites, int max_rank,
+-                 AdapterInfo* info, std::vector<PackedSite>* packed, std::string* err);
++                 AdapterInfo* info, std::vector<PackedSite>* packed, std::string* err,
++                 const std::vector<std::pair<std::string, std::string>>* alias = nullptr);
++
++/* `name` with each --lora-alias rule applied in order: every run of whole dotted components equal
++ * to FROM becomes TO (`a.self_attn.q_proj.linear.b` under self_attn.q_proj.linear=attn.wq_du is
++ * `a.attn.wq_du.b`; `xq_proj` is left alone). */
++std::string alias_module(const std::string& name,
++                         const std::vector<std::pair<std::string, std::string>>& alias);
+ 
+ /* One module's factors as the packer reads them: lora_A [rank, K] and lora_B [rows, rank] in any
+  * dtype a safetensors tensor carries (BF16, F16, F32), and the scale its rows run at. `name` is the
+diff --git a/tests/lora_test.cpp b/tests/lora_test.cpp
+index 06a9e415..67191e48 100644
+--- a/tests/lora_test.cpp
++++ b/tests/lora_test.cpp
+@@ -1560,3 +1560,19 @@ TEST(a_matching_published_combination_wins_over_a_full_slot_table) {
+ }
+ 
+ RAD_TEST_MAIN()
++
++/* --lora-alias: whole dotted components only, in order, every occurrence. */
++TEST(an_alias_rewrites_whole_dotted_components) {
++    const std::vector<std::pair<std::string, std::string>> a = {
++        { "self_attn.q_proj.linear", "attn.wq_du" }, { "self_attn.o_proj.gate_proj", "attn.gate_attn" } };
++    CHECK_EQ(lora::alias_module("model.language_model.layers.3.self_attn.q_proj.linear", a),
++             std::string("model.language_model.layers.3.attn.wq_du"));
++    CHECK_EQ(lora::alias_module("model.layers.0.self_attn.o_proj.gate_proj", a),
++             std::string("model.layers.0.attn.gate_attn"));
++    /* not on a component boundary: left alone */
++    CHECK_EQ(lora::alias_module("model.layers.0.xself_attn.q_proj.linear", a),
++             std::string("model.layers.0.xself_attn.q_proj.linear"));
++    CHECK_EQ(lora::alias_module("model.layers.0.self_attn.q_proj.linear_x", a),
++             std::string("model.layers.0.self_attn.q_proj.linear_x"));
++    CHECK_EQ(lora::alias_module("a.self_attn.q_proj.linear", {}), std::string("a.self_attn.q_proj.linear"));
++}
+-- 
+2.53.0
+

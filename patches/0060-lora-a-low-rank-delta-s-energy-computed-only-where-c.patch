@@ -1,0 +1,76 @@
+From 513352218031cfe0a754f18a03c433c42866fa31 Mon Sep 17 00:00:00 2001
+From: radman <radman@localhost>
+Date: Fri, 4 Dec 2026 19:30:55 +0000
+Subject: [PATCH 60/63] lora: a low-rank delta's energy computed only where
+ compose truncates
+
+module_delta computed ||B A||_F^2 = trace((B^T B)(A A^T)) for every LoRA and LoHa module when a
+generator's stack was loaded into a slot, serially and in double precision: O((N + K) r^2) a
+module, about 0.35 s for a rank-256 module of Krea 2 (6144 wide), so example_edit_v2
+(256 modules of rank 256) took 90 s to load and a rank-112 LoRA 18 s. Only truncate() reads the
+energy (the kept fraction it reports), and compose() works the exact kept fraction out again for
+a low-rank sum. module_delta now leaves it unknown for the low-rank forms and compose computes it
+for the single whole delta it truncates.
+
+Radman: candidate
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ core/lora/adapter.cpp | 11 +++++++----
+ core/lora/adapter.h   |  5 ++++-
+ 2 files changed, 11 insertions(+), 5 deletions(-)
+
+diff --git a/core/lora/adapter.cpp b/core/lora/adapter.cpp
+index 21f88180..8f0b0a88 100644
+--- a/core/lora/adapter.cpp
++++ b/core/lora/adapter.cpp
+@@ -401,7 +401,7 @@ int module_delta(const FileModule& m, double w, Delta* out, std::string* err) {
+         for (float& x : B) x = (float)(x * s);
+         out->N = N; out->K = K; out->r = r; out->rank_bound = r; out->low_rank = true;
+         out->A = std::move(A); out->B = std::move(B);
+-        out->energy = lowrank_energy(out->B, out->A, N, r, K);
++        /* energy stays unknown: compose() works it out only where it truncates (Delta::energy). */
+         return RAD_OK;
+     }
+ 
+@@ -434,7 +434,6 @@ int module_delta(const FileModule& m, double w, Delta* out, std::string* err) {
+                 for (int64_t k = 0; k < K; ++k)
+                     out->A[(size_t)((i * r2 + j) * K + k)] = w1b[(size_t)(i * K + k)] * w2b[(size_t)(j * K + k)];
+         out->N = N; out->K = K; out->r = R; out->rank_bound = R; out->low_rank = true;
+-        out->energy = lowrank_energy(out->B, out->A, N, R, K);
+         return RAD_OK;
+     }
+ 
+@@ -956,8 +955,12 @@ int compose(const KeyMap& km, const std::vector<Strength>& ads, int max_rank,
+             sum.N = rows; sum.K = K; sum.rank_bound = bound;
+             /* One whole delta's energy is known; a sum's or a row slice's is what the sketch
+              * holds, exact when its rank is within the sketch's. */
+-            sum.energy = ps.size() == 1 && ps[0].from_lo == 0 && ps[0].n == ps[0].d->N
+-                             ? ps[0].d->energy : -1.0;
++            sum.energy = -1.0;
++            if (ps.size() == 1 && ps[0].from_lo == 0 && ps[0].n == ps[0].d->N) {
++                const Delta& d = *ps[0].d;
++                sum.energy = d.energy >= 0.0 || !d.low_rank ? d.energy
++                                                            : lowrank_energy(d.B, d.A, d.N, d.r, d.K);
++            }
+             sum.apply = [&ps, rows](const float* X, int64_t l, float* Y) {
+                 std::fill(Y, Y + rows * l, 0.0f);
+                 for (const Part& p : ps) {
+diff --git a/core/lora/adapter.h b/core/lora/adapter.h
+index 25a0a3d4..522eaf94 100644
+--- a/core/lora/adapter.h
++++ b/core/lora/adapter.h
+@@ -85,7 +85,10 @@ private:
+ struct Delta {
+     int64_t N = 0, K = 0;
+     int64_t rank_bound = 0;
+-    double  energy = -1.0;          /* ||delta||_F^2, -1 when not known */
++    /* ||delta||_F^2, -1 when not known. module_delta leaves it unknown for the low-rank forms
++     * (LoRA, LoHa): trace((B^T B)(A A^T)) is O((N + K) r^2), about a second a rank-256 module of
++     * a 6144-wide model, and only a truncation reads it, so compose() computes it there. */
++    double  energy = -1.0;
+     bool    low_rank = false;
+     int64_t r = 0;
+     std::vector<float> B, A;
+-- 
+2.53.0
+
