@@ -18,9 +18,9 @@ pub struct Target {
     pub name: String,
     pub description: String,
     pub listed: bool,
-    /// The model an MCP call asking quality "high" goes to instead (gateway.toml `high-quality`).
+    /// The model an MCP call asking quality "high" goes to instead (gateway.yaml `high-quality`).
     pub high_quality: Option<String>,
-    /// routes.toml `refuse`: nonempty, every request to the ID is refused with it.
+    /// gateway.yaml routes: `refuse`: nonempty, every request to the ID is refused with it.
     pub refuse: String,
 }
 
@@ -69,7 +69,7 @@ pub enum IdKind {
     Preset,
 }
 
-/// routes.toml's IDs. Any other ID is the engine's to judge.
+/// gateway.yaml's `routes:`. Any other ID is the engine's to judge.
 #[derive(Debug, Clone, Default)]
 pub struct Routes {
     pub ids: BTreeMap<String, Target>,
@@ -439,22 +439,19 @@ mod tests {
     fn cfg() -> Config {
         let d = std::env::temp_dir().join(format!("gw-routing-{}-{:?}", std::process::id(), std::thread::current().id()));
         std::fs::create_dir_all(&d).unwrap();
-        std::fs::write(
-            d.join("r.toml"),
-            "[krea2-aster]\nmodel = \"krea2\"\ndefaults = { lora_profile = \"aster\" }\n\
-             [krea2-mid]\nmodel = \"krea2\"\nset = { size = \"1536x1536\" }\n\
-             [krea2-best]\nmodel = \"krea2\"\nset = { quality = \"high\" }\n\
-             [swift-nothink]\nmodel = \"swift\"\n\
-             set = { temperature = 0.7, chat_template_kwargs = { enable_thinking = false }, reasoning_effort = \"none\" }\n\
-             [text-adapter]\nmodel = \"swift\"\ndefaults = { temperature = 0.8 }\nset = { model = \"swift:pi\" }\n\
-             [qwen-edit]\nmodel = \"qwen-image\"\n",
-        )
-        .unwrap();
-        std::fs::write(d.join("lora.conf"), "[krea2]\na = a.safetensors\n[krea2:aster]\na = 1\n").unwrap();
+        std::fs::write(d.join("loras.yaml"), "krea2:\n  loras: {a: a.safetensors}\n  profiles:\n    aster: {a: 1}\n").unwrap();
         let c = load_text(
-            &d.join("gateway.toml"),
-            "routes-file = \"r.toml\"\nlora-profiles = \"lora.conf\"\nlora-dir = \"/x\"\n[engine]\nsupervise = false\n\
-             [models.krea2]\nhigh-quality = \"krea2-hq\"\n[models.krea2-hq]\nlisted = false\nlora-section = \"krea2\"\n",
+            &d.join("gateway.yaml"),
+            "lora-profiles: loras.yaml\nlora-dir: /x\nengine:\n  supervise: false\n\
+             models:\n  krea2:\n    high-quality: krea2-hq\n  krea2-hq:\n    listed: false\n    lora-section: krea2\n\
+             routes:\n\
+             \x20 krea2-aster:\n    model: krea2\n    defaults: {lora_profile: aster}\n\
+             \x20 krea2-mid:\n    model: krea2\n    set: {size: \"1536x1536\"}\n\
+             \x20 krea2-best:\n    model: krea2\n    set: {quality: high}\n\
+             \x20 swift-nothink:\n    model: swift\n\
+             \x20   set: {temperature: 0.7, chat_template_kwargs: {enable_thinking: false}, reasoning_effort: none}\n\
+             \x20 text-adapter:\n    model: swift\n    defaults: {temperature: 0.8}\n    set: {model: \"swift:pi\"}\n\
+             \x20 qwen-edit:\n    model: qwen-image\n",
         )
         .unwrap();
         std::fs::remove_dir_all(&d).unwrap();

@@ -1,6 +1,7 @@
-//! gateway.toml: the gateway's own settings, and the files it names (the API keys, routes.toml,
-//! the LoRA profiles). Relative paths are read from gateway.toml's directory. An unknown key or a
-//! bad value refuses the whole file, at start and at reload.
+//! gateway.yaml: the gateway's own settings, its models' and its routes' (`routes:`, crate::routes),
+//! and the files it names (the API keys, loras.yaml). Relative paths are read from gateway.yaml's
+//! directory. An unknown key, a key twice or a bad value refuses the whole file, at start and at
+//! reload (crate::yaml).
 
 use crate::loras::Catalog;
 use serde::Deserialize;
@@ -15,17 +16,15 @@ fn yes() -> bool {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "kebab-case")]
 struct File {
-    #[serde(default = "d_listen")]
+    #[serde(default = "d_listen", deserialize_with = "crate::yaml::string")]
     listen: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::yaml::string")]
     keys_file: String,
-    #[serde(default)]
-    routes_file: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::yaml::string")]
     lora_profiles: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::yaml::string")]
     lora_dir: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::yaml::string")]
     model_meta_file: String,
     #[serde(default = "d_body")]
     max_body_mib: u64,
@@ -46,7 +45,9 @@ struct File {
     #[serde(default)]
     mcp: Mcp,
     #[serde(default)]
-    models: toml::Table,
+    models: crate::yaml::Map<ModelSpec>,
+    #[serde(default)]
+    routes: crate::yaml::Map<crate::routes::Spec>,
 }
 
 fn d_listen() -> String {
@@ -71,7 +72,7 @@ fn d_ring() -> u64 {
     4000
 }
 
-/// `[engine]`: the one engine process and how to reach it.
+/// `engine:` the one engine process and how to reach it.
 #[derive(Debug, Clone, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields, rename_all = "kebab-case")]
 pub struct Engine {
@@ -80,20 +81,20 @@ pub struct Engine {
     #[serde(default = "yes")]
     pub supervise: bool,
     /// The radiance executable (`radiance --config <config>`).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::yaml::string")]
     pub binary: String,
     /// The engine's radiance.yaml.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::yaml::string")]
     pub config: String,
     /// Where the engine listens (its server.host and server.port): http://HOST:PORT.
-    #[serde(default = "d_url")]
+    #[serde(default = "d_url", deserialize_with = "crate::yaml::string")]
     pub url: String,
     /// RADIANCE_HOME for the child; empty: inherited (or the YAML's server.radiance-home).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::yaml::string")]
     pub radiance_home: String,
     /// The environment variable holding the engine's API key, when its YAML sets one
     /// (server.api-key-env): sent on every request the gateway makes to it.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::yaml::string")]
     pub api_key_env: String,
     #[serde(default = "d_start")]
     pub start_timeout_s: u64,
@@ -123,26 +124,26 @@ fn d_backoff() -> u64 {
 
 impl Default for Engine {
     fn default() -> Engine {
-        toml::from_str("").unwrap()
+        serde_norway::from_str("{}").unwrap()
     }
 }
 
-/// `[mcp]`: the MCP endpoint at /mcp.
+/// `mcp:` the MCP endpoint at /mcp.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "kebab-case")]
 pub struct Mcp {
     #[serde(default = "yes")]
     pub enabled: bool,
     /// MCP images and job records.
-    #[serde(default = "d_store")]
+    #[serde(default = "d_store", deserialize_with = "crate::yaml::string")]
     pub store: String,
     /// The public origin for upload and image links, and the one browser Origin accepted; empty:
     /// relative links and no browser origins.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::yaml::string")]
     pub public_url: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::yaml::string")]
     pub default_image: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::yaml::string")]
     pub default_edit: String,
     #[serde(default = "d_jobs")]
     pub max_jobs: u64,
@@ -162,11 +163,11 @@ fn d_wait() -> u64 {
 
 impl Default for Mcp {
     fn default() -> Mcp {
-        toml::from_str("").unwrap()
+        serde_norway::from_str("{}").unwrap()
     }
 }
 
-/// `[models.NAME]`: what the gateway says about one of the engine's models (the engine knows
+/// `models: NAME:` what the gateway says about one of the engine's models (the engine knows
 /// nothing of it). NAME is the engine's model id.
 #[derive(Debug, Clone, Deserialize, Default)]
 #[serde(deny_unknown_fields, rename_all = "kebab-case")]
@@ -174,13 +175,13 @@ pub struct ModelSpec {
     /// In /v1/models, /model/info and the MCP catalogue (false: routed, never listed).
     #[serde(default = "yes")]
     pub listed: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::yaml::string")]
     pub display_name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::yaml::string")]
     pub description: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::yaml::strings")]
     pub capabilities_in: Vec<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::yaml::strings")]
     pub capabilities_out: Vec<String>,
     #[serde(default)]
     pub supports_function_calling: bool,
@@ -189,23 +190,23 @@ pub struct ModelSpec {
     #[serde(default)]
     pub image_reference_layout: bool,
     /// The model an MCP image call with quality "high" goes to instead (never an HTTP field).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::yaml::string")]
     pub high_quality: String,
-    /// The lora.conf sections this model reads ([SECTION], [SECTION:PROFILE]); empty: its name.
-    #[serde(default)]
+    /// The loras.yaml entry this model reads (its LoRAs and profiles); empty: its name.
+    #[serde(default, deserialize_with = "crate::yaml::string")]
     pub lora_section: String,
     /// The profile a request gets when it names no profile and no LoRAs; empty: none.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::yaml::string")]
     pub lora_profile: String,
     /// The identity edit (a request's `mode = "identity_edit"`): the LoRA it always applies, as
-    /// `NAME` or `NAME:STRENGTH` (NAME one of the model's lora.conf LoRAs, strength 1 by default),
+    /// `NAME` or `NAME:STRENGTH` (NAME one of the model's loras.yaml LoRAs, strength 1 by default),
     /// put ahead of the request's stack. Empty: the model has no identity edit. Radium's
     /// `image-edit-lora`.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::yaml::string")]
     pub edit_lora: String,
     /// The stack an identity edit naming no profile and no LoRAs gets (empty: `lora-profile`).
     /// Radium's `image-edit-lora-profile`.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::yaml::string")]
     pub edit_lora_profile: String,
     /// The identity edit's `ref_boost` when the client sends none (radium's
     /// pipeline.identity_ref_boost).
@@ -225,7 +226,7 @@ impl ModelSpec {
     }
 }
 
-/// A public ID of routes.toml: where it goes, what it does to a request, how it is listed.
+/// A public ID of gateway.yaml `routes:`: where it goes, what it does to a request, how it is listed.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Route {
     pub model: String,
@@ -245,7 +246,6 @@ pub struct Config {
     pub listen: SocketAddr,
     pub api_keys: Vec<String>,
     pub keys_file: Option<PathBuf>,
-    pub routes_file: Option<PathBuf>,
     pub model_meta_file: Option<PathBuf>,
     pub max_body_mib: u64,
     pub max_connections: u64,
@@ -255,17 +255,17 @@ pub struct Config {
     pub log_ring_lines: u64,
     pub admin_loopback_only: bool,
     pub engine: Engine,
-    /// [engine]'s paths resolved against gateway.toml.
+    /// engine:'s paths resolved against gateway.yaml.
     pub engine_binary: PathBuf,
     pub engine_config: PathBuf,
     pub engine_host: String,
     pub engine_port: u16,
     pub mcp: Mcp,
     pub mcp_store: PathBuf,
-    /// `[models.*]`, in file order.
+    /// `models:`, in file order.
     pub models: Vec<(String, ModelSpec)>,
     pub routes: Vec<(String, Route)>,
-    /// The LoRA profiles file (lora.conf), when one is set.
+    /// The LoRA profiles file (loras.yaml), when one is set.
     pub loras: Option<Catalog>,
     /// What loaded but deserves a look; `--check` prints them, a start or reload logs them.
     pub warnings: Vec<String>,
@@ -275,7 +275,7 @@ static NO_SPEC: std::sync::OnceLock<ModelSpec> = std::sync::OnceLock::new();
 
 impl Config {
     /// The gateway's settings for one engine model; the defaults (listed, nothing more) for a
-    /// model gateway.toml does not name.
+    /// model gateway.yaml does not name.
     pub fn model(&self, name: &str) -> &ModelSpec {
         self.models
             .iter()
@@ -286,7 +286,7 @@ impl Config {
     pub fn high_quality(&self, model: &str) -> Option<&str> {
         Some(self.model(model).high_quality.as_str()).filter(|v| !v.is_empty())
     }
-    /// The lora.conf section a model's profiles are in.
+    /// The loras.yaml section a model's profiles are in.
     pub fn lora_section<'a>(&'a self, model: &'a str) -> &'a str {
         let s = &self.model(model).lora_section;
         if s.is_empty() {
@@ -318,10 +318,10 @@ impl Config {
             .sections
             .get(section)
             .and_then(|s| s.lora(key))
-            .ok_or_else(|| format!("edit-lora = {:?}: {key} is not one of [{section}]'s LoRAs in {}", spec.edit_lora, cat.path.display()))?;
+            .ok_or_else(|| format!("edit-lora = {:?}: {key} is not one of {section}'s LoRAs in {}", spec.edit_lora, cat.path.display()))?;
         Ok(Some((lora.engine_name.clone(), weight)))
     }
-    /// What gateway.toml says of the model's image modes (crate::images).
+    /// What gateway.yaml says of the model's image modes (crate::images).
     pub fn modes(&self, model: &str) -> Result<crate::images::Modes, String> {
         let s = self.model(model);
         Ok(crate::images::Modes {
@@ -362,13 +362,13 @@ fn opt_path(conf: &Path, v: &str) -> Option<PathBuf> {
 /// The engine URL's host and port: only http://HOST:PORT (the engine listens on plain HTTP,
 /// on this machine).
 fn engine_addr(url: &str) -> Result<(String, u16), String> {
-    let uri: hyper::Uri = url.parse().map_err(|_| format!("[engine] url = {url:?} is not a URL"))?;
+    let uri: hyper::Uri = url.parse().map_err(|_| format!("engine.url: {url:?} is not a URL"))?;
     if uri.scheme_str() != Some("http") || uri.path_and_query().is_some_and(|p| p.as_str() != "/") {
-        return Err(format!("[engine] url = {url:?}: expected http://HOST:PORT"));
+        return Err(format!("engine.url: {url:?}: expected http://HOST:PORT"));
     }
-    let host = uri.host().ok_or_else(|| format!("[engine] url = {url:?} has no host"))?;
+    let host = uri.host().ok_or_else(|| format!("engine.url: {url:?} has no host"))?;
     let host = host.trim_start_matches('[').trim_end_matches(']').to_string();
-    let port = uri.port_u16().ok_or_else(|| format!("[engine] url = {url:?} has no port"))?;
+    let port = uri.port_u16().ok_or_else(|| format!("engine.url: {url:?} has no port"))?;
     Ok((host, port))
 }
 
@@ -379,7 +379,7 @@ pub fn load(path: &Path) -> Result<Config, String> {
 
 pub fn load_text(path: &Path, text: &str) -> Result<Config, String> {
     let ps = path.display().to_string();
-    let f: File = toml::from_str(text).map_err(|e| format!("{ps}: {}", e.message()))?;
+    let f: File = crate::yaml::parse(&ps, text)?;
     let listen: SocketAddr = f.listen.parse().map_err(|_| format!("{ps}: listen = {:?}: expected address:port", f.listen))?;
     for (k, v, lo, hi) in [
         ("max-body-mib", f.max_body_mib, 1, 4096),
@@ -400,42 +400,37 @@ pub fn load_text(path: &Path, text: &str) -> Result<Config, String> {
     }
     let (engine_host, engine_port) = engine_addr(&f.engine.url).map_err(|e| format!("{ps}: {e}"))?;
     if f.engine.supervise && (f.engine.binary.is_empty() || f.engine.config.is_empty()) {
-        return Err(format!("{ps}: [engine] supervise = true needs binary and config"));
+        return Err(format!("{ps}: engine.supervise: true needs binary and config"));
     }
-    let mut models = Vec::new();
-    for (name, v) in f.models {
-        let spec: ModelSpec = v.try_into().map_err(|e: toml::de::Error| format!("{ps}: [models.{name}]: {}", e.message()))?;
-        models.push((name, spec));
-    }
+    let models = f.models.0;
     for (name, s) in &models {
         if !s.high_quality.is_empty() {
             if s.high_quality == *name {
-                return Err(format!("{ps}: [models.{name}] high-quality names {name} itself"));
+                return Err(format!("{ps}: models.{name}.high-quality names {name} itself"));
             }
             if models.iter().any(|(n, x)| *n == s.high_quality && !x.high_quality.is_empty()) {
-                return Err(format!("{ps}: [models.{name}] high-quality = {}, which has one of its own (one step only)", s.high_quality));
+                return Err(format!("{ps}: models.{name}.high-quality = {}, which has one of its own (one step only)", s.high_quality));
             }
         }
     }
     let origin = f.mcp.public_url.trim_end_matches('/');
     if !origin.is_empty() {
-        let uri: hyper::Uri = origin.parse().map_err(|_| format!("{ps}: [mcp] public-url must be an http(s) origin"))?;
+        let uri: hyper::Uri = origin.parse().map_err(|_| format!("{ps}: mcp.public-url must be an http(s) origin"))?;
         if !matches!(uri.scheme_str(), Some("http" | "https"))
             || uri.authority().is_none_or(|a| a.as_str().contains('@'))
             || uri.path_and_query().is_some_and(|pq| pq.as_str() != "/")
         {
-            return Err(format!("{ps}: [mcp] public-url must be an http(s) origin without credentials, path or query"));
+            return Err(format!("{ps}: mcp.public-url must be an http(s) origin without credentials, path or query"));
         }
     }
     if f.mcp.enabled && f.mcp.store.is_empty() {
-        return Err(format!("{ps}: [mcp] store must not be empty when MCP is enabled"));
+        return Err(format!("{ps}: mcp.store must not be empty when MCP is enabled"));
     }
     let mut cfg = Config {
         path: path.to_path_buf(),
         listen,
         api_keys: Vec::new(),
         keys_file: opt_path(path, &f.keys_file),
-        routes_file: opt_path(path, &f.routes_file),
         model_meta_file: opt_path(path, &f.model_meta_file),
         max_body_mib: f.max_body_mib,
         max_connections: f.max_connections,
@@ -466,35 +461,33 @@ pub fn load_text(path: &Path, text: &str) -> Result<Config, String> {
             if profile.is_empty() {
                 continue;
             }
-            let cat = cfg.loras.as_ref().ok_or_else(|| format!("{ps}: [models.{name}] {key} needs lora-profiles"))?;
-            cat.loras_of(cfg.lora_section(name), profile).map_err(|e| format!("{ps}: [models.{name}] {key}: {e}"))?;
+            let cat = cfg.loras.as_ref().ok_or_else(|| format!("{ps}: models.{name}.{key} needs lora-profiles"))?;
+            cat.loras_of(cfg.lora_section(name), profile).map_err(|e| format!("{ps}: models.{name}.{key}: {e}"))?;
         }
         if !s.edit_lora_profile.is_empty() && s.edit_lora.is_empty() {
-            return Err(format!("{ps}: [models.{name}] edit-lora-profile needs edit-lora"));
+            return Err(format!("{ps}: models.{name}.edit-lora-profile needs edit-lora"));
         }
-        cfg.edit_lora(name).map_err(|e| format!("{ps}: [models.{name}] {e}"))?;
+        cfg.edit_lora(name).map_err(|e| format!("{ps}: models.{name}.{e}"))?;
         if let Some(b) = s.edit_ref_boost {
             if s.edit_lora.is_empty() {
-                return Err(format!("{ps}: [models.{name}] edit-ref-boost needs edit-lora"));
+                return Err(format!("{ps}: models.{name}.edit-ref-boost needs edit-lora"));
             }
             if !b.is_finite() || b < 0.0 {
-                return Err(format!("{ps}: [models.{name}] edit-ref-boost = {b}: must be a number >= 0"));
+                return Err(format!("{ps}: models.{name}.edit-ref-boost = {b}: must be a number >= 0"));
             }
         }
         if let Some(n) = s.enhance_steps {
             if !s.enhance {
-                return Err(format!("{ps}: [models.{name}] enhance-steps needs enhance = true"));
+                return Err(format!("{ps}: models.{name}.enhance-steps needs enhance = true"));
             }
             if !(1..=50).contains(&n) {
-                return Err(format!("{ps}: [models.{name}] enhance-steps = {n}: must be in [1, 50] (the engine runs four times as many, at most 200)"));
+                return Err(format!("{ps}: models.{name}.enhance-steps = {n}: must be in [1, 50] (the engine runs four times as many, at most 200)"));
             }
         }
     }
-    if let Some(p) = cfg.routes_file.clone() {
-        let (routes, warnings) = crate::routes::load(&cfg, &p)?;
-        cfg.routes = routes;
-        cfg.warnings.extend(warnings);
-    }
+    let (routes, warnings) = crate::routes::load(&cfg, f.routes).map_err(|e| format!("{ps}: {e}"))?;
+    cfg.routes = routes;
+    cfg.warnings.extend(warnings.into_iter().map(|w| format!("{ps}: {w}")));
     if let Some(p) = &cfg.keys_file {
         let t = std::fs::read_to_string(p).map_err(|e| format!("keys-file {}: {e}", p.display()))?;
         cfg.api_keys = t.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')).map(String::from).collect();
@@ -515,7 +508,6 @@ pub fn print_config(cfg: &Config) -> String {
         "keys-file",
         cfg.keys_file.as_ref().map(|p| format!("{} ({} keys)", p.display(), cfg.api_keys.len())).unwrap_or_else(|| "(none: open)".into()),
     );
-    line("routes-file", cfg.routes_file.as_ref().map(|p| p.display().to_string()).unwrap_or_default());
     line(
         "lora-profiles",
         cfg.loras.as_ref().map(|c| format!("{} ({} sections)", c.path.display(), c.sections.len())).unwrap_or_default(),
@@ -543,34 +535,46 @@ mod tests {
     use super::*;
 
     fn conf(text: &str) -> Result<Config, String> {
-        load_text(Path::new("/tmp/gateway.toml"), text)
+        load_text(Path::new("/tmp/gateway.yaml"), text)
     }
 
     #[test]
     fn config_defaults_and_the_engine_address() {
-        let c = conf("listen = \"127.0.0.1:9000\"\n[engine]\nsupervise = false\nurl = \"http://127.0.0.1:8123\"\n").unwrap();
+        let c = conf("listen: \"127.0.0.1:9000\"\nengine:\n  supervise: false\n  url: \"http://127.0.0.1:8123\"\n").unwrap();
         assert_eq!(c.listen.port(), 9000);
         assert_eq!((c.engine_host.as_str(), c.engine_port), ("127.0.0.1", 8123));
         assert_eq!(c.hold_timeout_s, 300);
         assert!(c.model("anything").listed);
         assert!(c.mcp.enabled);
         assert_eq!(c.mcp_store, PathBuf::from("/tmp/../runtime/mcp"));
+        assert!(c.routes.is_empty());
     }
 
     #[test]
     fn config_refuses_unknown_keys_bad_values_and_half_an_engine() {
-        let sup = "[engine]\nsupervise = false\n";
-        assert!(conf(&format!("lisen = \"x\"\n{sup}")).unwrap_err().contains("unknown field"));
-        assert!(conf(&format!("listen = \"nowhere\"\n{sup}")).unwrap_err().contains("address:port"));
-        assert!(conf(&format!("max-body-mib = 0\n{sup}")).unwrap_err().contains("[1, 4096]"));
-        assert!(conf("[engine]\nbinary = \"x\"\n").unwrap_err().contains("needs binary and config"));
-        assert!(conf("[engine]\nsupervise = false\nurl = \"https://x:1\"\n").unwrap_err().contains("http://HOST:PORT"));
-        assert!(conf("[engine]\nsupervise = false\nurl = \"http://x:1/v1\"\n").unwrap_err().contains("http://HOST:PORT"));
-        assert!(conf(&format!("{sup}[models.a]\nlistd = false\n")).unwrap_err().contains("unknown field"));
-        assert!(conf(&format!("{sup}[models.a]\nhigh-quality = \"a\"\n")).unwrap_err().contains("itself"));
-        assert!(conf(&format!("{sup}[models.a]\nhigh-quality = \"b\"\n[models.b]\nhigh-quality = \"c\"\n")).unwrap_err().contains("one step"));
-        assert!(conf(&format!("{sup}[mcp]\npublic-url = \"http://u@h\"\n")).unwrap_err().contains("origin"));
-        assert!(conf(&format!("lora-dir = \"x\"\n{sup}")).unwrap_err().contains("lora-profiles"));
+        let sup = "engine:\n  supervise: false\n";
+        let err = |t: &str| conf(t).unwrap_err();
+        assert!(err(&format!("lisen: x\n{sup}")).contains("unknown field `lisen`"));
+        assert!(err(&format!("listen: nowhere\n{sup}")).contains("address:port"));
+        assert!(err(&format!("max-body-mib: 0\n{sup}")).contains("[1, 4096]"));
+        assert!(err("engine:\n  binary: x\n").contains("needs binary and config"));
+        assert!(err("engine:\n  supervise: false\n  url: \"https://x:1\"\n").contains("http://HOST:PORT"));
+        assert!(err("engine:\n  supervise: false\n  url: \"http://x:1/v1\"\n").contains("http://HOST:PORT"));
+        assert!(err(&format!("{sup}models:\n  a:\n    listd: false\n")).contains("unknown field"));
+        assert!(err(&format!("{sup}models:\n  a:\n    high-quality: a\n")).contains("itself"));
+        assert!(err(&format!("{sup}models:\n  a:\n    high-quality: b\n  b:\n    high-quality: c\n")).contains("one step"));
+        assert!(err(&format!("{sup}mcp:\n  public-url: \"http://u@h\"\n")).contains("origin"));
+        assert!(err(&format!("lora-dir: x\n{sup}")).contains("lora-profiles"));
+        // YAML's pitfalls: wrong types, a key twice, a model twice; the file, the place and the line.
+        let e = err(&format!("{sup}max-body-mib: \"64\"\n"));
+        assert!(e.starts_with("/tmp/gateway.yaml: max-body-mib: invalid type") && e.contains("line 3"), "{e}");
+        assert!(err(&format!("{sup}keys-file: 0.5\n")).contains("a string"));
+        assert!(err(&format!("{sup}admin-loopback-only: on\n")).contains("expected a boolean"));
+        assert!(err("engine:\n  supervise: false\nengine:\n  supervise: false\n").contains("duplicate field `engine`"));
+        let e = err(&format!("{sup}models:\n  a: {{}}\n  b: {{}}\n  a: {{}}\n"));
+        assert!(e.contains("duplicate key `a`") && e.contains("line"), "{e}");
+        assert!(err(&format!("{sup}models:\n  a:\n    capabilities-in: [text, 1]\n")).contains("a string"));
+        assert!(err(&format!("{sup}routes: [a, b]\n")).contains("expected a mapping"));
     }
 
     #[test]
@@ -578,52 +582,57 @@ mod tests {
         let d = std::env::temp_dir().join(format!("gw-conf-{}", std::process::id()));
         std::fs::create_dir_all(&d).unwrap();
         std::fs::write(d.join("keys"), "# keys\nk1\n\n k2 \n").unwrap();
-        let c = load_text(&d.join("gateway.toml"), "keys-file = \"keys\"\n[engine]\nsupervise = false\n").unwrap();
+        let c = load_text(&d.join("gateway.yaml"), "keys-file: keys\nengine:\n  supervise: false\n").unwrap();
         assert_eq!(c.api_keys, ["k1", "k2"]);
         let p = print_config(&c);
         assert!(p.contains("(2 keys)") && !p.contains("k1"), "{p}");
         std::fs::write(d.join("keys"), "# none\n").unwrap();
-        assert!(load_text(&d.join("gateway.toml"), "keys-file = \"keys\"\n[engine]\nsupervise = false\n").unwrap_err().contains("no key"));
+        assert!(load_text(&d.join("gateway.yaml"), "keys-file: keys\nengine:\n  supervise: false\n").unwrap_err().contains("no key"));
         std::fs::remove_dir_all(&d).unwrap();
     }
 
-    /// `edit-lora`: a LoRA of the model's section, sent by its engine name, strength 1 unless
+    /// `edit-lora`: a LoRA of the model's entry, sent by its engine name, strength 1 unless
     /// given; `edit-lora-profile` the identity edit's default stack.
     #[test]
     fn config_edit_lora_and_its_profile() {
         let d = std::env::temp_dir().join(format!("gw-conf-edit-{}", std::process::id()));
         std::fs::create_dir_all(&d).unwrap();
-        std::fs::write(d.join("lora.conf"), "[krea2]\nid = sub/example_edit_v2.safetensors\nr = r.safetensors\n[krea2:default]\nr = 1\n[krea2:edit]\nr = 0.8\n").unwrap();
-        let base = "lora-profiles = \"lora.conf\"\nlora-dir = \".\"\n[engine]\nsupervise = false\n";
-        let load = |models: &str| load_text(&d.join("gateway.toml"), &format!("{base}{models}"));
-        let c = load("[models.krea2]\nlora-profile = \"default\"\nedit-lora = \"id\"\nedit-lora-profile = \"edit\"\n[models.hq]\nlora-section = \"krea2\"\nedit-lora = \"id:0.5\"\n").unwrap();
+        std::fs::write(
+            d.join("loras.yaml"),
+            "krea2:\n  loras:\n    id: sub/example_edit_v2.safetensors\n    r: r.safetensors\n  profiles:\n    default: {r: 1}\n    edit: {r: 0.8}\n",
+        )
+        .unwrap();
+        let base = "lora-profiles: loras.yaml\nlora-dir: .\nengine:\n  supervise: false\nmodels:\n";
+        let load = |models: &str| load_text(&d.join("gateway.yaml"), &format!("{base}{models}"));
+        let c = load("  krea2:\n    lora-profile: default\n    edit-lora: id\n    edit-lora-profile: edit\n  hq:\n    lora-section: krea2\n    edit-lora: \"id:0.5\"\n").unwrap();
         assert_eq!(c.edit_lora("krea2").unwrap(), Some(("sub/example_edit_v2".to_string(), 1.0)));
         assert_eq!(c.edit_lora("hq").unwrap(), Some(("sub/example_edit_v2".to_string(), 0.5)));
         assert_eq!(c.edit_lora("other").unwrap(), None);
         assert_eq!((c.default_profile("krea2", true), c.default_profile("krea2", false)), ("edit", "default"));
         assert_eq!(c.default_profile("hq", true), "");
-        assert!(load("[models.krea2]\nedit-lora = \"nope\"\n").unwrap_err().contains("not one of [krea2]'s LoRAs"));
-        assert!(load("[models.krea2]\nedit-lora = \"id:x\"\n").unwrap_err().contains("not a number"));
-        assert!(load("[models.krea2]\nedit-lora = \"id:0\"\n").unwrap_err().contains("nonzero"));
-        assert!(load("[models.krea2]\nedit-lora-profile = \"edit\"\n").unwrap_err().contains("needs edit-lora"));
-        assert!(load("[models.krea2]\nedit-lora = \"id\"\nedit-lora-profile = \"nope\"\n").unwrap_err().contains("unknown LoRA profile"));
+        assert!(load("  krea2:\n    edit-lora: nope\n").unwrap_err().contains("not one of krea2's LoRAs"));
+        assert!(load("  krea2:\n    edit-lora: \"id:x\"\n").unwrap_err().contains("not a number"));
+        assert!(load("  krea2:\n    edit-lora: \"id:0\"\n").unwrap_err().contains("nonzero"));
+        assert!(load("  krea2:\n    edit-lora-profile: edit\n").unwrap_err().contains("needs edit-lora"));
+        assert!(load("  krea2:\n    edit-lora: id\n    edit-lora-profile: nope\n").unwrap_err().contains("unknown LoRA profile"));
         // edit-ref-boost and enhance.
-        let c = load("[models.krea2]\nedit-lora = \"id\"\nedit-ref-boost = 2\n[models.kroma]\nenhance = true\nenhance-steps = 12\n").unwrap();
+        let c = load("  krea2:\n    edit-lora: id\n    edit-ref-boost: 2\n  kroma:\n    enhance: true\n    enhance-steps: 12\n").unwrap();
         let m = c.modes("krea2").unwrap();
         assert_eq!((m.edit_ref_boost, m.enhance), (Some(2.0), false));
         let m = c.modes("kroma").unwrap();
         assert_eq!((m.edit_lora.is_none(), m.enhance, m.enhance_steps), (true, true, Some(12)));
-        assert!(load("[models.krea2]\nedit-ref-boost = 2\n").unwrap_err().contains("needs edit-lora"));
-        assert!(load("[models.kroma]\nenhance-steps = 12\n").unwrap_err().contains("needs enhance"));
-        assert!(load("[models.kroma]\nenhance = true\nenhance-steps = 51\n").unwrap_err().contains("[1, 50]"));
+        assert!(load("  krea2:\n    edit-ref-boost: 2\n").unwrap_err().contains("needs edit-lora"));
+        assert!(load("  kroma:\n    enhance-steps: 12\n").unwrap_err().contains("needs enhance"));
+        assert!(load("  kroma:\n    enhance: true\n    enhance-steps: 51\n").unwrap_err().contains("[1, 50]"));
+        assert!(load("  kroma:\n    enhance: true\n    enhance-steps: 12.5\n").unwrap_err().contains("invalid type"));
         std::fs::remove_dir_all(&d).unwrap();
     }
 
-    /// The checked-in conf/gateway.toml loads (the keys file is not in the tree; only its absence
+    /// The checked-in conf/gateway.yaml loads (the keys file is not in the tree; only its absence
     /// may fail).
     #[test]
-    fn config_the_checked_in_gateway_toml_loads() {
-        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../conf/gateway.toml");
+    fn config_the_checked_in_gateway_yaml_loads() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../conf/gateway.yaml");
         if let Err(e) = load(Path::new(path)) {
             assert!(e.contains("keys-file"), "{e}");
         }

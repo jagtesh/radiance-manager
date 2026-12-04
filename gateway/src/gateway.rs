@@ -54,7 +54,7 @@ impl Gateway {
         self.shutting_down.load(Ordering::SeqCst)
     }
 
-    /// Re-reads gateway.toml and the files it names (SIGHUP, POST /manager/reload); a file that
+    /// Re-reads gateway.yaml and the files it names (SIGHUP, POST /manager/reload); a file that
     /// does not load refuses the whole reload. The engine is sent SIGHUP too, so it re-reads its
     /// radiance.yaml (docs/MULTIMODEL.md, hot reload). A change to [engine] applies at the
     /// engine's next start.

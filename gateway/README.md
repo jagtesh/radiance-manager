@@ -1,7 +1,7 @@
 # radman-gateway
 
 The process clients talk to. It sits in front of one upstream Radiance engine (`radiance --config
-conf/radiance.yaml`) and adds what the engine does not have: API keys, the `routes.toml` IDs, LoRA
+conf/radiance.yaml`) and adds what the engine does not have: API keys, the route IDs, LoRA
 profiles, `/v1/models` names and capabilities, MCP, LiteLLM discovery, logs and metrics. It
 supervises the engine: it starts it, restarts it when it exits, stops it with SIGTERM, and holds
 requests while the engine does not answer `/health`.
@@ -17,14 +17,15 @@ memory arbitration, the KV saves and the worker protocol taken out.
     gateway/
       Cargo.toml, Cargo.lock      workspace: this crate and mcp/
       src/main.rs                 arguments, signals (HUP reload, TERM/INT stop)
-      src/config.rs               gateway.toml
+      src/config.rs               gateway.yaml
+      src/yaml.rs                 the strict YAML reader (both files)
       src/engine.rs               the engine process: start, health, restart, stop, the request hold
       src/gateway.rs              shared state, reload
       src/server.rs               listener, auth, gateway routes, request rewriting, the proxy
       src/routing.rs              route resolution, presets, multipart editing, refused paths
       src/images.rs               radium's image fields: mode translated, variations/stages refused
-      src/routes.rs               routes.toml
-      src/loras.rs                lora.conf and the profile expansion
+      src/routes.rs               gateway.yaml `routes:`
+      src/loras.rs                loras.yaml and the profile expansion
       src/listing.rs              /v1/models
       src/litellm.rs              LiteLLM /model/info and MCP REST
       src/mcp.rs                  /mcp, hosted in process (the mcp/ crate does the protocol)
@@ -33,8 +34,16 @@ memory arbitration, the KV saves and the worker protocol taken out.
       tests/router_ported.rs      end-to-end tests against the fake engine
       mcp/                        the MCP image tools (copied from /path/to/radiance/mcp)
 
-Its settings are in `conf/`: `gateway.toml`, `routes.toml`, `lora.conf`. API keys are in
-`runtime/api-keys`, one per line, never in git.
+Its settings are in `conf/`: `gateway.yaml` (the settings, `engine:`, `mcp:`, `models:` and
+`routes:`) and `loras.yaml` (the LoRA profiles). API keys are in `runtime/api-keys`, one per line,
+never in git. Relative paths are read from the file's directory.
+
+Both files are read strictly (serde_norway, YAML 1.2): an unknown key, a key twice (a route ID, a
+model, a field), or a value of the wrong type refuses the file with its name, the key's place and
+the line, and `--check` and the start exit non-zero; a reload keeps the old settings. A string key
+takes a string only: quote a value YAML reads as a number, a boolean or null (`"1.0"`, `"true"`,
+`"~"`), as the files do for addresses, URLs and `name:value` pairs. `on`, `no` and `0600` are
+strings in YAML 1.2. A boolean takes `true` or `false` only.
 
 ## Build and test
 
@@ -46,14 +55,14 @@ The tests start the gateway and the fake engine on loopback ports between 23000 
 
 ## Running
 
-    radman-gateway [--config conf/gateway.toml] [--check] [--print-config]
+    radman-gateway [--config conf/gateway.yaml] [--check] [--print-config]
 
 `--check` loads every file the settings name and says whether the engine binary and its YAML exist.
 `--print-config` prints the resolved settings and counts the keys without showing them.
 
-With `[engine] supervise = true` the gateway runs `BINARY --config CONFIG` (and `RADIANCE_HOME`
-when `radiance-home` is set) as its child. The engine must listen on `[engine] url`, which must be
-loopback. With `supervise = false` someone else runs the engine and the gateway only follows its
+With `engine: supervise: true` the gateway runs `BINARY --config CONFIG` (and `RADIANCE_HOME`
+when `radiance-home` is set) as its child. The engine must listen on `engine: url`, which must be
+loopback. With `supervise: false` someone else runs the engine and the gateway only follows its
 `/health`.
 
 ## Routes
@@ -65,7 +74,7 @@ Public (with a key, unless `keys-file` is empty):
   client that disconnects closes the engine's connection, which cancels the request there.
 - `GET /v1/models`, `/v1/models/{id}`: the gateway's listing (below).
 - `GET /model/info`, `/v1/model/info`, `/v1/mcp/server`, `/mcp-rest/tools/*`: LiteLLM.
-- `/mcp`: MCP over HTTP (its own Origin check against `[mcp] public-url`).
+- `/mcp`: MCP over HTTP (its own Origin check against `mcp: public-url`).
 - `GET /running` (the loaded models, from `/admin/fleet`), `/manager/status`, `/metrics`, `/logs`,
   `/logs/stream[/SOURCE]`.
 - `/upstream/{anything}/{path}`: `path` to the engine, unchanged.
@@ -75,11 +84,11 @@ Refused with 403 in every spelling (encoded, doubled slashes, dot segments, any 
 `/diagnostics`, `/reset_prefix_cache`, `/sessions`, `/load_lora_adapter`, `/unload_lora_adapter`,
 with or without `/v1`. Through the gateway every caller would reach the engine as its operator.
 
-Loopback only, no key: `POST /manager/reload` (gateway.toml, routes, LoRA profiles; then SIGHUP to
+Loopback only, no key: `POST /manager/reload` (gateway.yaml with its routes, and loras.yaml; then SIGHUP to
 the engine, which re-reads its YAML), `/manager/restart`, `/manager/stop` (holds the engine down),
 `/manager/start`.
 
-Unloading and parking, loopback only, no key (with `admin-loopback-only = false`, a key from
+Unloading and parking, loopback only, no key (with `admin-loopback-only: false`, a key from
 elsewhere), through the engine's fleet admin `POST /admin/models/NAME/unload|park` (upstream
 docs/MULTIMODEL.md):
 
@@ -94,10 +103,10 @@ for one ID, the engine's refusal passes on with its status (404 unknown, 409 pin
 
 ## Request rewriting
 
-1. The ID: a route of `routes.toml` applies its `set` and `defaults` and names its model; any
+1. The ID: a route of gateway.yaml's `routes:` applies its `set` and `defaults` and names its model; any
    other ID goes to the engine as it is. The reply carries `x-radiance-model`. A route with
-   `refuse = "..."` is answered 501 with that message (krea2-dual). A route, or a model
-   gateway.toml names, whose model the engine does not list (not in radiance.yaml, e.g. the
+   `refuse: ...` is answered 501 with that message (krea2-dual). A route, or a model
+   gateway.yaml names, whose model the engine does not list (not in radiance.yaml, e.g. the
    upscalers or krea2-hq) is answered 404 "ID: model 'NAME' is not served yet
    (the engine does not list it)" instead of the engine's refusal. That check starts once the
    engine has listed its models, and the list is read again before refusing.
@@ -110,7 +119,7 @@ for one ID, the engine's refusal passes on with its status (404 unknown, 409 pin
      `edit-ref-boost` (2 for krea2) unless the client sent one. A model without `edit-lora`: 400.
      With `lora` or a `<lora:...>` tag instead of `loras`: 400. This is the engine's grounded krea2
      edit (patches 0028, 0029); krea2-edit is listed.
-   - `mode = "enhance"`, on a model with `enhance = true` (kroma, kroma-031; any other: 400):
+   - `mode = "enhance"`, on a model with `enhance: true` (kroma, kroma-031; any other: 400):
      removed; the request goes to `/v1/images/edits` (one picture) with `strength` 0.25 (radium's
      Kroma enhancement denoise) and `num_inference_steps` four times the request's steps (`steps`,
      else `num_inference_steps`, else the model's `enhance-steps`, 12), because the engine keeps the
@@ -134,15 +143,18 @@ krea2-hq), keeping the route's fields. An HTTP body's `quality` is passed on unc
 
 ## LoRA profiles
 
-`lora.conf` keeps the old format. `[krea2]` names the LoRA files, `[krea2:PROFILE]` lists strengths.
+`loras.yaml` has one entry a model: `loras` names its LoRA files, `profiles` lists each stack's
+strengths (an empty stack is `{}`).
 The engine finds a LoRA by name in its `lora-dir`, as the file's path under that directory without
 `.safetensors`. So the gateway turns
 
-    [krea2]
-    aster = example-style-a.safetensors
-    [krea2:aster]
-    realism = 1.0
-    aster = 0.8
+    krea2:
+      loras:
+        aster: example-style-a.safetensors
+      profiles:
+        aster:
+          realism: 1.0
+          aster: 0.8
 
 and `{"model": "krea2", "lora_profile": "aster"}` into
 
@@ -154,24 +166,24 @@ same way. The rules, as the old engine had them:
 
 - A request naming `loras`, `lora` or a `<lora:...>` prompt tag gets no profile. Naming a profile as
   well is a 400.
-- A request naming neither gets its model's `lora-profile` (gateway.toml), an identity edit its
+- A request naming neither gets its model's `lora-profile` (gateway.yaml), an identity edit its
   `edit-lora-profile`. An empty profile sends no `loras`.
-- A route's `defaults = { lora_profile = ... }` gives way to explicit LoRAs. A `set` profile does not.
-- `lora-section` lets a model use another model's section (krea2-hq uses krea2's).
+- A route's `defaults: {lora_profile: ...}` gives way to explicit LoRAs. A `set` profile does not.
+- `lora-section` lets a model use another model's entry (krea2-hq uses krea2's).
 - `lora-dir` must be the engine's `lora-dir`. Every file must be inside it, and names must pass the
   engine's name check. Limits are the engine's: at most 16 LoRAs, strengths within [-16, 16].
 
 ## /v1/models
 
 The engine's cards, in its order, refreshed on each request while the engine is ready. Before the
-engine has ever answered, the list is the `[models.*]` names of gateway.toml. On each card:
+engine has ever answered, the list is the `models:` names of gateway.yaml. On each card:
 
-- `name`, `description` and `capabilities {in, out}` (plus `architecture`) come from gateway.toml.
+- `name`, `description` and `capabilities {in, out}` (plus `architecture`) come from gateway.yaml.
 - `state` is the engine's (cold, loading, resident, parked, ...).
 - `context_length` is the engine's `max_model_len`. The engine reports it only while the model is
   loaded, so the last value seen is kept in `model-meta-file`.
 - The engine's `root` (a local path) is left out.
-- `listed = false` models are hidden.
+- `listed: false` models are hidden.
 - A raw id a route sends with `set.model` (the Pi adapter, `radiance-swift:example-text-adapter`) is
   listed only as the route's id (example-text-adapter), which is listed while the engine serves both
   its model and that id. A request naming the raw id still passes.

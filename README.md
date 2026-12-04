@@ -8,7 +8,7 @@ Radiance, served: upstream Radiance's engine as it is released, plus the few thi
 | Patches | `patches/` (`series` lists them in order) | what neither a plugin nor the gateway can do; each is tagged *candidate* (offered upstream) or *carry* |
 | Plugins | `plugins/` | kernel library and architectures built out of tree against the engine |
 | Gateway | `gateway/` | keys, route presets, LoRA profiles, MCP, LiteLLM, logs; speaks only the engine's public HTTP API |
-| Configuration | `conf/` | `radiance.yaml` (the engine's), `routes.toml`, LoRA profiles (the gateway's) |
+| Configuration | `conf/` | `radiance.yaml` (the engine's); `gateway.yaml` (settings, models, routes) and `loras.yaml` (LoRA profiles), the gateway's |
 
 Models are outside the repository, in `/path/to/models`.
 

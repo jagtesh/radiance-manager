@@ -1,6 +1,6 @@
-//! /v1/models: the engine's own cards (its GET /v1/models), with what gateway.toml says of each
-//! model, then routes.toml's listed IDs. The engine's list is kept from its last answer, so the
-//! listing answers while the engine starts; before any answer it is gateway.toml's [models.*].
+//! /v1/models: the engine's own cards (its GET /v1/models), with what gateway.yaml says of each
+//! model, then its routes' listed IDs. The engine's list is kept from its last answer, so the
+//! listing answers while the engine starts; before any answer it is gateway.yaml's models:.
 //!
 //! `context_length` is the engine's `max_model_len`, which it reports only for a model that is
 //! loaded; the last one seen is kept (and in model-meta-file across restarts).
@@ -62,7 +62,7 @@ pub async fn refresh(gw: &Gateway) {
     }
 }
 
-/// The engine's model ids as last listed (adapters and aliases included), else gateway.toml's.
+/// The engine's model ids as last listed (adapters and aliases included), else gateway.yaml's.
 pub fn known_models(gw: &Gateway) -> Vec<String> {
     let l = gw.listing.lock().unwrap();
     match &l.cards {
@@ -143,7 +143,7 @@ pub fn cards(gw: &Gateway) -> Vec<Value> {
     out
 }
 
-/// `live`: `known` is the engine's own list (not gateway.toml's, before it answered), so a route's
+/// `live`: `known` is the engine's own list (not gateway.yaml's, before it answered), so a route's
 /// `set.model` must be in it too.
 fn route_card(gw: &Gateway, known: &[String], live: bool, id: &str, t: &Target, ctx: &dyn Fn(&str) -> Option<Value>) -> Option<Value> {
     let cfg = gw.cfg();

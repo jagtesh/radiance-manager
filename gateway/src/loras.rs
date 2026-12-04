@@ -1,66 +1,41 @@
-//! LoRA profiles (conf/lora.conf): named stacks of an image model's LoRAs, expanded by the gateway
-//! into the `loras` field upstream's image routes take (core/server/loras.h).
+//! LoRA profiles (conf/loras.yaml): named stacks of an image model's LoRAs, expanded by the
+//! gateway into the `loras` field upstream's image routes take (core/server/loras.h).
 //!
-//! The file, in the format radiance.conf had (`[section]`, `name = value`, a comment after `#` or
-//! `;` at a line's start or after whitespace):
+//! The file, one entry a model (read strictly, crate::yaml):
 //!
-//!   [MODEL]              the model's LoRAs: NAME = FILE. A file name alone is in lora-dir; a path
-//!   NAME = FILE          with a '/' is relative to this file, and must still be under lora-dir.
-//!
-//!   [MODEL:PROFILE]      a stack: LORA = STRENGTH, each LORA one of [MODEL]'s, strengths nonzero
-//!   LORA = STRENGTH      within [-16, 16], at most 16 a stack (the engine's limits)
+//! ```yaml
+//! krea2:
+//!   loras:                 # the model's LoRAs, NAME: FILE. A file name alone is in lora-dir; a path
+//!     aster: example-style-a.safetensors   # with a '/' is relative to this file, and must still be under lora-dir
+//!   profiles:              # named stacks, LORA: STRENGTH, each LORA one of `loras`, strengths
+//!     aster:                # nonzero within [-16, 16], at most 16 a stack (the engine's limits)
+//!       aster: 0.8
+//!     base: {}             # no LoRA
+//! ```
 //!
 //! The engine opens an adapter by name: NAME.safetensors under its lora-dir (Engine::
 //! resolve_gen_adapter, discovered_path), so the name the gateway sends is the file's path under
-//! lora-dir without `.safetensors`, not the NAME of [MODEL]. The gateway's lora-dir must be the
+//! lora-dir without `.safetensors`, not the NAME of `loras`. The gateway's lora-dir must be the
 //! engine's.
 
+use crate::yaml::{self, Str};
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
 
-#[derive(Debug, Clone)]
-pub struct Line {
-    pub key: String,
-    pub value: String,
-    pub line: usize,
-}
-
-/// Sections in file order, each with its lines. A repeated header appends to its first section.
-pub fn parse_ini(text: &str, path: &str) -> Result<Vec<(String, Vec<Line>)>, String> {
-    let mut out: Vec<(String, Vec<Line>)> = Vec::new();
-    let mut current: Option<String> = None;
-    for (i, raw) in text.lines().enumerate() {
-        let n = i + 1;
-        let b = raw.as_bytes();
-        let cut = (0..b.len()).find(|&k| (b[k] == b'#' || b[k] == b';') && (k == 0 || b[k - 1] == b' ' || b[k - 1] == b'\t'));
-        let s = raw[..cut.unwrap_or(raw.len())].trim();
-        if s.is_empty() {
-            continue;
-        }
-        if s.starts_with('[') {
-            if !s.ends_with(']') {
-                return Err(format!("{path}:{n}: a section header ends with ']'"));
-            }
-            let name = s[1..s.len() - 1].trim().to_string();
-            if !out.iter().any(|(x, _)| *x == name) {
-                out.push((name.clone(), Vec::new()));
-            }
-            current = Some(name);
-            continue;
-        }
-        let (Some(eq), Some(sec)) = (s.find('='), &current) else {
-            return Err(format!("{path}:{n}: expected 'name = value' inside a [section]"));
-        };
-        let entry = out.iter_mut().find(|(x, _)| x == sec).unwrap();
-        entry.1.push(Line { key: s[..eq].trim().to_string(), value: s[eq + 1..].trim().to_string(), line: n });
-    }
-    Ok(out)
+/// One model's entry as loras.yaml writes it.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EntrySpec {
+    #[serde(default)]
+    loras: yaml::Map<Str>,
+    #[serde(default)]
+    profiles: yaml::Map<yaml::Map<f64>>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Lora {
-    /// Its NAME in [MODEL].
+    /// Its NAME in `loras`.
     pub key: String,
     pub file: PathBuf,
     /// What the engine opens it by: its path under lora-dir without `.safetensors`.
@@ -125,61 +100,54 @@ pub fn load(path: &Path, lora_dir: Option<&Path>) -> Result<Catalog, String> {
 
 pub fn load_text(path: &Path, text: &str, lora_dir: Option<&Path>) -> Result<Catalog, String> {
     let ps = path.display().to_string();
-    let secs = parse_ini(text, &ps)?;
+    let file: yaml::Map<EntrySpec> = if text.trim().is_empty() { yaml::Map::default() } else { yaml::parse(&ps, text)? };
     let base = path.parent().unwrap_or(Path::new("."));
     let dir = lora_dir.map(normal);
     let mut sections: BTreeMap<String, Section> = BTreeMap::new();
-    for (name, lines) in &secs {
-        if name.contains(':') {
-            continue;
-        }
-        let sec = sections.entry(name.clone()).or_default();
-        for l in lines {
-            let v = &l.value;
+    for (name, entry) in file.0 {
+        let mut sec = Section::default();
+        for (key, Str(v)) in entry.loras.0 {
+            let at = format!("{ps}: {name}.loras.{key}");
             let Some(stem) = v.strip_suffix(".safetensors") else {
-                return Err(format!("{ps}:{}: [{name}] {} = {v}: the engine reads NAME.safetensors files only", l.line, l.key));
+                return Err(format!("{at}: {v}: the engine reads NAME.safetensors files only"));
             };
             let Some(dir) = &dir else {
-                return Err(format!("{ps}:{}: [{name}] {} needs lora-dir (the engine's) in gateway.toml", l.line, l.key));
+                return Err(format!("{at} needs lora-dir (the engine's) in gateway.yaml"));
             };
             let (file, engine_name) = if v.contains('/') {
-                let file = normal(&if v.starts_with('/') { PathBuf::from(v) } else { base.join(v) });
-                let rel = file.strip_prefix(dir).map_err(|_| {
-                    format!("{ps}:{}: [{name}] {} = {v} is outside lora-dir {}: the engine opens adapters only there", l.line, l.key, dir.display())
-                })?;
+                let file = normal(&if v.starts_with('/') { PathBuf::from(&v) } else { base.join(&v) });
+                let rel = file
+                    .strip_prefix(dir)
+                    .map_err(|_| format!("{at}: {v} is outside lora-dir {}: the engine opens adapters only there", dir.display()))?;
                 let rel = rel.to_string_lossy().to_string();
                 let n = rel.strip_suffix(".safetensors").unwrap_or(&rel).to_string();
                 (file, n)
             } else {
-                (dir.join(v), stem.to_string())
+                (dir.join(&v), stem.to_string())
             };
             if !valid_engine_name(&engine_name) {
-                return Err(format!("{ps}:{}: [{name}] {} = {v}: '{engine_name}' is not a name the engine accepts", l.line, l.key));
+                return Err(format!("{at}: {v}: '{engine_name}' is not a name the engine accepts"));
             }
-            if sec.lora(&l.key).is_some() {
-                return Err(format!("{ps}:{}: [{name}] {} twice", l.line, l.key));
-            }
-            sec.loras.push(Lora { key: l.key.clone(), file, engine_name });
+            sec.loras.push(Lora { key, file, engine_name });
         }
-    }
-    for (name, lines) in &secs {
-        let Some((model, profile)) = name.split_once(':') else { continue };
-        let sec = sections.entry(model.to_string()).or_default();
-        let mut stack = Vec::new();
-        for l in lines {
-            if sec.lora(&l.key).is_none() {
-                return Err(format!("{ps}:{}: [{name}] names {}, which is not one of [{model}]'s LoRAs", l.line, l.key));
+        for (profile, stack) in entry.profiles.0 {
+            let mut out = Vec::new();
+            for (key, w) in stack.0 {
+                let at = format!("{ps}: {name}.profiles.{profile}.{key}");
+                if sec.lora(&key).is_none() {
+                    return Err(format!("{at}: not one of {name}'s LoRAs"));
+                }
+                if !w.is_finite() || w == 0.0 || w.abs() > 16.0 {
+                    return Err(format!("{at}: the strength must be nonzero and within [-16, 16]"));
+                }
+                out.push((key, w));
             }
-            let w: f64 = l.value.parse().map_err(|_| format!("{ps}:{}: [{name}] {} needs a numeric strength", l.line, l.key))?;
-            if !w.is_finite() || w == 0.0 || w.abs() > 16.0 {
-                return Err(format!("{ps}:{}: [{name}] {} strength must be nonzero and within [-16, 16]", l.line, l.key));
+            if out.len() > 16 {
+                return Err(format!("{ps}: {name}.profiles.{profile} has {} LoRAs; the engine takes at most 16 in one request", out.len()));
             }
-            stack.push((l.key.clone(), w));
+            sec.profiles.push((profile, out));
         }
-        if stack.len() > 16 {
-            return Err(format!("{ps}: [{name}] has {} LoRAs; the engine takes at most 16 in one request", stack.len()));
-        }
-        sec.profiles.push((profile.to_string(), stack));
+        sections.insert(name, sec);
     }
     Ok(Catalog { path: path.to_path_buf(), lora_dir: dir, sections })
 }
@@ -242,12 +210,11 @@ pub fn expand_json(obj: &mut Map<String, Value>, cat: Option<&Catalog>, section:
 mod tests {
     use super::*;
 
-    const CONF: &str = "[krea2]\nrealism = example_style_v1.safetensors\nskye = example-style-a.safetensors # trigger rlyskye\n\
-                        sub = sub/deep.safetensors\n\
-                        [krea2:default]\nrealism = 0.9\n[krea2:aster]\nrealism = 1.0\nskye = 0.8\n[krea2:base]\n";
+    const CONF: &str = "krea2:\n  loras:\n    realism: example_style_v1.safetensors\n    aster: example-style-a.safetensors # trigger rlyskye\n\
+                        \x20   sub: sub/deep.safetensors\n  profiles:\n    default: {realism: 0.9}\n    aster:\n      realism: 1.0\n      aster: 0.8\n    base: {}\n";
 
     fn cat() -> Catalog {
-        load_text(Path::new("/srv/conf/lora.conf"), CONF, Some(Path::new("/srv/conf/sub/.."))).unwrap()
+        load_text(Path::new("/srv/conf/loras.yaml"), CONF, Some(Path::new("/srv/conf/sub/.."))).unwrap()
     }
 
     #[test]
@@ -257,7 +224,7 @@ mod tests {
         assert_eq!(s.lora("realism").unwrap().engine_name, "example_style_v1");
         assert_eq!(s.lora("realism").unwrap().file, PathBuf::from("/srv/conf/example_style_v1.safetensors"));
         assert_eq!(s.lora("aster").unwrap().engine_name, "example-style-a");
-        // A path with '/' is relative to lora.conf and named by its place under lora-dir.
+        // A path with '/' is relative to loras.yaml and named by its place under lora-dir.
         assert_eq!(s.lora("sub").unwrap().engine_name, "sub/deep");
         assert_eq!(s.profiles.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(), ["default", "aster", "base"]);
         assert_eq!(c.loras_of("krea2", "aster").unwrap(), json!([{"name": "example_style_v1", "weight": 1.0}, {"name": "example-style-a", "weight": 0.8}]));
@@ -268,18 +235,25 @@ mod tests {
 
     #[test]
     fn loras_file_errors_refuse_the_file() {
-        let bad = |t: &str, dir: Option<&str>| load_text(Path::new("/srv/conf/lora.conf"), t, dir.map(Path::new)).unwrap_err();
+        let bad = |t: &str, dir: Option<&str>| load_text(Path::new("/srv/conf/loras.yaml"), t, dir.map(Path::new)).unwrap_err();
         let d = Some("/srv/loras");
-        assert!(bad("[m]\na = a.safetensors\n", None).contains("needs lora-dir"));
-        assert!(bad("[m]\na = a.ckpt\n", d).contains("NAME.safetensors"));
-        assert!(bad("[m]\na = /elsewhere/a.safetensors\n", d).contains("outside lora-dir"));
-        assert!(bad("[m]\na = ../x/a.safetensors\n", d).contains("outside lora-dir"));
-        assert!(bad("[m]\na = a|b.safetensors\n", d).contains("not a name the engine accepts"));
-        assert!(bad("[m]\na = a.safetensors\n[m:p]\nb = 1\n", d).contains("not one of [m]'s LoRAs"));
-        assert!(bad("[m]\na = a.safetensors\n[m:p]\na = 0\n", d).contains("nonzero"));
-        assert!(bad("[m]\na = a.safetensors\n[m:p]\na = 17\n", d).contains("[-16, 16]"));
-        assert!(bad("[m]\na = a.safetensors\n[m:p]\na = x\n", d).contains("numeric"));
-        assert!(bad("[m]\na = a.safetensors\na = b.safetensors\n", d).contains("twice"));
+        let m = |loras: &str, profiles: &str| format!("m:\n  loras: {{{loras}}}\n  profiles: {{{profiles}}}\n");
+        assert!(bad(&m("a: a.safetensors", ""), None).contains("needs lora-dir"));
+        assert!(bad(&m("a: a.ckpt", ""), d).contains("NAME.safetensors"));
+        assert!(bad(&m("a: /elsewhere/a.safetensors", ""), d).contains("outside lora-dir"));
+        assert!(bad(&m("a: ../x/a.safetensors", ""), d).contains("outside lora-dir"));
+        assert!(bad(&m("a: \"a|b.safetensors\"", ""), d).contains("not a name the engine accepts"));
+        assert!(bad(&m("a: a.safetensors", "p: {b: 1}"), d).contains("m.profiles.p.b: not one of m's LoRAs"));
+        assert!(bad(&m("a: a.safetensors", "p: {a: 0}"), d).contains("nonzero"));
+        assert!(bad(&m("a: a.safetensors", "p: {a: 17}"), d).contains("[-16, 16]"));
+        // YAML's pitfalls: a strength as text, a file name not a string, a key twice, an unknown key.
+        assert!(bad(&m("a: a.safetensors", "p: {a: x}"), d).contains("invalid type"));
+        assert!(bad(&m("a: a.safetensors", "p: {a: \"1\"}"), d).contains("invalid type"));
+        assert!(bad(&m("a: 1.0", ""), d).contains("a string"));
+        let e = bad("m:\n  loras:\n    a: a.safetensors\n    a: b.safetensors\n", d);
+        assert!(e.contains("duplicate key `a`") && e.contains("line"), "{e}");
+        assert!(bad("m:\n  lora: {}\n", d).contains("unknown field `lora`"));
+        assert!(bad("m: {}\nm: {}\n", d).contains("duplicate key `m`"));
     }
 
     #[test]
@@ -306,11 +280,11 @@ mod tests {
         assert!(expand_json(&mut o, None, "krea2", "").unwrap_err().contains("no LoRA profiles are configured"));
     }
 
-    /// conf/lora.conf, as checked in, loads against the machine's LoRA directory when it is there,
+    /// conf/loras.yaml, as checked in, loads against the machine's LoRA directory when it is there,
     /// and every file it names is in it.
     #[test]
-    fn loras_the_checked_in_lora_conf_loads() {
-        let path = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../conf/lora.conf"));
+    fn loras_the_checked_in_loras_yaml_loads() {
+        let path = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../conf/loras.yaml"));
         let dir = Path::new("/path/to/models/loras");
         let c = load(path, Some(dir)).unwrap();
         assert!(c.sections["krea2"].profile("aster").is_some());

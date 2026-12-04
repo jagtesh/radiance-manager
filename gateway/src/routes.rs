@@ -1,53 +1,58 @@
-//! routes.toml: the public IDs besides the engine's own model ids. One table an ID:
+//! gateway.yaml `routes:`: the public IDs besides the engine's own model ids, in file order (the
+//! listing's order). One entry an ID:
 //!
-//! ```toml
-//! [krea2-mid]
-//! model = "krea2"                         # the engine model it goes to
-//! name = "Krea 2 · mid"                   # /v1/models `name` and `description`; listed = false hides it
-//! description = "..."
-//! set = { size = "1536x1536" }            # fields that replace what the client sent (objects whole)
-//! defaults = { lora_profile = "aster" }    # fields set only when the request lacks them
+//! ```yaml
+//! routes:
+//!   krea2-mid:
+//!     model: krea2                         # the engine model it goes to
+//!     name: Krea 2 · mid                   # /v1/models `name` and `description`; listed: false hides it
+//!     description: ...
+//!     set: {size: "1536x1536"}             # fields that replace what the client sent (objects whole)
+//!     defaults: {lora_profile: aster}       # fields set only when the request lacks them
 //!
-//! ["krea2-{profile}"]                     # one ID per LoRA profile of the model
-//! model = "krea2"
-//! for-each = "lora-profile"
-//! skip = ["default", "base", "edit"]
-//! defaults = { lora_profile = "{profile}" }
+//!   "krea2-{profile}":                     # one ID per LoRA profile of the model
+//!     model: krea2
+//!     for-each: lora-profile
+//!     skip: [default, base, edit]
+//!     defaults: {lora_profile: "{profile}"}
 //!
-//! [krea2-dual]
-//! model = "krea2"
-//! refuse = "..."                          # every request answered 501 with this message; never listed
+//!   krea2-dual:
+//!     model: krea2
+//!     refuse: ...                          # every request answered 501 with this message; never listed
 //! ```
 //!
 //! An ID with neither `set` nor `defaults` is an alias: the name only. `{profile}` is replaced in
-//! the ID, `name`, `description` and every string in `set` and `defaults`. The profiles are the
-//! `[SECTION:PROFILE]` sections of the LoRA profiles file, SECTION the model's (gateway.toml
-//! `lora-section`, else its name). A profile whose LoRA file is missing from lora-dir is left out
-//! with a warning (the engine could not serve it), not an error.
+//! the ID, `name`, `description` and every string in `set` and `defaults`. The profiles are those of
+//! the model's loras.yaml entry (gateway.yaml `lora-section`, else its name). A profile whose LoRA
+//! file is missing from lora-dir is left out with a warning (the engine could not serve it), not an
+//! error.
 
 use crate::config::{Config, Route};
+use crate::yaml::{self, Json};
 use serde_json::{Map, Value};
 use std::collections::HashSet;
-use std::path::Path;
 
-#[derive(serde::Deserialize)]
+/// One route as gateway.yaml writes it.
+#[derive(Debug, Clone, serde::Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "kebab-case")]
-struct Spec {
+pub struct Spec {
+    #[serde(deserialize_with = "yaml::string")]
     model: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "yaml::string")]
     name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "yaml::string")]
     description: String,
     #[serde(default = "yes")]
     listed: bool,
     #[serde(default)]
-    set: toml::Table,
+    set: yaml::Map<Json>,
     #[serde(default)]
-    defaults: toml::Table,
-    for_each: Option<String>,
-    #[serde(default)]
+    defaults: yaml::Map<Json>,
+    #[serde(default, deserialize_with = "yaml::string")]
+    for_each: String,
+    #[serde(default, deserialize_with = "yaml::strings")]
     skip: Vec<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "yaml::string")]
     refuse: String,
 }
 
@@ -55,24 +60,20 @@ fn yes() -> bool {
     true
 }
 
-/// The routes in `path`, in file order (an ID twice is an error), and the warnings.
-pub fn load(cfg: &Config, path: &Path) -> Result<(Vec<(String, Route)>, Vec<String>), String> {
-    let ps = path.display().to_string();
-    let text = std::fs::read_to_string(path).map_err(|e| format!("routes-file {ps}: {e}"))?;
-    let table: toml::Table = toml::from_str(&text).map_err(|e| format!("routes-file {ps}: {}", e.message()))?;
+/// The routes, in file order (an ID twice, also once expanded, is an error), and the warnings.
+pub fn load(cfg: &Config, specs: yaml::Map<Spec>) -> Result<(Vec<(String, Route)>, Vec<String>), String> {
     let (mut out, mut warnings): (Vec<(String, Route)>, Vec<String>) = (Vec::new(), Vec::new());
     let mut ids: HashSet<String> = HashSet::new();
-    for (id, v) in table {
-        let spec: Spec = v.try_into().map_err(|e: toml::de::Error| format!("routes-file {ps}: [{id}]: {}", e.message()))?;
+    for (id, spec) in specs.0 {
         let mut params = Map::new();
-        for (k, v) in &spec.set {
-            params.insert(k.clone(), json(v));
+        for (k, Json(v)) in &spec.set.0 {
+            params.insert(k.clone(), v.clone());
         }
-        for (k, v) in &spec.defaults {
-            if spec.set.contains_key(k) {
-                return Err(format!("routes-file {ps}: [{id}]: {k} is in both set and defaults"));
+        for (k, Json(v)) in &spec.defaults.0 {
+            if spec.set.0.iter().any(|(x, _)| x == k) {
+                return Err(format!("routes.{id}: {k} is in both set and defaults"));
             }
-            params.insert(format!("{k}?"), json(v));
+            params.insert(format!("{k}?"), v.clone());
         }
         let route = Route {
             model: spec.model.clone(),
@@ -84,33 +85,33 @@ pub fn load(cfg: &Config, path: &Path) -> Result<(Vec<(String, Route)>, Vec<Stri
         };
         let mut add = |id: String, route: Route| -> Result<(), String> {
             if !ids.insert(id.clone()) {
-                return Err(format!("routes-file {ps}: {id} is already an ID"));
+                return Err(format!("routes: {id} is already an ID"));
             }
-            check_profile(cfg, &id, &route).map_err(|e| format!("routes-file {ps}: {e}"))?;
+            check_profile(cfg, &id, &route).map_err(|e| format!("routes: {e}"))?;
             out.push((id, route));
             Ok(())
         };
-        match spec.for_each.as_deref() {
-            None => {
+        match spec.for_each.as_str() {
+            "" => {
                 if id.contains("{profile}") {
-                    return Err(format!("routes-file {ps}: [{id}] has {{profile}} but no for-each = \"lora-profile\""));
+                    return Err(format!("routes.{id} has {{profile}} but no for-each: lora-profile"));
                 }
                 add(id, route)?;
             }
-            Some("lora-profile") => {
+            "lora-profile" => {
                 if !id.contains("{profile}") {
-                    return Err(format!("routes-file {ps}: [{id}]: for-each needs {{profile}} in the ID"));
+                    return Err(format!("routes.{id}: for-each needs {{profile}} in the ID"));
                 }
                 let section = cfg.lora_section(&spec.model);
                 let Some(cat) = &cfg.loras else {
-                    return Err(format!("routes-file {ps}: [{id}]: for-each = \"lora-profile\" needs lora-profiles in gateway.toml"));
+                    return Err(format!("routes.{id}: for-each: lora-profile needs lora-profiles in gateway.yaml"));
                 };
                 let Some(sec) = cat.sections.get(section).filter(|s| !s.profiles.is_empty()) else {
-                    return Err(format!("routes-file {ps}: [{id}]: {} has no [{section}:PROFILE] sections", cat.path.display()));
+                    return Err(format!("routes.{id}: {} has no profiles for {section}", cat.path.display()));
                 };
                 for s in &spec.skip {
                     if sec.profile(s).is_none() {
-                        return Err(format!("routes-file {ps}: [{id}]: skip names '{s}', which {} does not have", cat.path.display()));
+                        return Err(format!("routes.{id}: skip names '{s}', which {} does not have", cat.path.display()));
                     }
                 }
                 for (profile, stack) in &sec.profiles {
@@ -121,7 +122,7 @@ pub fn load(cfg: &Config, path: &Path) -> Result<(Vec<(String, Route)>, Vec<Stri
                     let missing = stack.iter().map(|(k, _)| sec.lora(k).unwrap()).find(|l| !l.file.is_file());
                     if let Some(l) = missing {
                         warnings.push(format!(
-                            "routes-file {ps}: {one} left out: profile '{profile}' uses {}, whose file {} is not there",
+                            "routes: {one} left out: profile '{profile}' uses {}, whose file {} is not there",
                             l.key,
                             l.file.display()
                         ));
@@ -130,7 +131,7 @@ pub fn load(cfg: &Config, path: &Path) -> Result<(Vec<(String, Route)>, Vec<Stri
                     add(one, substitute(&route, profile))?;
                 }
             }
-            Some(other) => return Err(format!("routes-file {ps}: [{id}]: for-each = \"{other}\": only \"lora-profile\"")),
+            other => return Err(format!("routes.{id}: for-each: {other}: only lora-profile")),
         }
     }
     Ok((out, warnings))
@@ -141,14 +142,10 @@ fn check_profile(cfg: &Config, id: &str, r: &Route) -> Result<(), String> {
     for k in ["lora_profile", "lora_profile?"] {
         let Some(Value::String(p)) = r.params.get(k) else { continue };
         let section = cfg.lora_section(&r.model);
-        let cat = cfg.loras.as_ref().ok_or_else(|| format!("[{id}] sets lora_profile, but gateway.toml has no lora-profiles"))?;
+        let cat = cfg.loras.as_ref().ok_or_else(|| format!("[{id}] sets lora_profile, but gateway.yaml has no lora-profiles"))?;
         cat.loras_of(section, p).map_err(|e| format!("[{id}]: {e}"))?;
     }
     Ok(())
-}
-
-fn json(v: &toml::Value) -> Value {
-    serde_json::to_value(v).unwrap_or(Value::Null)
 }
 
 fn substitute(r: &Route, profile: &str) -> Route {
@@ -181,45 +178,50 @@ mod tests {
         d
     }
 
-    const BASE: &str = "routes-file = \"routes.toml\"\nlora-profiles = \"lora.conf\"\nlora-dir = \"loras\"\n\
-                        [engine]\nsupervise = false\n";
+    const BASE: &str = "lora-profiles: loras.yaml\nlora-dir: loras\nengine:\n  supervise: false\n";
 
     #[test]
     fn routes_file_order_aliases_presets_and_errors() {
         let d = dir("basic");
-        std::fs::write(d.join("lora.conf"), "[krea2]\na = a.safetensors\n[krea2:aster]\na = 1\n").unwrap();
-        std::fs::write(
-            d.join("routes.toml"),
-            "# comment\n[krea2-aster]\nmodel = \"krea2\"\ndefaults = { lora_profile = \"aster\" }\n\
-             [krea2-mid]\nmodel = \"krea2\"\nname = \"Mid\"\nset = { size = \"1536x1536\" }\n[k2]\nmodel = \"krea2\"\n",
+        std::fs::write(d.join("loras.yaml"), "krea2:\n  loras: {a: a.safetensors}\n  profiles:\n    aster: {a: 1}\n").unwrap();
+        let load = |routes: &str| load_text(&d.join("gateway.yaml"), &format!("{BASE}routes:\n{routes}"));
+        let c = load(
+            "  # comment\n  krea2-aster:\n    model: krea2\n    defaults: {lora_profile: aster}\n\
+             \x20 krea2-mid:\n    model: krea2\n    name: Mid\n    set: {size: \"1536x1536\"}\n  k2:\n    model: krea2\n",
         )
         .unwrap();
-        let c = load_text(&d.join("gateway.toml"), BASE).unwrap();
         let ids: Vec<&str> = c.routes.iter().map(|(id, _)| id.as_str()).collect();
         assert_eq!(ids, ["krea2-aster", "krea2-mid", "k2"]);
         assert_eq!(c.routes[0].1.params, serde_json::json!({"lora_profile?": "aster"}).as_object().unwrap().clone());
         assert_eq!((c.routes[1].1.name.as_str(), c.routes[1].1.params["size"].as_str()), ("Mid", Some("1536x1536")));
         assert!(c.routes[2].1.params.is_empty());
-        let bad = |routes: &str| {
-            std::fs::write(d.join("routes.toml"), routes).unwrap();
-            load_text(&d.join("gateway.toml"), BASE).unwrap_err()
-        };
-        assert!(bad("[x]\nmodel = \"krea2\"\nparams = {}\n").contains("unknown field"));
-        assert!(bad("[x]\nmodel = \"krea2\"\nset = { a = 1 }\ndefaults = { a = 2 }\n").contains("both"));
-        assert!(bad("[\"x-{profile}\"]\nmodel = \"krea2\"\n").contains("for-each"));
-        assert!(bad("[x]\nmodel = \"krea2\"\nfor-each = \"lora-profile\"\n").contains("{profile}"));
-        assert!(bad("[\"x-{profile}\"]\nmodel = \"qwen\"\nfor-each = \"lora-profile\"\n").contains("no [qwen:PROFILE]"));
-        assert!(bad("[x]\nmodel = \"krea2\"\ndefaults = { lora_profile = \"nope\" }\n").contains("unknown LoRA profile: nope"));
+        let bad = |routes: &str| load(routes).unwrap_err();
+        assert!(bad("  x:\n    model: krea2\n    params: {}\n").contains("unknown field `params`"));
+        assert!(bad("  x:\n    model: krea2\n    set: {a: 1}\n    defaults: {a: 2}\n").contains("both"));
+        assert!(bad("  \"x-{profile}\":\n    model: krea2\n").contains("for-each"));
+        assert!(bad("  x:\n    model: krea2\n    for-each: lora-profile\n").contains("{profile}"));
+        assert!(bad("  \"x-{profile}\":\n    model: qwen\n    for-each: lora-profile\n").contains("no profiles for qwen"));
+        assert!(bad("  x:\n    model: krea2\n    defaults: {lora_profile: nope}\n").contains("unknown LoRA profile: nope"));
+        // YAML's pitfalls: an ID twice, a field twice, a key twice inside set, a non-string name.
+        let e = bad("  x:\n    model: krea2\n  y:\n    model: krea2\n  x:\n    model: krea2\n");
+        assert!(e.contains("routes: duplicate key `x`") && e.contains("line"), "{e}");
+        assert!(bad("  x:\n    model: krea2\n    model: qwen\n").contains("duplicate field `model`"));
+        assert!(bad("  x:\n    model: krea2\n    set: {size: a, size: b}\n").contains("duplicate key `size`"));
+        assert!(bad("  x:\n    model: krea2\n    name: 1.0\n").contains("a string"));
+        assert!(bad("  x:\n    model: krea2\n    listed: no\n").contains("expected a boolean"));
+        assert!(bad("  x:\n    name: X\n").contains("missing field `model`"));
+        // An expanded ID colliding with a plain one.
+        std::fs::write(d.join("loras").join("a.safetensors"), "").unwrap();
+        assert!(bad("  k-aster:\n    model: krea2\n  \"k-{profile}\":\n    model: krea2\n    for-each: lora-profile\n").contains("already an ID"));
         // `refuse`: never listed, the message kept.
-        std::fs::write(d.join("routes.toml"), "[old]\nmodel = \"krea2\"\nrefuse = \"gone\"\n").unwrap();
-        let c = load_text(&d.join("gateway.toml"), BASE).unwrap();
+        let c = load("  old:\n    model: krea2\n    refuse: gone\n").unwrap();
         assert_eq!((c.routes[0].1.listed, c.routes[0].1.refuse.as_str()), (false, "gone"));
         std::fs::remove_dir_all(&d).unwrap();
     }
 
-    /// `for-each = "lora-profile"`: one ID per profile, {profile} replaced, `skip` honoured, a
-    /// profile whose LoRA file is missing left out with a warning, and a model reading another's
-    /// sections (`lora-section`).
+    /// `for-each: lora-profile`: one ID per profile, {profile} replaced, `skip` honoured, a profile
+    /// whose LoRA file is missing left out with a warning, and a model reading another's entry
+    /// (`lora-section`).
     #[test]
     fn routes_one_per_lora_profile() {
         let d = dir("prof");
@@ -227,19 +229,15 @@ mod tests {
             std::fs::write(d.join("loras").join(f), "").unwrap();
         }
         std::fs::write(
-            d.join("lora.conf"),
-            "[krea2]\na = a.safetensors\nb = b.safetensors\ngone = missing.safetensors\n\
-             [krea2:zeta]\na = 1\n[krea2:base]\n[krea2:alpha]\nb = 0.5\n[krea2:gone]\ngone = 1\n",
+            d.join("loras.yaml"),
+            "krea2:\n  loras:\n    a: a.safetensors\n    b: b.safetensors\n    gone: missing.safetensors\n\
+             \x20 profiles:\n    zeta: {a: 1}\n    base: {}\n    alpha: {b: 0.5}\n    gone: {gone: 1}\n",
         )
         .unwrap();
-        std::fs::write(
-            d.join("routes.toml"),
-            "[\"k-{profile}\"]\nmodel = \"krea2\"\nfor-each = \"lora-profile\"\nskip = [\"base\"]\n\
-             name = \"K {profile}\"\ndefaults = { lora_profile = \"{profile}\", nested = { tag = \"{profile}!\" } }\n\
-             [\"hq-{profile}\"]\nmodel = \"krea2-hq\"\nfor-each = \"lora-profile\"\nskip = [\"base\", \"gone\", \"alpha\"]\n",
-        )
-        .unwrap();
-        let c = load_text(&d.join("gateway.toml"), &format!("{BASE}[models.krea2-hq]\nlora-section = \"krea2\"\n")).unwrap();
+        let routes = "routes:\n  \"k-{profile}\":\n    model: krea2\n    for-each: lora-profile\n    skip: [base]\n\
+                      \x20   name: \"K {profile}\"\n    defaults: {lora_profile: \"{profile}\", nested: {tag: \"{profile}!\"}}\n\
+                      \x20 \"hq-{profile}\":\n    model: krea2-hq\n    for-each: lora-profile\n    skip: [base, gone, alpha]\n";
+        let c = load_text(&d.join("gateway.yaml"), &format!("{BASE}models:\n  krea2-hq:\n    lora-section: krea2\n{routes}")).unwrap();
         let ids: Vec<&str> = c.routes.iter().map(|(id, _)| id.as_str()).collect();
         assert_eq!(ids, ["k-zeta", "k-alpha", "hq-zeta"]);
         assert_eq!(c.routes[1].1.name, "K alpha");
@@ -247,25 +245,25 @@ mod tests {
         assert_eq!(c.routes[1].1.params["nested?"], serde_json::json!({"tag": "alpha!"}));
         assert_eq!(c.warnings.len(), 1, "{:?}", c.warnings);
         assert!(c.warnings[0].contains("k-gone left out") && c.warnings[0].contains("missing.safetensors"));
-        std::fs::write(d.join("routes.toml"), "[\"k-{profile}\"]\nmodel = \"krea2\"\nfor-each = \"lora-profile\"\nskip = [\"nope\"]\n").unwrap();
-        assert!(load_text(&d.join("gateway.toml"), BASE).unwrap_err().contains("skip names 'nope'"));
+        let r = "routes:\n  \"k-{profile}\":\n    model: krea2\n    for-each: lora-profile\n    skip: [nope]\n";
+        assert!(load_text(&d.join("gateway.yaml"), &format!("{BASE}{r}")).unwrap_err().contains("skip names 'nope'"));
         std::fs::remove_dir_all(&d).unwrap();
     }
 
-    /// conf/routes.toml, as checked in, loads with conf/lora.conf.
+    /// conf/gateway.yaml's routes, as checked in, load with conf/loras.yaml.
     #[test]
-    fn routes_the_checked_in_routes_toml_loads() {
+    fn routes_the_checked_in_routes_load() {
         let conf = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../conf"));
-        let text = "routes-file = \"routes.toml\"\nlora-profiles = \"lora.conf\"\nlora-dir = \"/path/to/models/loras\"\n\
-                    [engine]\nsupervise = false\n[models.krea2-hq]\nlora-section = \"krea2\"\n";
-        let c = load_text(&conf.join("gateway.toml"), text).unwrap();
+        let text = std::fs::read_to_string(conf.join("gateway.yaml")).unwrap();
+        let text = text.replace("keys-file: ../runtime/api-keys", "keys-file: \"\"");
+        let c = load_text(&conf.join("gateway.yaml"), &text).unwrap();
         assert!(c.routes.iter().any(|(id, _)| id == "krea2-mid"));
         assert!(!c.routes.iter().any(|(_, r)| r.model == "radiance-qwen-amd"));
         let route = |id: &str| &c.routes.iter().find(|(x, _)| x == id).unwrap().1;
         // krea2-edit: the identity edit, listed; krea2-dual refused.
         assert_eq!((route("krea2-edit").listed, route("krea2-edit").params["mode"].as_str()), (true, Some("identity_edit")));
         assert!(!route("krea2-dual").listed && route("krea2-dual").refuse.contains("no such sampler"));
-        // Every image route goes to a model gateway.toml or radiance.yaml knows.
+        // Every route goes to a model gateway.yaml or radiance.yaml knows.
         for (id, r) in &c.routes {
             assert!(["krea2", "krea2-hq", "qwen-image", "moss", "kroma", "kroma-031", "radiance-swift", "inkling-2-mini"].contains(&r.model.as_str()), "{id}: {}", r.model);
         }

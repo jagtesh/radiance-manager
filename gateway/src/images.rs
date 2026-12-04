@@ -22,7 +22,7 @@ pub const ENHANCE_STRENGTH: f64 = 0.25;
 /// The engine's most denoising steps a request (num_inference_steps in 1..200).
 const MAX_STEPS: u64 = 200;
 
-/// What gateway.toml says of a model's image modes.
+/// What gateway.yaml says of a model's image modes.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Modes {
     /// `edit-lora`: the identity edit's LoRA (engine name, strength); None: no identity edit.
@@ -98,7 +98,7 @@ fn neutral(key: &str, v: &Value) -> bool {
 
 /// The plan for an image request. `field` reads a request field (a form field as JSON where it
 /// parses as JSON), `has_pictures` says whether the request carries any, `modes` is what
-/// gateway.toml says of the model.
+/// gateway.yaml says of the model.
 pub fn plan(field: &dyn Fn(&str) -> Option<Value>, has_pictures: bool, model: &str, modes: &Modes) -> Result<Plan, Refusal> {
     let mut p = Plan::default();
     for (key, why) in UNSERVED {
@@ -122,7 +122,7 @@ pub fn plan(field: &dyn Fn(&str) -> Option<Value>, has_pictures: bool, model: &s
         Value::String(m) if m == "identity_edit" => {
             let Some(lora) = modes.edit_lora.clone() else {
                 return Err(bad(format!(
-                    "mode \"identity_edit\": model '{model}' has no identity edit here (gateway.toml [models.{model}] edit-lora)"
+                    "mode \"identity_edit\": model '{model}' has no identity edit here (gateway.yaml models.{model}.edit-lora)"
                 )));
             };
             if field("lora").is_some() || field("prompt").and_then(|v| v.as_str().map(|s| s.contains("<lora:"))).unwrap_or(false) {
@@ -154,7 +154,7 @@ pub fn plan(field: &dyn Fn(&str) -> Option<Value>, has_pictures: bool, model: &s
 /// was. With the client's `strength`, its steps are left alone.
 fn enhance(field: &dyn Fn(&str) -> Option<Value>, p: &mut Plan, model: &str, modes: &Modes) -> Result<(), Refusal> {
     if !modes.enhance {
-        return Err(bad(format!("mode \"enhance\": model '{model}' does not serve it (gateway.toml [models.{model}] enhance)")));
+        return Err(bad(format!("mode \"enhance\": model '{model}' does not serve it (gateway.yaml models.{model}.enhance)")));
     }
     p.path = Some(EDITS);
     if field("strength").is_some_and(|v| !v.is_null()) {

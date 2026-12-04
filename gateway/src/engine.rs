@@ -587,7 +587,7 @@ impl Engine {
     }
 }
 
-/// The engine's API key, from the environment variable gateway.toml names.
+/// The engine's API key, from the environment variable gateway.yaml names.
 pub fn api_key(gw: &Gateway) -> Option<String> {
     let env = gw.cfg().engine.api_key_env.clone();
     if env.is_empty() {

@@ -9,7 +9,7 @@ use std::path::PathBuf;
 fn usage() -> ! {
     eprintln!(
         "usage: radman-gateway [--config PATH] [--check] [--print-config] [--version]\n\
-         \n  --config PATH     gateway.toml (default: conf/gateway.toml of the tree this executable was built in)\n  \
+         \n  --config PATH     gateway.yaml (default: conf/gateway.yaml of the tree this executable was built in)\n  \
          --check           load the settings and the files they name, print the warnings, exit\n  \
          --print-config    the settings as resolved (keys counted, never shown)\n"
     );
@@ -32,7 +32,7 @@ fn main() {
             _ => usage(),
         }
     }
-    let path = conf.unwrap_or_else(|| PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../conf/gateway.toml")));
+    let path = conf.unwrap_or_else(|| PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../conf/gateway.yaml")));
     let path = std::fs::canonicalize(&path).unwrap_or(path);
     let cfg = match config::load(&path) {
         Ok(c) => c,

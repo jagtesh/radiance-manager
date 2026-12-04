@@ -104,32 +104,36 @@ fn engine_models() -> Value {
     ])
 }
 
-const ROUTES: &str = "[\"krea2-{profile}\"]\nmodel = \"krea2\"\nfor-each = \"lora-profile\"\nskip = [\"default\", \"base\", \"edit\"]\n\
-                      name = \"Krea 2 · {profile}\"\ndefaults = { lora_profile = \"{profile}\" }\n\
-                      [krea2-edit]\nmodel = \"krea2\"\nset = { mode = \"identity_edit\" }\n\
-                      [krea2-dual]\nmodel = \"krea2\"\nrefuse = \"no dual sampler here\"\n\
-                      [kroma-mid]\nmodel = \"kroma\"\nset = { size = \"1536x1536\" }\n\
-                      [qwen-image-mid]\nmodel = \"qwen-image\"\nset = { size = \"1024x1024\" }\n\
-                      [swift-fixed]\nmodel = \"swift\"\nset = { temperature = 0.7, chat_template_kwargs = { enable_thinking = false } }\n\
-                      [text-adapter]\nmodel = \"swift\"\nset = { model = \"swift:pi\" }\n\
-                      [qwen-edit]\nmodel = \"qwen-image\"\n\
-                      [ghost-alias]\nmodel = \"ghost\"\n";
+const ROUTES: &str = "  \"krea2-{profile}\":\n    model: krea2\n    for-each: lora-profile\n    skip: [default, base, edit]\n\
+                      \x20   name: \"Krea 2 · {profile}\"\n    defaults: {lora_profile: \"{profile}\"}\n\
+                      \x20 krea2-edit:\n    model: krea2\n    set: {mode: identity_edit}\n\
+                      \x20 krea2-dual:\n    model: krea2\n    refuse: no dual sampler here\n\
+                      \x20 kroma-mid:\n    model: kroma\n    set: {size: \"1536x1536\"}\n\
+                      \x20 qwen-image-mid:\n    model: qwen-image\n    set: {size: \"1024x1024\"}\n\
+                      \x20 swift-fixed:\n    model: swift\n    set: {temperature: 0.7, chat_template_kwargs: {enable_thinking: false}}\n\
+                      \x20 text-adapter:\n    model: swift\n    set: {model: \"swift:pi\"}\n\
+                      \x20 qwen-edit:\n    model: qwen-image\n\
+                      \x20 ghost-alias:\n    model: ghost\n";
 
-const LORAS: &str = "[krea2]\nrealism = example_style_v1.safetensors\nskye = example-style-a.safetensors\nedit = example_edit_v2.safetensors\n\
-                     [krea2:default]\nrealism = 0.9\n[krea2:aster]\nrealism = 1.0\nskye = 0.8\n[krea2:base]\n[krea2:edit]\nrealism = 0.8\nedit = 1\n";
+const LORAS: &str = "krea2:\n  loras:\n    realism: example_style_v1.safetensors\n    aster: example-style-a.safetensors\n\
+                     \x20   edit: example_edit_v2.safetensors\n\
+                     \x20 profiles:\n    default: {realism: 0.9}\n    aster: {realism: 1.0, aster: 0.8}\n    base: {}\n    edit: {realism: 0.8, edit: 1}\n";
 
-const MODELS: &str = "[models.swift]\ndisplay-name = \"Swift\"\ncapabilities-in = [\"text\", \"image\"]\ncapabilities-out = [\"text\"]\nsupports-function-calling = true\n\
-                      [models.krea2]\ncapabilities-in = [\"text\", \"image\"]\ncapabilities-out = [\"image\"]\nhigh-quality = \"krea2-hq\"\nlora-profile = \"default\"\n\
-                      edit-lora = \"edit\"\nedit-lora-profile = \"edit\"\nedit-ref-boost = 2\n\
-                      [models.krea2-hq]\nlisted = false\nlora-section = \"krea2\"\nlora-profile = \"default\"\nedit-lora = \"edit:1\"\nedit-lora-profile = \"edit\"\n\
-                      [models.kroma]\ncapabilities-in = [\"text\"]\ncapabilities-out = [\"image\"]\n\
-                      [models.kroma-031]\ncapabilities-in = [\"text\"]\ncapabilities-out = [\"image\"]\nenhance = true\nenhance-steps = 12\n\
-                      [models.moss]\ncapabilities-in = [\"text\"]\ncapabilities-out = [\"image\"]\n\
-                      [models.pinned]\nlisted = false\n\
-                      [models.qwen-image]\ncapabilities-in = [\"text\", \"image\"]\ncapabilities-out = [\"image\"]\ndescription = \"Qwen\"\n\
-                      [models.hidden]\nlisted = false\n";
+const MODELS: &str = "models:\n\
+                      \x20 swift:\n    display-name: Swift\n    capabilities-in: [text, image]\n    capabilities-out: [text]\n    supports-function-calling: true\n\
+                      \x20 krea2:\n    capabilities-in: [text, image]\n    capabilities-out: [image]\n    high-quality: krea2-hq\n    lora-profile: default\n\
+                      \x20   edit-lora: edit\n    edit-lora-profile: edit\n    edit-ref-boost: 2\n\
+                      \x20 krea2-hq:\n    listed: false\n    lora-section: krea2\n    lora-profile: default\n    edit-lora: \"edit:1\"\n    edit-lora-profile: edit\n\
+                      \x20 kroma:\n    capabilities-in: [text]\n    capabilities-out: [image]\n\
+                      \x20 kroma-031:\n    capabilities-in: [text]\n    capabilities-out: [image]\n    enhance: true\n    enhance-steps: 12\n\
+                      \x20 moss:\n    capabilities-in: [text]\n    capabilities-out: [image]\n\
+                      \x20 pinned:\n    listed: false\n\
+                      \x20 qwen-image:\n    capabilities-in: [text, image]\n    capabilities-out: [image]\n    description: Qwen\n\
+                      \x20 hidden:\n    listed: false\n";
 
-/// A gateway's directory: gateway.toml, keys, routes, LoRA profiles and the fake engine's file.
+/// A gateway's directory: gateway.yaml (its routes `routes`, ROUTES unless changed), keys, LoRA
+/// profiles and the fake engine's file. `extra` and `engine_section` are YAML lines, the latter
+/// without their indentation.
 struct Setup {
     dir: PathBuf,
     port: u16,
@@ -137,6 +141,7 @@ struct Setup {
     engine: Value,
     extra: String,
     engine_section: String,
+    routes: String,
 }
 
 impl Setup {
@@ -149,8 +154,7 @@ impl Setup {
             std::fs::write(dir.join("loras").join(format!("{f}.safetensors")), "x").unwrap();
         }
         std::fs::write(dir.join("keys"), format!("{KEY}\n")).unwrap();
-        std::fs::write(dir.join("routes.toml"), ROUTES).unwrap();
-        std::fs::write(dir.join("lora.conf"), LORAS).unwrap();
+        std::fs::write(dir.join("loras.yaml"), LORAS).unwrap();
         Setup {
             dir,
             port,
@@ -158,6 +162,7 @@ impl Setup {
             engine: json!({"models": engine_models()}),
             extra: String::new(),
             engine_section: String::new(),
+            routes: ROUTES.into(),
         }
     }
 
@@ -165,18 +170,19 @@ impl Setup {
         let mut e = self.engine.clone();
         e["port"] = json!(self.engine_port);
         std::fs::write(self.dir.join("engine.json"), e.to_string()).unwrap();
+        let es: String = self.engine_section.lines().map(|l| format!("  {l}\n")).collect();
         let conf = format!(
-            "listen = \"127.0.0.1:{port}\"\nkeys-file = \"keys\"\nroutes-file = \"routes.toml\"\nlora-profiles = \"lora.conf\"\n\
-             lora-dir = \"loras\"\n{extra}\n[engine]\nbinary = \"{fake}\"\nconfig = \"engine.json\"\nurl = \"http://127.0.0.1:{ep}\"\n\
-             health-poll-ms = 50\nstop-timeout-s = 5\nrestart-backoff-s = 1\n{es}\n[mcp]\nstore = \"mcp\"\npublic-url = \"http://localhost:8000\"\n\
-             default-image = \"krea2\"\ndefault-edit = \"krea2\"\n{MODELS}",
+            "listen: \"127.0.0.1:{port}\"\nkeys-file: keys\nlora-profiles: loras.yaml\n\
+             lora-dir: loras\n{extra}\nengine:\n  binary: {fake}\n  config: engine.json\n  url: \"http://127.0.0.1:{ep}\"\n\
+             \x20 health-poll-ms: 50\n  stop-timeout-s: 5\n  restart-backoff-s: 1\n{es}mcp:\n  store: mcp\n  public-url: \"http://localhost:8000\"\n\
+             \x20 default-image: krea2\n  default-edit: krea2\n{MODELS}routes:\n{routes}",
             port = self.port,
             ep = self.engine_port,
             extra = self.extra,
-            es = self.engine_section,
+            routes = self.routes,
             fake = env!("CARGO_BIN_EXE_radman-fake-engine"),
         );
-        std::fs::write(self.dir.join("gateway.toml"), conf).unwrap();
+        std::fs::write(self.dir.join("gateway.yaml"), conf).unwrap();
     }
 
     fn start(&self) -> Gw {
@@ -184,7 +190,7 @@ impl Setup {
         let log = self.dir.join(format!("gateway-{}.log", tag()));
         let child = Command::new(env!("CARGO_BIN_EXE_radman-gateway"))
             .arg("--config")
-            .arg(self.dir.join("gateway.toml"))
+            .arg(self.dir.join("gateway.yaml"))
             .stdout(Stdio::from(std::fs::File::create(&log).unwrap()))
             .stderr(Stdio::from(std::fs::File::create(log.with_extension("err")).unwrap()))
             .spawn()
@@ -320,13 +326,13 @@ fn auth_models_aliases_presets_and_health() {
     assert_eq!((r.status, r.json()["received"]["model"].as_str()), (200, Some("nope")));
 }
 
-/// The listing answers before the engine ever did (gateway.toml's models), and context_length,
+/// The listing answers before the engine ever did (gateway.yaml's models), and context_length,
 /// which the engine reports only for a loaded model, is kept from its last report, in
 /// model-meta-file across gateway restarts.
 #[test]
 fn context_length_is_the_engines_and_survives_a_restart() {
     let mut s = Setup::new("ctx");
-    s.extra = "model-meta-file = \"meta.json\"\n".into();
+    s.extra = "model-meta-file: meta.json\n".into();
     {
         let g = s.start();
         g.ready();
@@ -481,7 +487,7 @@ fn multipart_edit_passes_the_image_through_byte_for_byte_and_the_body_cap_holds(
     let sum = img.iter().fold(0xcbf29ce484222325u64, |h, x| (h ^ *x as u64).wrapping_mul(0x100000001b3));
     assert_eq!(v["files"][0]["sum"], sum.to_string());
     drop(g);
-    s.extra = "max-body-mib = 1\n".into();
+    s.extra = "max-body-mib: 1\n".into();
     let g = s.start();
     assert_eq!(g.req("POST", "/v1/images/edits", &[("Authorization", &auth()), ("Content-Type", &ct)], &body).status, 413);
 }
@@ -553,7 +559,7 @@ fn requests_hold_while_the_engine_starts_and_time_out_with_503() {
 
     // A start that outlasts hold-timeout-s: 503 with Retry-After, not a hang.
     s.engine["start_ms"] = json!(60000);
-    s.extra = "hold-timeout-s = 2\nretry-after-s = 7\n".into();
+    s.extra = "hold-timeout-s: 2\nretry-after-s: 7\n".into();
     let g = s.start();
     let t0 = Instant::now();
     let r = g.post("/v1/chat/completions", json!({"model": "swift"}));
@@ -579,7 +585,7 @@ fn a_crashed_engine_is_restarted_and_a_failing_one_is_reported() {
     drop(g);
 
     s.engine["fail_start"] = json!("startup failed on purpose");
-    s.extra = "hold-timeout-s = 1\n".into();
+    s.extra = "hold-timeout-s: 1\n".into();
     let g = s.start();
     g.wait_for("a failed start", |g| !g.engine()["last_failure"].is_null());
     let r = g.post("/v1/chat/completions", json!({"model": "swift"}));
@@ -587,13 +593,13 @@ fn a_crashed_engine_is_restarted_and_a_failing_one_is_reported() {
     assert!(r.text().contains("startup failed on purpose"), "{}", r.text());
 }
 
-/// The engine is the binary gateway.toml names, run directly with --config and RADIANCE_HOME;
+/// The engine is the binary gateway.yaml names, run directly with --config and RADIANCE_HOME;
 /// it is stopped with the gateway; POST /manager/stop holds it down until /manager/start, and
 /// /manager/restart starts a new one.
 #[test]
 fn the_engine_is_the_named_binary_and_follows_the_gateways_control() {
     let mut s = Setup::new("supervise");
-    s.engine_section = "radiance-home = \"home\"\n".into();
+    s.engine_section = "radiance-home: home\n".into();
     let mut g = s.start();
     g.ready();
     let st = g.fake();
@@ -738,12 +744,12 @@ fn litellm_mcp_rest_discovers_and_calls_the_native_tools() {
     std::fs::write(s.dir.join("extra-mcp"), "").unwrap();
     let conf_off = |s: &Setup| {
         s.write();
-        let t = std::fs::read_to_string(s.dir.join("gateway.toml")).unwrap().replace("[mcp]\n", "[mcp]\nenabled = false\n");
-        std::fs::write(s.dir.join("gateway.toml"), t).unwrap();
+        let t = std::fs::read_to_string(s.dir.join("gateway.yaml")).unwrap().replace("mcp:\n", "mcp:\n  enabled: false\n");
+        std::fs::write(s.dir.join("gateway.yaml"), t).unwrap();
     };
     conf_off(&s);
     let log = s.dir.join("off.log");
-    let child = Command::new(env!("CARGO_BIN_EXE_radman-gateway")).arg("--config").arg(s.dir.join("gateway.toml"))
+    let child = Command::new(env!("CARGO_BIN_EXE_radman-gateway")).arg("--config").arg(s.dir.join("gateway.yaml"))
         .stdout(Stdio::from(std::fs::File::create(&log).unwrap())).stderr(Stdio::null()).spawn().unwrap();
     let g = Gw { child: Some(child), port: s.port, log };
     g.wait_for("listening", |g| g.logs().contains("listening on"));
@@ -755,12 +761,10 @@ fn litellm_mcp_rest_discovers_and_calls_the_native_tools() {
 /// a reload changes the next tools/list.
 #[test]
 fn mcp_upload_generation_edit_and_presets_use_the_normal_dispatch() {
-    let s = Setup::new("mcpjobs");
-    std::fs::write(
-        s.dir.join("routes.toml"),
-        format!("{ROUTES}[render]\nmodel = \"krea2\"\nset = {{ fake_mcp_image = true }}\n[revise]\nmodel = \"krea2\"\nset = {{ fake_mcp_image = true, mode = \"identity_edit\" }}\n"),
-    )
-    .unwrap();
+    let mut s = Setup::new("mcpjobs");
+    s.routes = format!(
+        "{ROUTES}  render:\n    model: krea2\n    set: {{fake_mcp_image: true}}\n  revise:\n    model: krea2\n    set: {{fake_mcp_image: true, mode: identity_edit}}\n"
+    );
     let g = s.start();
     g.ready();
     let generated = g.mcp(json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
@@ -786,16 +790,17 @@ fn mcp_upload_generation_edit_and_presets_use_the_normal_dispatch() {
     assert!(result["result"]["request"].get("mode").is_none(), "{result}");
     assert_eq!(result["result"]["request"]["loras"][0], json!({"name": "example_edit_v2", "weight": 1.0}));
     assert_eq!(result["result"]["request"]["images"].as_array().unwrap().len(), 2);
-    // Reload: the routes file re-read, the engine told to re-read its own (SIGHUP).
-    let text = std::fs::read_to_string(s.dir.join("routes.toml")).unwrap().replace("[qwen-edit]", "[renamed-edit]");
-    std::fs::write(s.dir.join("routes.toml"), text).unwrap();
+    // Reload: gateway.yaml (its routes) re-read, the engine told to re-read its own (SIGHUP).
+    s.routes = s.routes.replace("  qwen-edit:", "  renamed-edit:");
+    s.write();
     let r = g.control("/manager/reload");
     assert_eq!(r.status, 200, "{}", r.text());
     let tools = g.mcp(json!({"jsonrpc": "2.0", "id": 4, "method": "tools/list"})).json().to_string();
     assert!(tools.contains("renamed-edit") && !tools.contains("qwen-edit"));
     g.wait_for("the engine's SIGHUP", |g| g.fake()["hups"] == 1);
     // A reload that does not load is refused whole.
-    std::fs::write(s.dir.join("routes.toml"), "[x]\nmodel = 3\n").unwrap();
+    s.routes = "  x:\n    model: 3\n".into();
+    s.write();
     assert_eq!(g.control("/manager/reload").status, 422);
     assert!(g.card("renamed-edit").is_some());
 }
@@ -833,12 +838,12 @@ fn logs_carry_the_engine_prefix_and_stream() {
 fn an_engine_run_by_someone_else_is_followed_and_keyed() {
     let mut s = Setup::new("unsup");
     s.engine["api_key"] = json!("engine-secret");
-    s.engine_section = "supervise = false\napi-key-env = \"GW_TEST_ENGINE_KEY\"\n".into();
+    s.engine_section = "supervise: false\napi-key-env: GW_TEST_ENGINE_KEY\n".into();
     s.write();
     let log = s.dir.join("g.log");
     let child = Command::new(env!("CARGO_BIN_EXE_radman-gateway"))
         .arg("--config")
-        .arg(s.dir.join("gateway.toml"))
+        .arg(s.dir.join("gateway.yaml"))
         .env("GW_TEST_ENGINE_KEY", "engine-secret")
         .stdout(Stdio::from(std::fs::File::create(&log).unwrap()))
         .stderr(Stdio::from(std::fs::File::create(log.with_extension("err")).unwrap()))
@@ -867,15 +872,31 @@ fn an_engine_run_by_someone_else_is_followed_and_keyed() {
 fn check_and_print_config() {
     let s = Setup::new("check");
     s.write();
-    let run = |args: &[&str]| Command::new(env!("CARGO_BIN_EXE_radman-gateway")).arg("--config").arg(s.dir.join("gateway.toml")).args(args).output().unwrap();
+    let run = |args: &[&str]| Command::new(env!("CARGO_BIN_EXE_radman-gateway")).arg("--config").arg(s.dir.join("gateway.yaml")).args(args).output().unwrap();
     let ok = run(&["--check"]);
     assert!(ok.status.success(), "{}{}", String::from_utf8_lossy(&ok.stdout), String::from_utf8_lossy(&ok.stderr));
     let p = String::from_utf8_lossy(&run(&["--print-config"]).stdout).to_string();
     assert!(p.contains("(1 keys)") && !p.contains(KEY) && p.contains("route krea2-aster"), "{p}");
-    let t = std::fs::read_to_string(s.dir.join("gateway.toml")).unwrap().replace("hold-timeout-s", "hold-timeout") + "max-in-flite = 3\n";
-    std::fs::write(s.dir.join("gateway.toml"), t).unwrap();
+    // Each refused with the file, the place and the line, and a non-zero exit.
+    let good = std::fs::read_to_string(s.dir.join("gateway.yaml")).unwrap();
+    let refused = |text: String, want: &str| {
+        std::fs::write(s.dir.join("gateway.yaml"), text).unwrap();
+        let r = run(&["--check"]);
+        let err = String::from_utf8_lossy(&r.stderr).to_string();
+        assert!(!r.status.success(), "{want}: {err}");
+        assert!(err.contains("gateway.yaml: ") && err.contains(want) && err.contains("line"), "{want}: {err}");
+    };
+    refused(good.clone() + "max-in-flite: 3\n", "unknown field `max-in-flite`");
+    refused(good.clone() + "  qwen-edit:\n    model: qwen-image\n", "duplicate key `qwen-edit`");
+    refused(good.replace("lora-dir: loras", "lora-dir: loras\nretry-after-s: \"5\""), "retry-after-s: invalid type");
+    refused(good.replace("default-image: krea2", "default-image: 1.0"), "a string");
+    refused(good.replace("health-poll-ms: 50", "health-poll-ms: 50\n  health-poll-ms: 60"), "duplicate field `health-poll-ms`");
+    // A bad loras.yaml: refused too, naming loras.yaml.
+    std::fs::write(s.dir.join("gateway.yaml"), &good).unwrap();
+    std::fs::write(s.dir.join("loras.yaml"), format!("{LORAS}krea2: {{}}\n")).unwrap();
     let r = run(&["--check"]);
-    assert!(!r.status.success());
+    let err = String::from_utf8_lossy(&r.stderr).to_string();
+    assert!(!r.status.success() && err.contains("loras.yaml: duplicate key `krea2`") && err.contains("line"), "{err}");
 }
 
 /// Radium's image fields: `mode` translated (generate, identity_edit) or refused (enhance, 501);

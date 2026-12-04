@@ -619,12 +619,12 @@ fn with_path(pq: &str, path: &str) -> String {
     }
 }
 
-/// A route of routes.toml with `refuse`: answered here, never passed on.
+/// A route of gateway.yaml with `refuse`: answered here, never passed on.
 fn refused_route(id: &str, t: &routing::Target) -> Option<Resp> {
     (!t.refuse.is_empty()).then(|| error(StatusCode::NOT_IMPLEMENTED, "not_implemented", &format!("{id}: {}", t.refuse)))
 }
 
-/// A route, or a model gateway.toml names, whose model the engine does not list: "not served yet"
+/// A route, or a model gateway.yaml names, whose model the engine does not list: "not served yet"
 /// (404) instead of the engine's own refusal or a proxy failure. Decided only once the engine has
 /// listed its models; the list is read again before refusing, so a model just added counts. Any
 /// other ID is the engine's to judge.

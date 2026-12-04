@@ -13,3 +13,4 @@ pub mod metrics;
 pub mod routes;
 pub mod routing;
 pub mod server;
+pub mod yaml;
