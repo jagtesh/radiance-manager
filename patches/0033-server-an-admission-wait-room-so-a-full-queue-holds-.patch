@@ -1,0 +1,516 @@
+From 433c4a232e17a0cba57a9e971952868fa34295c9 Mon Sep 17 00:00:00 2001
+From: Jagtesh Chadha <27375+jagtesh@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 00:42:22 +0000
+Subject: [PATCH 33/33] server: an admission wait room, so a full queue holds
+ requests in order instead of 429
+
+--admission-policy reject|wait (alias fair; YAML key admission-policy;
+default reject) and --max-waiting-requests N (default 32). Past
+--max-queued-requests, reject answers 429 at once, as before. wait holds
+up to N more requests, strictly in arrival order (a later request never
+overtakes an earlier one, and a request needing n places waits for n),
+until places free; only past the waiters is the answer 429 with
+Retry-After. A waiter whose client hangs up leaves the line (499) without
+holding up the ones behind it; stopping the server releases every waiter
+at once.
+
+The fleet in front of the engines holds a request only while its model
+is not open (loading, parked, closing); once it is open the request goes
+to the model's server, and `max-in-flight` caps the sequences the
+scheduler runs, not admission. So a burst over a model's queue was a
+429 with no place for it to wait. Agent clients that fan out (several
+subagents at once) retry 429s with backoff and lose their turn order;
+waiting keeps it.
+
+Each waiter holds an HTTP worker, so the worker cap (one model's server,
+or the fleet's front over all models) grows by the waiters allowed.
+/load reports admission_waiting and max_waiting under wait; /server_info
+reports admission_policy and max_waiting.
+
+Radman: candidate
+---
+ core/config.cpp        |  15 +++++
+ core/engine.cpp        |   1 +
+ core/fleet/fleet.cpp   |   3 +-
+ core/rad_core.h        |   5 ++
+ core/server/admin.cpp  |   6 ++
+ core/server/server.cpp |  72 +++++++++++++++++++--
+ core/server/server.h   |  19 +++++-
+ tests/config_test.cpp  |  16 +++++
+ tests/server_test.cpp  | 139 +++++++++++++++++++++++++++++++++++++++++
+ 9 files changed, 269 insertions(+), 7 deletions(-)
+
+diff --git a/core/config.cpp b/core/config.cpp
+index 5b76bab8..d8181a36 100644
+--- a/core/config.cpp
++++ b/core/config.cpp
+@@ -441,6 +441,12 @@ static const Flag g_flags[] = {
+     "                                    --max-num-seqs)" },
+     { "--max-queued-requests", "N",     "requests admitted and unfinished at once, past which the answer is 429\n"
+     "                                    (default 8 x --max-num-seqs)" },
++    { "--admission-policy",   "MODE",   "reject (default) | wait (alias fair) -- a request past\n"
++    "                                    --max-queued-requests: reject answers 429 at once; wait holds it\n"
++    "                                    until a place frees, in arrival order (a later request never\n"
++    "                                    overtakes an earlier one), up to --max-waiting-requests" },
++    { "--max-waiting-requests", "N",    "requests that may wait for an admission place under --admission-policy\n"
++    "                                    wait; past them the answer is 429 with Retry-After (default 32)" },
+     { "--max-stop-strings",   "N",      "stop strings one request may send (default 64)" },
+     { "--max-stop-bytes",     "N",      "bytes in one stop string (default 4096)" },
+     { "--chat-template-kwargs", "JSON", "variables handed to the chat template on every chat request: a JSON object,\n"
+@@ -1428,6 +1434,13 @@ int config_parse(int argc, char** argv, Config* c) {
+         else if (S("--max-tokens-cap"))        { if (!num(0, INT32_MAX, &c->max_tokens_cap)) return RAD_E_INVAL; }
+         else if (S("--max-n"))                 { if (!num(1, INT32_MAX, &c->max_n)) return RAD_E_INVAL; }
+         else if (S("--max-queued-requests"))   { if (!num(1, INT32_MAX, &c->max_queued_requests)) return RAD_E_INVAL; }
++        else if (S("--admission-policy")) {
++            if (!(v = need(i))) return RAD_E_INVAL;
++            if      (!std::strcmp(v, "reject"))                            c->admission_wait = false;
++            else if (!std::strcmp(v, "wait") || !std::strcmp(v, "fair")) c->admission_wait = true;
++            else { RAD_ERR("--admission-policy takes reject or wait (alias fair), not '%s'", v); return RAD_E_INVAL; }
++        }
++        else if (S("--max-waiting-requests"))  { if (!num(0, 4096, &c->max_waiting_requests)) return RAD_E_INVAL; }
+         else if (S("--max-stop-strings"))      { if (!num(1, INT32_MAX, &c->max_stop_strings)) return RAD_E_INVAL; }
+         else if (S("--max-stop-bytes"))        { if (!num(1, INT32_MAX, &c->max_stop_bytes)) return RAD_E_INVAL; }
+         else if (S("--chat-template-kwargs"))  { if (!(v = need(i)) ||
+@@ -2077,6 +2090,8 @@ const ShowRow kShow[] = {
+     { "--max-queued-requests", [](const Config& c) {
+           return c.max_queued_requests > 0 ? num(c.max_queued_requests)
+                                            : std::string("auto (8 x --max-num-seqs)"); } },
++    { "--admission-policy",   [](const Config& c) { return std::string(c.admission_wait ? "wait" : "reject"); } },
++    { "--max-waiting-requests", [](const Config& c) { return num(c.max_waiting_requests); } },
+     { "--max-stop-strings",   [](const Config& c) { return num(c.max_stop_strings); } },
+     { "--max-stop-bytes",     [](const Config& c) { return num(c.max_stop_bytes); } },
+     { "--chat-template-kwargs", [](const Config& c) { return joined(c.chat_template_kwargs, "="); } },
+diff --git a/core/engine.cpp b/core/engine.cpp
+index 7699cbed..543ba4f3 100644
+--- a/core/engine.cpp
++++ b/core/engine.cpp
+@@ -4075,6 +4075,7 @@ int Engine::run_server() {
+     }
+     o.max_tokens_cap  = cfg_.max_tokens_cap;
+     o.queue_depth     = cfg_.max_queued_requests;      /* 0: the server's 8 x max_seqs */
++    o.max_waiting     = cfg_.admission_wait ? cfg_.max_waiting_requests : 0;
+     o.max_stops       = cfg_.max_stop_strings;
+     o.max_stop_bytes  = cfg_.max_stop_bytes;
+     o.default_template_kwargs = cfg_.chat_template_kwargs;
+diff --git a/core/fleet/fleet.cpp b/core/fleet/fleet.cpp
+index d411426c..1fa843f5 100644
+--- a/core/fleet/fleet.cpp
++++ b/core/fleet/fleet.cpp
+@@ -76,7 +76,8 @@ server::TransportOptions transport_options(const FleetConfig& fc) {
+     const int64_t spare = 64;
+     int64_t depth = 0;
+     for (const ModelEntry& m : fc.models)
+-        depth += m.cfg.max_queued_requests > 0 ? m.cfg.max_queued_requests : m.cfg.max_seqs * 8;
++        depth += (m.cfg.max_queued_requests > 0 ? m.cfg.max_queued_requests : m.cfg.max_seqs * 8) +
++                 (m.cfg.admission_wait ? m.cfg.max_waiting_requests : 0);
+     t.max_threads = depth + spare;
+     t.max_queued = spare;
+     return t;
+diff --git a/core/rad_core.h b/core/rad_core.h
+index 93775c36..72e51eec 100644
+--- a/core/rad_core.h
++++ b/core/rad_core.h
+@@ -1427,6 +1427,11 @@ struct Config {
+     /* --max-queued-requests: requests admitted and unfinished at once, beyond which the answer is
+      * 429. 0 is 8 x --max-num-seqs. */
+     int64_t max_queued_requests = 0;
++    /* --admission-policy reject|wait (alias fair) and --max-waiting-requests N: past
++     * max_queued_requests, reject answers 429 at once (default); wait holds up to N requests, in
++     * arrival order, until places free, and answers 429 only past them. */
++    bool    admission_wait = false;
++    int64_t max_waiting_requests = 32;
+     /* --max-stop-strings / --max-stop-bytes: count and length limits on a request's stop strings.
+      * Every stop string is searched in all generated text, so these bound that scan's cost. */
+     int64_t max_stop_strings = 64;
+diff --git a/core/server/admin.cpp b/core/server/admin.cpp
+index e2baacf6..1d01369e 100644
+--- a/core/server/admin.cpp
++++ b/core/server/admin.cpp
+@@ -77,6 +77,10 @@ HttpResponse Server::handle_load(const HttpRequest&) {
+     json o;
+     o["server_load"] = in_flight_.load(std::memory_order_relaxed);
+     o["queue_cap"]   = queue_depth_;
++    if (opt_.max_waiting > 0) {
++        o["admission_waiting"] = admission_waiting();
++        o["max_waiting"]       = opt_.max_waiting;
++    }
+     if (deps_.sched) {
+         const SchedMetrics m = deps_.sched->metrics();
+         o["running"] = m.running;
+@@ -452,6 +456,8 @@ HttpResponse Server::handle_server_info(const HttpRequest& req) {
+     const int64_t live_mif    = deps_.sched ? deps_.sched->max_in_flight() : 0;
+     srv["max_in_flight"]      = live_mif > 0 ? live_mif : opt_.max_seqs;
+     srv["queue_cap"]          = queue_depth_;
++    srv["admission_policy"]   = opt_.max_waiting > 0 ? "wait" : "reject";
++    srv["max_waiting"]        = opt_.max_waiting;
+     /* null is `--default-max-tokens auto`: what the context leaves after the prompt. */
+     srv["default_max_tokens"] = opt_.default_max_tokens > 0 ? json(opt_.default_max_tokens)
+                                                             : json(nullptr);
+diff --git a/core/server/server.cpp b/core/server/server.cpp
+index c47bb8bc..ad0e88e1 100644
+--- a/core/server/server.cpp
++++ b/core/server/server.cpp
+@@ -282,7 +282,7 @@ int Server::run() {
+     t.host = opt_.host;
+     t.port = opt_.port;
+     t.n_threads = opt_.n_threads;
+-    t.max_threads = queue_depth_ + kSpareWorkers;
++    t.max_threads = queue_depth_ + opt_.max_waiting + kSpareWorkers;
+     t.max_queued = kSpareWorkers;
+     t.api_key = opt_.api_key;
+     t.cors = opt_.cors;
+@@ -396,6 +396,10 @@ void Server::stop() {
+ 
+ void Server::retire() {
+     stopping_.store(true);
++    {
++        std::lock_guard<std::mutex> lk(wait_m_);
++    }
++    wait_cv_.notify_all();   /* waiters for admission leave at once */
+     stop_videos();
+     stop_shapes();
+     drain_graveyard(2000);
+@@ -404,7 +408,7 @@ void Server::retire() {
+ /* ------------------------------------------------------------------ admission */
+ 
+ std::optional<HttpResponse> Server::admit(int64_t n, const std::string& peer, ApiShape shape,
+-                                          const char* field) {
++                                          const char* field, const HttpRequest* req) {
+     sweep_abandoned();
+     if (n > queue_depth_)
+         return error_response(err_bad(field, "this request needs " + std::to_string(n) +
+@@ -413,6 +417,7 @@ std::optional<HttpResponse> Server::admit(int64_t n, const std::string& peer, Ap
+                                                  " requests at once (--max-queued-requests); "
+                                                  "split it"),
+                               peer, shape);
++    if (opt_.max_waiting > 0) return admit_or_wait(n, peer, shape, req);
+     int64_t cur = in_flight_.fetch_add(n, std::memory_order_acq_rel) + n;
+     if (cur > queue_depth_) {
+         in_flight_.fetch_sub(n, std::memory_order_acq_rel);
+@@ -425,9 +430,68 @@ std::optional<HttpResponse> Server::admit(int64_t n, const std::string& peer, Ap
+     return std::nullopt;
+ }
+ 
++/* --admission-policy wait. At once only when nobody waits ahead, so a later request never
++ * overtakes an earlier one; otherwise the request takes a ticket and waits until it is first in
++ * line and its places are free. Places change only under wait_m_ here; release() frees them and
++ * wakes the line. The client hanging up or the server stopping takes a waiter out of line. */
++std::optional<HttpResponse> Server::admit_or_wait(int64_t n, const std::string& peer, ApiShape shape,
++                                                  const HttpRequest* req) {
++    static constexpr int kPollMs = 50;   /* how often a waiter looks at its client and the server */
++    auto take = [&] {
++        const int64_t cur = in_flight_.fetch_add(n, std::memory_order_acq_rel) + n;
++        metrics_.set_queue_depth(cur);
++    };
++    auto fits = [&] { return in_flight_.load(std::memory_order_acquire) + n <= queue_depth_; };
++    std::unique_lock<std::mutex> lk(wait_m_);
++    if (waiting_.empty() && fits()) { take(); return std::nullopt; }
++    if ((int64_t)waiting_.size() >= opt_.max_waiting) {
++        lk.unlock();
++        metrics_.observe_rejected();
++        return error_response(err_overloaded("the admission queue is full and " +
++                                             std::to_string(opt_.max_waiting) + " requests are already "
++                                             "waiting (--max-waiting-requests); retry after " +
++                                             std::to_string(opt_.retry_after_s) + "s"),
++                              peer, shape);
++    }
++    const uint64_t ticket = ++next_ticket_;
++    waiting_.push_back(ticket);
++    auto leave = [&] {
++        waiting_.remove(ticket);
++        wait_cv_.notify_all();   /* the next one may be first in line now */
++    };
++    for (;;) {
++        if (stopping_.load()) {
++            leave();
++            lk.unlock();
++            return error_response(err_overloaded("the server is shutting down"), peer, shape);
++        }
++        if (waiting_.front() == ticket && fits()) {
++            waiting_.pop_front();
++            take();
++            wait_cv_.notify_all();   /* the next waiter may fit too */
++            return std::nullopt;
++        }
++        if (req && req->peer_gone()) {
++            leave();
++            lk.unlock();
++            return client_closed();
++        }
++        wait_cv_.wait_for(lk, std::chrono::milliseconds(kPollMs));
++    }
++}
++
++int64_t Server::admission_waiting() const {
++    std::lock_guard<std::mutex> lk(wait_m_);
++    return (int64_t)waiting_.size();
++}
++
+ void Server::release(int64_t n) {
+     int64_t cur = in_flight_.fetch_sub(n, std::memory_order_acq_rel) - n;
+     metrics_.set_queue_depth(cur);
++    if (opt_.max_waiting > 0) {
++        { std::lock_guard<std::mutex> lk(wait_m_); }
++        wait_cv_.notify_all();
++    }
+ }
+ 
+ void Server::sweep_abandoned() {
+@@ -1653,7 +1717,7 @@ HttpResponse Server::handle_messages(const HttpRequest& req) {
+ 
+ HttpResponse Server::serve(const HttpRequest& req, OaiRequest& r) {
+     r.peer = req.peer;
+-    if (auto no = admit(r.n_choices(), req.peer, r.shape, r.prompts.size() > 1 ? "prompt" : "n"))
++    if (auto no = admit(r.n_choices(), req.peer, r.shape, r.prompts.size() > 1 ? "prompt" : "n", &req))
+         return *no;
+     log_admitted(r);
+     return r.stream ? streaming_completion(req, r) : blocking_completion(req, r);
+@@ -1897,7 +1961,7 @@ HttpResponse Server::serve_pooled(const HttpRequest& req, bool rerank) {
+     }
+ 
+     const int n_in = (int)r.prompts.size();
+-    if (auto no = admit(n_in, req.peer, ApiShape::OpenAI, "input")) return *no;
++    if (auto no = admit(n_in, req.peer, ApiShape::OpenAI, "input", &req)) return *no;
+     log_admitted(r);
+ 
+     /* Submit every input at once so the scheduler can batch them in one step. */
+diff --git a/core/server/server.h b/core/server/server.h
+index 56c9dc8b..4e03e0e2 100644
+--- a/core/server/server.h
++++ b/core/server/server.h
+@@ -145,6 +145,9 @@ struct ServerOptions {
+      * max_seqs: enough for a full batch plus a prefill queue, while bounding the memory waiting
+      * requests hold. */
+     int64_t     queue_depth = 0;
++    /* --admission-policy wait: requests that may wait, in arrival order, for a place once
++     * queue_depth are admitted; past them, 429. 0 (reject) answers 429 at once. */
++    int64_t     max_waiting = 0;
+     int64_t     max_seqs = 256;
+     int         retry_after_s = 1;
+ 
+@@ -307,6 +310,8 @@ public:
+     int  port() const { return transport_.port(); }   /* 0 until run() is accepting */
+ 
+     int64_t  in_flight() const { return in_flight_.load(std::memory_order_relaxed); }
++    /* Requests waiting for an admission place (--admission-policy wait). */
++    int64_t  admission_waiting() const;
+     /* What this model does, as /server_info reports it, in JSON. */
+     std::string capabilities_json() const;
+     /* The admission ceiling as resolved: ServerOptions::queue_depth, or 8 x max_seqs for 0. */
+@@ -476,10 +481,15 @@ private:
+     /* Admission: reserves `n` places in the queue, or returns the 429 to answer when it is full.
+      * More places than the queue has can never be admitted, so that is a 400 under `field` (the
+      * request field that multiplied them) naming the bound, not a 429 retried forever. Sweeps the
+-     * graveyard first. */
++     * graveyard first.
++     * With ServerOptions::max_waiting, a request that finds the queue full waits its turn
++     * instead (a 499 if `req`'s client hangs up meanwhile); only past the waiters is it a 429. */
+     std::optional<HttpResponse> admit(int64_t n, const std::string& peer,
+-                                      ApiShape shape = ApiShape::OpenAI, const char* field = "n");
++                                      ApiShape shape = ApiShape::OpenAI, const char* field = "n",
++                                      const HttpRequest* req = nullptr);
+     void  release(int64_t n);
++    std::optional<HttpResponse> admit_or_wait(int64_t n, const std::string& peer, ApiShape shape,
++                                              const HttpRequest* req);
+     void  sweep_abandoned();
+     /* Wait, bounded, for the scheduler to finish everything it was told to cancel. */
+     void  drain_graveyard(int timeout_ms);
+@@ -521,6 +531,11 @@ private:
+     std::condition_variable image_adapter_turn_;
+     std::list<int> image_adapter_waiters_;
+     std::atomic<int64_t> in_flight_{0};
++    /* --admission-policy wait: the tickets waiting for a place, first in line at the front. */
++    mutable std::mutex      wait_m_;
++    std::condition_variable wait_cv_;
++    std::list<uint64_t>     waiting_;
++    uint64_t                next_ticket_ = 0;
+     /* Generation jobs (an image, a shape, speech): they do not pass through the scheduler, so
+      * its figures say nothing about them. A job ends when its response has been sent. */
+     struct JobStats {
+diff --git a/tests/config_test.cpp b/tests/config_test.cpp
+index 2e2141bd..58de8013 100644
+--- a/tests/config_test.cpp
++++ b/tests/config_test.cpp
+@@ -132,6 +132,21 @@ TEST(tool_strict_level_is_configurable_and_rejects_unknown_levels) {
+     CHECK(parse_fresh({"--tool-strict-level","relaxed"}) < 0);
+ }
+ 
++/* --admission-policy: reject (default) or wait, with fair as wait's other name. */
++TEST(admission_policy_defaults_to_reject_and_takes_wait) {
++    Config c;
++    CHECK(!c.admission_wait);
++    CHECK_EQ(c.max_waiting_requests, 32);
++    CHECK_OK(parse({"--admission-policy", "wait", "--max-waiting-requests", "5"}, &c));
++    CHECK(c.admission_wait);
++    CHECK_EQ(c.max_waiting_requests, 5);
++    Config f;
++    CHECK_OK(parse({"--admission-policy", "fair"}, &f));
++    CHECK(f.admission_wait);
++    CHECK(parse_fresh({"--admission-policy", "queue"}) < 0);
++    CHECK(parse_fresh({"--max-waiting-requests", "-1"}) < 0);
++}
++
+ TEST(an_empty_api_key_is_refused) {
+     CHECK_EQ(parse_fresh({ "--api-key", "" }), RAD_E_INVAL);
+     Config c;
+@@ -753,6 +768,7 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
+         { "--xtc-probability", { "0.5" } }, { "--xtc-threshold", { "0.1" } },
+         { "--default-max-tokens", { "256" } }, { "--max-tokens-cap", { "1024" } },
+         { "--max-n", { "4" } }, { "--max-queued-requests", { "4096" } },
++        { "--admission-policy", { "wait" } }, { "--max-waiting-requests", { "8" } },
+         { "--max-stop-strings", { "8" } }, { "--max-stop-bytes", { "256" } },
+         { "--chat-template-kwargs", { "{\"enable_thinking\": false}" } },
+         { "--reasoning-format", { "none" } }, { "--tool-strict-level", { "parameter" } }, { "--http-threads", { "4" } },
+diff --git a/tests/server_test.cpp b/tests/server_test.cpp
+index 519c0dd6..2e7b9a1e 100644
+--- a/tests/server_test.cpp
++++ b/tests/server_test.cpp
+@@ -2646,6 +2646,145 @@ TEST(a_dropped_non_streaming_request_cancels_too) {
+     CHECK_EQ(f.srv->in_flight(), 0LL);
+ }
+ 
++/* --admission-policy wait (ServerOptions::max_waiting): past the queue a request waits its turn
++ * instead of a 429. Off (the default, the next case), the same request is a 429 at once. */
++/* The admission queue is strictly first come, first served: waiters are admitted in the order
++ * they arrived, one release at a time, never by whoever polls first. */
++TEST(waiters_are_admitted_in_arrival_order) {
++    Fixture f(Fixture::Tweak{[](ServerOptions& o, Deps&) { o.queue_depth = 1; o.max_waiting = 8; }});
++    f.sched.manual = true;
++    auto request = [] {
++        HttpRequest q; q.method = "POST"; q.path = "/v1/completions";
++        q.body = R"({"prompt":"hi","stream":true})"; return q;
++    };
++    HttpResponse first = f.srv->router().dispatch(request());
++    REQUIRE_EQ(first.status, 200);
++    constexpr int N = 6;
++    std::vector<HttpResponse> resp(N);
++    std::vector<int> order;
++    std::mutex m;
++    std::vector<std::thread> th;
++    for (int i = 0; i < N; ++i) {
++        th.emplace_back([&, i] {
++            HttpResponse r = f.srv->router().dispatch(request());
++            std::lock_guard<std::mutex> lk(m);
++            resp[i] = std::move(r);
++            order.push_back(i);
++        });
++        /* Arrival order is the order the threads reach the queue. */
++        for (int k = 0; k < 200 && f.srv->admission_waiting() < i + 1; ++k) std::this_thread::sleep_for(std::chrono::milliseconds(2));
++        REQUIRE_EQ(f.srv->admission_waiting(), (int64_t)(i + 1));
++    }
++    std::this_thread::sleep_for(std::chrono::milliseconds(30));
++    CHECK(order.empty());
++    HttpResponse* live = &first;
++    for (int n = 1; n <= N; ++n) {
++        if (live->on_close) live->on_close(false);
++        for (int k = 0; k < 500; ++k) {
++            { std::lock_guard<std::mutex> lk(m); if ((int)order.size() >= n) break; }
++            std::this_thread::sleep_for(std::chrono::milliseconds(2));
++        }
++        std::lock_guard<std::mutex> lk(m);
++        REQUIRE_EQ((int)order.size(), n);
++        CHECK_EQ(order.back(), n - 1);
++        CHECK_EQ(resp[(size_t)order.back()].status, 200);
++        live = &resp[(size_t)order.back()];
++    }
++    if (live->on_close) live->on_close(false);
++    for (auto& t : th) t.join();
++    CHECK_EQ(f.srv->in_flight(), 0LL);
++    CHECK_EQ(f.srv->admission_waiting(), 0LL);
++}
++
++/* A waiter whose client leaves gives up its place without holding up the ones behind it. */
++TEST(a_cancelled_waiter_leaves_the_queue_and_the_next_one_moves_up) {
++    Fixture f(Fixture::Tweak{[](ServerOptions& o, Deps&) { o.queue_depth = 1; o.max_waiting = 8; }});
++    f.sched.manual = true;
++    auto request = [] {
++        HttpRequest q; q.method = "POST"; q.path = "/v1/completions";
++        q.body = R"({"prompt":"hi","stream":true})"; return q;
++    };
++    HttpResponse first = f.srv->router().dispatch(request());
++    REQUIRE_EQ(first.status, 200);
++    std::atomic<bool> gone{false};
++    HttpResponse a, b;
++    std::thread ta([&] { auto q = request(); q.closed = [&] { return gone.load(); }; a = f.srv->router().dispatch(q); });
++    for (int k = 0; k < 200 && f.srv->admission_waiting() < 1; ++k) std::this_thread::sleep_for(std::chrono::milliseconds(2));
++    std::thread tb([&] { b = f.srv->router().dispatch(request()); });
++    for (int k = 0; k < 200 && f.srv->admission_waiting() < 2; ++k) std::this_thread::sleep_for(std::chrono::milliseconds(2));
++    REQUIRE_EQ(f.srv->admission_waiting(), 2LL);
++    gone.store(true);
++    ta.join();
++    CHECK_EQ(a.status, 499);
++    CHECK_EQ(f.srv->admission_waiting(), 1LL);
++    if (first.on_close) first.on_close(false);
++    tb.join();
++    CHECK_EQ(b.status, 200);
++    if (b.on_close) b.on_close(false);
++    CHECK_EQ(f.srv->in_flight(), 0LL);
++}
++
++/* Waiters are bounded (--max-waiting-requests): one past the bound is answered 429 with
++ * Retry-After at once. */
++TEST(waiters_past_the_bound_are_429_with_retry_after) {
++    Fixture f(Fixture::Tweak{[](ServerOptions& o, Deps&) { o.queue_depth = 1; o.max_waiting = 2; o.retry_after_s = 3; }});
++    f.sched.manual = true;
++    auto request = [] {
++        HttpRequest q; q.method = "POST"; q.path = "/v1/completions";
++        q.body = R"({"prompt":"hi","stream":true})"; return q;
++    };
++    HttpResponse first = f.srv->router().dispatch(request());
++    REQUIRE_EQ(first.status, 200);
++    HttpResponse w[2];
++    std::atomic<bool> got[2] = {false, false};
++    std::thread t1([&] { w[0] = f.srv->router().dispatch(request()); got[0].store(true); });
++    std::thread t2([&] { w[1] = f.srv->router().dispatch(request()); got[1].store(true); });
++    for (int k = 0; k < 500 && f.srv->admission_waiting() < 2; ++k) std::this_thread::sleep_for(std::chrono::milliseconds(2));
++    REQUIRE_EQ(f.srv->admission_waiting(), 2LL);
++    HttpResponse over = f.srv->router().dispatch(request());
++    CHECK_EQ(over.status, 429);
++    std::string retry;
++    for (auto& h : over.headers) if (h.first == "Retry-After") retry = h.second;
++    CHECK_EQ(retry, std::string("3"));
++    CHECK(over.body.find("--max-waiting-requests") != std::string::npos);
++    /* Unwind: release each admitted request in turn. */
++    if (first.on_close) first.on_close(false);
++    bool closed[2] = {false, false};
++    for (int k = 0; k < 2000 && !(closed[0] && closed[1]); ++k) {
++        for (int i = 0; i < 2; ++i)
++            if (got[i].load() && !closed[i]) {
++                CHECK_EQ(w[i].status, 200);
++                if (w[i].on_close) w[i].on_close(false);
++                closed[i] = true;
++            }
++        std::this_thread::sleep_for(std::chrono::milliseconds(2));
++    }
++    t1.join();
++    t2.join();
++    CHECK_EQ(f.srv->in_flight(), 0LL);
++}
++
++/* Shutdown wakes every waiter at once instead of leaving it to a poll. */
++TEST(stop_wakes_waiters) {
++    Fixture f(Fixture::Tweak{[](ServerOptions& o, Deps&) { o.queue_depth = 1; o.max_waiting = 8; }});
++    f.sched.manual = true;
++    auto request = [] {
++        HttpRequest q; q.method = "POST"; q.path = "/v1/completions";
++        q.body = R"({"prompt":"hi","stream":true})"; return q;
++    };
++    HttpResponse first = f.srv->router().dispatch(request());
++    REQUIRE_EQ(first.status, 200);
++    HttpResponse w;
++    std::thread t([&] { w = f.srv->router().dispatch(request()); });
++    for (int k = 0; k < 500 && f.srv->admission_waiting() < 1; ++k) std::this_thread::sleep_for(std::chrono::milliseconds(2));
++    const auto t0 = std::chrono::steady_clock::now();
++    f.srv->stop();
++    t.join();
++    CHECK(std::chrono::steady_clock::now() - t0 < std::chrono::milliseconds(1000));
++    CHECK_EQ(w.status, 429);
++    if (first.on_close) first.on_close(false);
++}
++
+ TEST(a_full_admission_queue_is_429_with_retry_after) {
+     Fixture f;
+     f.sched.reply = "abcdefgh";
+-- 
+2.53.0
+

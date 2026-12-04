@@ -1,0 +1,1066 @@
+From f71f9f368fd63c03d1a6f113f55e74f29da108b5 Mon Sep 17 00:00:00 2001
+From: Jagtesh Chadha <27375+jagtesh@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 00:40:13 +0000
+Subject: [PATCH 32/33] chat: strict tool grammars that hold calls to their
+ parameter schemas
+
+--tool-strict-level off|function|parameter (YAML key tool-strict-level;
+default off). The call grammar built from a reply format holds a call to
+the format and its declared names, but admits undeclared arguments and
+falls back to raw text for a typed value, so a call can still be
+schema-invalid. With `function`, a tool that sends OpenAI's
+`"strict": true` has its parameters enforced: every required argument
+present, no undeclared or repeated one, each value held to its schema
+(enum, const, type, integer bounds, lengths, nested objects and arrays,
+anyOf, local $refs) with no raw fallback. `parameter` does so for every
+tool. `off` is the grammar as before and reads no `strict`.
+
+A strict schema keyword the grammar cannot hold (pattern, format, a
+float bound, oneOf, ...) is refused with 400 naming it rather than
+served relaxed; a strict request with response_format or grammar beside
+it, or without the grammar compiler, is refused too. tool_choice auto
+stays lazy: reasoning and prose are free until the call opener. Inside
+tagged arguments a JSON value's '<' must be escaped (<), so data
+cannot close a tag, and numbers stay in the parser's finite range. The
+Responses and Anthropic Messages adapters carry a tool's `strict`
+through. /server_info capabilities report tool_strict_level.
+
+Covers tagged XML parameters (Qwen3.5/3.8) and JSON-object argument
+formats; a non-JSON object dialect refuses strict schemas.
+
+Radman: candidate
+---
+ core/config.cpp            |  14 +++
+ core/engine.cpp            |   1 +
+ core/rad_core.h            |   5 +
+ core/server/adapters.h     |   3 +
+ core/server/admin.cpp      |   1 +
+ core/server/iface.h        |   1 +
+ core/server/oai.cpp        |  30 +++++
+ core/server/oai.h          |   4 +
+ core/server/server.cpp     |   1 +
+ core/server/server.h       |   2 +
+ core/text/chatfmt.cpp      | 102 ++++++++++++++--
+ core/text/chatfmt.h        |   5 +
+ core/text/tool_schema.cpp  | 193 +++++++++++++++++++++++++++++
+ core/text/tool_schema.h    |  23 ++++
+ tests/config_test.cpp      |  12 +-
+ tests/server_test.cpp      |  56 +++++++++
+ tests/tool_schema_test.cpp | 240 +++++++++++++++++++++++++++++++++++++
+ 17 files changed, 683 insertions(+), 10 deletions(-)
+ create mode 100644 core/text/tool_schema.cpp
+ create mode 100644 core/text/tool_schema.h
+ create mode 100644 tests/tool_schema_test.cpp
+
+diff --git a/core/config.cpp b/core/config.cpp
+index ffec814a..5b76bab8 100644
+--- a/core/config.cpp
++++ b/core/config.cpp
+@@ -451,6 +451,11 @@ static const Flag g_flags[] = {
+     { "--reasoning-format",   "MODE",   "auto (default): a reasoning block comes back as reasoning_content.\n"
+     "                                    none: it stays inline in content" },
+ 
++    { "--tool-strict-level",  "LEVEL",  "off (default) | function | parameter -- tool-call grammars: off holds a\n"
++    "                                    call to its format only; function also enforces the parameter schema\n"
++    "                                    of a tool that sends \"strict\": true (every required argument, no\n"
++    "                                    undeclared one, typed values; an unsupported schema keyword is a 400);\n"
++    "                                    parameter enforces every tool's" },
+     { "--http-threads",       "N",      "HTTP workers kept while idle (default: one per core, at least 4)" },
+     { "--read-timeout",       "S",      "seconds a client may go silent while sending a request (default 30)" },
+     { "--write-timeout",      "S",      "seconds one write to a client may block (default 600)" },
+@@ -1437,6 +1442,14 @@ int config_parse(int argc, char** argv, Config* c) {
+             }
+             c->reasoning_format = v;
+         }
++        else if (S("--tool-strict-level")) {
++            if (!(v = need(i))) return RAD_E_INVAL;
++            if (std::strcmp(v, "off") && std::strcmp(v, "function") && std::strcmp(v, "parameter")) {
++                RAD_ERR("--tool-strict-level takes off, function or parameter, not '%s'", v);
++                return RAD_E_INVAL;
++            }
++            c->tool_strict_level = v;
++        }
+         else if (S("--http-threads") || S("--read-timeout") || S("--write-timeout") ||
+                  S("--keep-alive-timeout") || S("--retry-after")) {
+             if (!(v = need(i))) return RAD_E_INVAL;
+@@ -2068,6 +2081,7 @@ const ShowRow kShow[] = {
+     { "--max-stop-bytes",     [](const Config& c) { return num(c.max_stop_bytes); } },
+     { "--chat-template-kwargs", [](const Config& c) { return joined(c.chat_template_kwargs, "="); } },
+     { "--reasoning-format",   [](const Config& c) { return c.reasoning_format; } },
++    { "--tool-strict-level",  [](const Config& c) { return c.tool_strict_level; } },
+     { "--http-threads",       [](const Config& c) {
+           return c.http_threads > 0 ? num(c.http_threads)
+                                     : std::string("auto (one a hardware thread, at least 4)"); } },
+diff --git a/core/engine.cpp b/core/engine.cpp
+index 6c389e97..7699cbed 100644
+--- a/core/engine.cpp
++++ b/core/engine.cpp
+@@ -4041,6 +4041,7 @@ int Engine::run_server() {
+     }
+     o.model_path = cfg_.model;
+     o.default_reasoning_effort = cfg_.reasoning_effort;
++    o.tool_strict_level = cfg_.tool_strict_level;
+     o.reasoning_effort_map = cfg_.reasoning_effort_map;
+     o.default_thinking_budget = cfg_.thinking_token_budget;
+     o.thinking_wrapup = cfg_.thinking_wrapup;
+diff --git a/core/rad_core.h b/core/rad_core.h
+index f6acd570..93775c36 100644
+--- a/core/rad_core.h
++++ b/core/rad_core.h
+@@ -1347,6 +1347,11 @@ struct Config {
+     /* The chat endpoint's default `reasoning_effort`, empty for the template's own default.
+      * Passed through verbatim: the legal set belongs to the template. */
+     std::string reasoning_effort;
++    /* --tool-strict-level off|function|parameter: whether tool-call grammars enforce a tool's
++     * parameter schema (core/text/tool_schema.h). off (default): the call-format grammar alone,
++     * `strict` unread; function: a tool's `"strict": true` enforces its schema; parameter: every
++     * tool's. */
++    std::string tool_strict_level = "off";
+     /* --reasoning-effort-map FROM=TO,...: an effort a request sends, replaced before the template
+      * sees it. */
+     std::map<std::string, std::string> reasoning_effort_map;
+diff --git a/core/server/adapters.h b/core/server/adapters.h
+index cb54421c..817ba75f 100644
+--- a/core/server/adapters.h
++++ b/core/server/adapters.h
+@@ -722,6 +722,7 @@ public:
+             field(opt.tool_choice);
+             field(opt.tool_name);
+             field(opt.reasoning_format);
++            field(opt.tool_strict_level);
+             built_key += opt.parallel_tool_calls ? '\x01' : '\x00';
+             std::lock_guard<std::mutex> lk(built_mu_);
+             const auto it = built_.find(built_key);
+@@ -751,6 +752,8 @@ public:
+             gq.extract_reasoning   = opt.reasoning_format != "none";
+             gq.require_call        = calls && opt.tool_choice == "required";
+             gq.only_tool           = opt.tool_name;
++            gq.strict_level        = opt.tool_strict_level == "parameter" ? 2
++                                   : opt.tool_strict_level == "function"  ? 1 : 0;
+             ChatGrammar g;
+             std::string gerr;
+             if (chat_format_grammar(f, gq, &g, &gerr) < 0) {
+diff --git a/core/server/admin.cpp b/core/server/admin.cpp
+index 8e2e4b02..e2baacf6 100644
+--- a/core/server/admin.cpp
++++ b/core/server/admin.cpp
+@@ -406,6 +406,7 @@ json Server::capabilities() const {
+      * whatever its conditioning network's processor would take. */
+     const bool img = opt_.image_model || opt_.video_model || opt_.shape_model;
+     caps["grammar"]   = !img && !rerank && deps_.grammar != nullptr;
++    caps["tool_strict_level"] = opt_.tool_strict_level;
+     /* Laya runs on the embedding path, but answers /v1/systemone, not /v1/embeddings. */
+     caps["embedding"] = deps_.embed != nullptr && !rerank && opt_.decision_type != "laya";
+     if (rerank) caps["rerank"] = true;
+diff --git a/core/server/iface.h b/core/server/iface.h
+index 04a9df2e..97d4ebc8 100644
+--- a/core/server/iface.h
++++ b/core/server/iface.h
+@@ -437,6 +437,7 @@ struct ChatRenderOptions {
+     bool        parallel_tool_calls = true;
+     std::string tool_choice = "auto";        /* auto | none | required */
+     std::string tool_name;                   /* a named tool_choice's function, or "" */
++    std::string tool_strict_level = "off";   /* off | function | parameter (ChatGrammarRequest) */
+     std::string grammar;                     /* the caller's GBNF, or "" */
+     std::string json_schema;                 /* a response_format schema, as JSON text, or "" */
+     std::string reasoning_format = "auto";
+diff --git a/core/server/oai.cpp b/core/server/oai.cpp
+index b4371b71..949ebdc3 100644
+--- a/core/server/oai.cpp
++++ b/core/server/oai.cpp
+@@ -2324,6 +2324,13 @@ int parse_chat_request(const std::string& body, const OaiDeps& d, const OaiLimit
+                                "expected {\"type\":\"function\",\"function\":{\"name\":...}}");
+                 return RAD_E_INVAL;
+             }
++            if (lim.tool_strict_level != "off") {
++                const auto& fn = tool.at("function");
++                if (fn.contains("strict") && !fn.at("strict").is_boolean()) {
++                    *err = err_bad("tools[].function.strict", "expected a boolean");
++                    return RAD_E_INVAL;
++                }
++            }
+             tools.push_back(std::move(tool));
+         }
+         out->n_tools = (int)tools.size();
+@@ -2406,10 +2413,26 @@ int parse_chat_request(const std::string& body, const OaiDeps& d, const OaiLimit
+         }
+     }
+     out->tools_present = !tools.empty();
++    /* --tool-strict-level: a strict tool's grammar owns the call, so it is not combined with a
++     * caller's grammar or response format, and it needs the grammar compiler. */
++    const bool strict_tools = out->tools_present && (lim.tool_strict_level == "parameter" ||
++        (lim.tool_strict_level == "function" &&
++         std::any_of(tools.begin(), tools.end(), [](const json& tool) {
++             return tool.at("function").value("strict", false);
++         })));
++    if (strict_tools && (!schema_json.empty() || !out->sp.grammar.empty())) {
++        *err = err_bad("tools", "strict tool decoding cannot be combined with response_format or grammar");
++        return RAD_E_INVAL;
++    }
++    if (strict_tools && !d.grammar) {
++        *err = err_not_implemented("strict tool decoding requires the grammar compiler");
++        return RAD_E_UNSUPPORTED;
++    }
+ 
+     ChatRenderOptions opt;
+     opt.quiet = lim.probe;
+     opt.tool_choice = tool_choice;
++    opt.tool_strict_level = lim.tool_strict_level;
+     opt.tool_name = named;
+     opt.parallel_tool_calls = parallel;
+     const bool agp_named = b.contains("add_generation_prompt") && !b.at("add_generation_prompt").is_null();
+@@ -2508,6 +2531,11 @@ int parse_chat_request(const std::string& body, const OaiDeps& d, const OaiLimit
+         return RAD_E_INVAL;
+     }
+ 
++    if (strict_tools && render.grammar.empty()) {
++        *err = err_unsupported("tools", "strict tool decoding produced no grammar; refusing an unconstrained call");
++        return RAD_E_UNSUPPORTED;
++    }
++
+     /* A requested constraint that came back without a grammar is refused, not served
+      * unconstrained. */
+     if (render.grammar.empty() && !(opt.grammar.empty() && opt.json_schema.empty())) {
+@@ -4358,6 +4386,7 @@ int anthropic_to_chat(const std::string& body, const OaiLimits& lim, std::string
+             json fn = { { "name", name },
+                         { "parameters", t.contains("input_schema") ? t.at("input_schema") : json::object() } };
+             if (t.contains("description")) fn["description"] = t.at("description");
++            if (t.contains("strict")) fn["strict"] = t.at("strict");
+             tools.push_back(json{ { "type", "function" }, { "function", fn } });
+         }
+         o["tools"] = std::move(tools);
+@@ -4947,6 +4976,7 @@ int responses_to_chat(const std::string& body, const OaiLimits& lim, std::string
+             json fn = { { "name", flat },
+                         { "parameters", t.contains("parameters") ? t.at("parameters") : json::object() } };
+             if (t.contains("description")) fn["description"] = t.at("description");
++            if (t.contains("strict")) fn["strict"] = t.at("strict");
+             tools.push_back(json{ { "type", "function" }, { "function", fn } });
+             if (!space.empty() && ns) (*ns)[flat] = { space, name };
+             return RAD_OK;
+diff --git a/core/server/oai.h b/core/server/oai.h
+index 428c59f3..7f0360ff 100644
+--- a/core/server/oai.h
++++ b/core/server/oai.h
+@@ -219,6 +219,10 @@ struct OaiLimits {
+      * finish_reason "length". Most OpenAI clients never send the field. Applied only when the
+      * request says nothing, so a caller always wins. */
+     std::string default_reasoning_effort;
++    /* --tool-strict-level: off (tool grammars hold the call format only), function (a tool's
++     * `"strict": true` enforces its parameters) or parameter (every tool's). A strict request the
++     * grammar cannot hold is refused, never served unconstrained. */
++    std::string tool_strict_level = "off";
+ 
+     /* The words the chat template accepts as `reasoning_effort`, found at startup by rendering
+      * each known word (Server::probe_reasoning_efforts). Empty when the template takes any word
+diff --git a/core/server/server.cpp b/core/server/server.cpp
+index 239305b2..c47bb8bc 100644
+--- a/core/server/server.cpp
++++ b/core/server/server.cpp
+@@ -44,6 +44,7 @@ Server::Server(const Deps& d, const ServerOptions& o)
+     lim_.allow_audio = opt_.allow_audio;
+     lim_.supports_logprobs = opt_.supports_logprobs;
+     lim_.default_reasoning_effort = opt_.default_reasoning_effort;
++    lim_.tool_strict_level = opt_.tool_strict_level;
+     lim_.default_thinking_budget = opt_.default_thinking_budget;
+     lim_.thinking_wrapup = opt_.thinking_wrapup;
+     lim_.thinking_wrapup_start = opt_.thinking_wrapup_start;
+diff --git a/core/server/server.h b/core/server/server.h
+index bdeace27..56c9dc8b 100644
+--- a/core/server/server.h
++++ b/core/server/server.h
+@@ -165,6 +165,8 @@ struct ServerOptions {
+     /* Deployment default for `reasoning_effort`; empty for the template's own. See
+      * OaiLimits::default_reasoning_effort. */
+     std::string default_reasoning_effort;
++    /* --tool-strict-level: off, function or parameter. See OaiLimits. */
++    std::string tool_strict_level = "off";
+     /* Deployment default for `thinking_token_budget`, -1 for none. See
+      * OaiLimits::default_thinking_budget. */
+     int64_t     default_thinking_budget = -1;
+diff --git a/core/text/chatfmt.cpp b/core/text/chatfmt.cpp
+index fae7e62a..b8a01801 100644
+--- a/core/text/chatfmt.cpp
++++ b/core/text/chatfmt.cpp
+@@ -1,5 +1,6 @@
+ #include "text/chatfmt.h"
+ #include "text/chat.h"
++#include "text/tool_schema.h"
+ 
+ #include "rad_builder.h"
+ 
+@@ -870,6 +871,14 @@ int chat_format_grammar(const ChatFormat& f, const ChatGrammarRequest& req, Chat
+     const ojson& tools = req.tools ? *req.tools : none;
+     const bool has_tools = f.has_tools() && tools.is_array() && !tools.empty();
+     const bool has_rf = req.json_schema && req.json_schema->is_object() && !req.json_schema->empty();
++    bool strict_tools = req.strict_level >= 2;
++    if (req.strict_level == 1 && tools.is_array())
++        for (const auto& tool : tools)
++            if (chat_function_tool(tool)) strict_tools |= tool.at("function").value("strict", false);
++    if (has_rf && has_tools && strict_tools) {
++        if (why) *why = "strict tool decoding and a response format cannot both constrain the reply";
++        return RAD_E_INVAL;
++    }
+     if (req.require_call && (has_rf || !has_tools)) {
+         if (why)
+             *why = has_rf ? "a required tool call and a response format cannot both be the "
+@@ -877,11 +886,19 @@ int chat_format_grammar(const ChatFormat& f, const ChatGrammarRequest& req, Chat
+                           : "a tool call is required, but there are no tools this format can call";
+         return RAD_E_INVAL;
+     }
+-    if (!has_rf && !(has_tools && !f.triggers.empty())) return RAD_OK;
++    if (!has_rf && !(has_tools && !f.triggers.empty())) {
++        if (has_tools && strict_tools) {
++            if (why) *why = "strict tool grammar has no activation trigger for this format";
++            return RAD_E_UNSUPPORTED;
++        }
++        return RAD_OK;
++    }
+ 
+     const std::string opener = f.call_open.empty() ? f.name_prefix : f.call_open;
+     std::vector<std::string> breaks;
+     if (has_tools && req.extract_reasoning && f.has_reasoning()) breaks = f.reasoning_breaks;
++    bool strict_json_in_tags = false;
++    bool any_strict_tool = false;
+ 
+     try {
+         out->text = build_grammar([&](const common_grammar_builder& b) {
+@@ -937,33 +954,65 @@ int chat_format_grammar(const ChatFormat& f, const ChatGrammarRequest& req, Chat
+                 const auto& fn = tool.at("function");
+                 const std::string name = fn.at("name");
+                 if (!req.only_tool.empty() && name != req.only_tool) continue;
++                const bool strict = req.strict_level >= 2 ||
++                                    (req.strict_level == 1 && fn.value("strict", false));
++                any_strict_tool |= strict;
++                if (strict && (name.empty() || trim_ws(name) != name))
++                    throw std::invalid_argument("strict tool name must be nonempty and have no boundary whitespace");
++                ojson sparams;
++                if (strict) {
++                    sparams = strict_tool_schema(fn.contains("parameters") ? fn.at("parameters")
++                                                                           : ojson::object());
++                    if (!sparams.is_object() || sparams.value("type", ojson("object")) != "object")
++                        throw std::invalid_argument("strict tool parameters must describe an object");
++                    if (!sparams.contains("type")) sparams["type"] = "object";
++                    /* Declared keys only: a valid subset even where extras are allowed. */
++                    if (!sparams.contains("properties")) sparams["properties"] = ojson::object();
++                    sparams["additionalProperties"] = false;
++                }
+                 if (f.object_args()) {
+                     /* The name, then the object; the object's own closing brace may be all
+                      * that ends the call. */
+                     G open = wrap(seq({ lit(f.name_prefix), wrap(lit(name)), lit(f.name_suffix) }));
+                     /* An envelope names the call again and holds the object under its key,
+                      * written compactly as the template writes it. */
+-                    G args = rule_ref("obj-object");
++                    if (strict && (!f.object_string_open.empty() || f.object_bare_keys))
++                        throw std::invalid_argument("strict schemas are not supported for this non-JSON argument dialect");
++                    G args = strict ? rule_ref(b.add_schema("tool-" + name + "-schema", sparams))
++                                    : rule_ref("obj-object");
+                     if (f.args_envelope())
+                         args = seq({ lit("{\"name\":" + Json(name).dump() + ",\"" +
+                                          f.object_args_key + "\":"),
+-                                     rule_ref("obj-object"), lit("}") });
++                                     args, lit("}") });
+                     G func = f.call_end.empty()
+                                  ? seq({ open, args })
+                                  : seq({ open, args, space(), wrap(lit(f.call_end)) });
+                     choices.push_back(rule_ref(b.add_rule("tool-" + name, render(func))));
+                     continue;
+                 }
+-                auto params = fn.contains("parameters") ? fn.at("parameters") : ojson::object();
++                auto params = strict ? sparams
++                                     : fn.contains("parameters") ? fn.at("parameters") : ojson::object();
++                if (strict)
++                    for (const auto& [key, _] : params.items())
++                        if (key != "type" && key != "properties" && key != "required" &&
++                            key != "additionalProperties" && key != "$schema" && key != "$id" &&
++                            key != "title" && key != "description" && key != "default" && key != "examples")
++                            throw std::invalid_argument("strict tagged tool object assertion is not supported: " + key);
+                 const auto properties = params.contains("properties") ? params.at("properties")
+                                                                      : ojson::object();
+                 std::set<std::string> required;
+                 if (params.contains("required")) params.at("required").get_to(required);
++                if (strict)
++                    for (const auto& key : required)
++                        if (!properties.contains(key))
++                            throw std::invalid_argument("strict tool required argument is undeclared: " + key);
+                 common_schema_info info;
+                 info.resolve_refs(params);
+ 
+-                std::vector<G> req_arms, opt_arms;
++                std::vector<G> req_arms, opt_arms, strict_arms;
+                 for (const auto& [pname, pschema] : properties.items()) {
++                    if (strict && (pname.empty() || trim_ws(pname) != pname))
++                        throw std::invalid_argument("strict tagged argument name must be nonempty and have no boundary whitespace");
+                     /* An optional argument no value satisfies (`false`, or the `not` of an
+                      * always-true schema, e.g. Arktype or TypeBox `never`) gets no arm; a model
+                      * that writes it reaches the undeclared arm. The template path does the same
+@@ -974,13 +1023,21 @@ int chat_format_grammar(const ChatFormat& f, const ChatGrammarRequest& req, Chat
+                     /* A format whose tag types the value writes the JSON tag before a JSON
+                      * value; the string tag otherwise. */
+                     const std::string* vprefix = &f.arg_value_prefix;
+-                    if (f.other_value != ChatValue::Json || info.resolves_to_string(pschema)) {
+-                        value = wrap(rule_ref("until-suffix"));
++                    if ((!strict && f.other_value != ChatValue::Json) || info.resolves_to_string(pschema)) {
++                        value = strict ? leaf(strict_tool_string(pschema, trim_ws(f.arg_value_suffix)))
++                                       : wrap(rule_ref("until-suffix"));
+                     } else {
++                        if (strict && f.other_value != ChatValue::Json && !f.typed_tags())
++                            throw std::invalid_argument("strict non-string arguments require a JSON-valued tool format");
++                        if (strict) {
++                            strict_tool_json_literals(pschema);
++                            strict_json_in_tags = true;
++                        }
+                         typed = true;
+                         const std::string sch = b.add_schema(
+                             "tool-" + name + "-arg-" + pname + "-schema", pschema);
+-                        value = alt({ seq({ wrap(leaf(sch)), space() }), wrap(rule_ref("until-suffix")) });
++                        value = strict ? seq({ wrap(leaf(sch)), space() })
++                                       : alt({ seq({ wrap(leaf(sch)), space() }), wrap(rule_ref("until-suffix")) });
+                         if (f.typed_tags()) vprefix = &f.arg_json_value_prefix;
+                     }
+                     G arm = wrap(seq({ wrap(seq({ lit(f.arg_prefix), wrap(lit(pname)),
+@@ -993,12 +1050,17 @@ int chat_format_grammar(const ChatFormat& f, const ChatGrammarRequest& req, Chat
+                     const std::string rule =
+                         b.add_rule("tool-" + name + "-arg-" + pname, render(arm));
+                     (required.count(pname) ? req_arms : opt_arms).push_back(rule_ref(rule));
++                    if (strict) {
++                        /* Declared order, each at most once, the required ones present. */
++                        G item = seq({ rule_ref(rule), space() });
++                        strict_arms.push_back(required.count(pname) ? item : opt(item));
++                    }
+                 }
+                 std::vector<G> any = req_arms;
+                 any.insert(any.end(), opt_arms.begin(), opt_arms.end());
+                 /* The generic arm for an undeclared name; not emitted for a tool that declares
+                  * no parameters, since it takes no arguments. */
+-                if (!any.empty()) {
++                if (!strict && !any.empty()) {
+                     G tag = f.typed_tags() ? alt({ lit(f.arg_value_prefix),
+                                                    lit(f.arg_json_value_prefix) })
+                                            : lit(f.arg_value_prefix);
+@@ -1015,6 +1077,7 @@ int chat_format_grammar(const ChatFormat& f, const ChatGrammarRequest& req, Chat
+                 G args = eps();
+                 if (!req_arms.empty()) args = seq({ any_arg, rep(seq({ space(), any_arg }), 0, -1) });
+                 else if (!opt_arms.empty()) args = seq({ eps(), rep(seq({ space(), any_arg }), 0, -1) });
++                if (strict) args = seq(std::move(strict_arms));
+ 
+                 /* Without a suffix the name ends where its arguments or close begin. */
+                 G open = wrap(seq({ lit(f.name_prefix), wrap(lit(name)),
+@@ -1058,6 +1121,27 @@ int chat_format_grammar(const ChatFormat& f, const ChatGrammarRequest& req, Chat
+                 b.add_rule("root", "tool-call");
+             }
+         });
++        if (any_strict_tool) {
++            auto replace = [&](const std::string& from, const std::string& to) {
++                size_t at = 0;
++                while ((at = out->text.find(from, at)) != std::string::npos) {
++                    out->text.replace(at, from.size(), to);
++                    at += to.size();
++                }
++            };
++            /* JSON-valued arguments may hold HTML or a literal closing tag: a '<' inside a JSON
++             * string must be a Unicode escape, so the tag parser never reads data as structure
++             * (JSON decoding restores it). Surrogate escapes are excluded too: a lone one is not
++             * Unicode, and a pair counts twice in a length rule. Numbers stay within the
++             * parser's finite range. These rewrite the vendored generator's own rules. */
++            const std::string chars = strict_json_in_tags ? R"([^<"\\\x7F\x00-\x1F\uD800-\uDFFF])"
++                                                          : R"([^"\\\x7F\x00-\x1F\uD800-\uDFFF])";
++            replace(R"([^"\\\x7F\x00-\x1F] | [\\] (["\\bfnrt] | "u" [0-9a-fA-F]{4}))",
++                    chars + R"( | [\\] (["\\bfnrt] | "u" ([0-9a-cA-Ce-fE-F] [0-9a-fA-F]{3} | [dD] [0-7] [0-9a-fA-F]{2})))");
++            replace(R"(("-"? integral-part) ("." decimal-part)? ([eE] [-+]? integral-part)? space)",
++                    R"("-"? ("0" | [1-9] [0-9]{0,17}) ("." [0-9]{1,18})? space)");
++            replace(R"(("-"? integral-part) space)", R"("-"? ("0" | [1-9] [0-9]{0,17}) space)");
++        }
+     } catch (const std::exception& e) {
+         if (why) *why = e.what();
+         return RAD_E_INVAL;
+diff --git a/core/text/chatfmt.h b/core/text/chatfmt.h
+index 56778c40..be157715 100644
+--- a/core/text/chatfmt.h
++++ b/core/text/chatfmt.h
+@@ -219,6 +219,11 @@ struct ChatGrammarRequest {
+      * then calls, nothing after), and `only_tool` when set restricts calls to that function. */
+     bool        require_call = false;
+     std::string only_tool;
++    /* --tool-strict-level: 0 off (the grammar above; a tool's `strict` is not read), 1 function (a
++     * tool with `"strict": true` has its parameters enforced: every required argument, no
++     * undeclared or repeated one, each value held to its schema with no raw fallback; an
++     * unsupported assertion is refused, tool_schema.h), 2 parameter (every tool as if strict). */
++    int         strict_level = 0;
+ };
+ 
+ struct ChatGrammar {
+diff --git a/core/text/tool_schema.cpp b/core/text/tool_schema.cpp
+new file mode 100644
+index 00000000..b5173905
+--- /dev/null
++++ b/core/text/tool_schema.cpp
+@@ -0,0 +1,193 @@
++#include "text/tool_schema.h"
++
++#include "llama/common/json-schema-to-grammar.h"
++#include <algorithm>
++#include <limits>
++#include <set>
++#include <stdexcept>
++#include <vector>
++
++namespace rad {
++namespace {
++using json = Json;
++
++bool annotation(const std::string& key) {
++    static const std::set<std::string> keys = {
++        "$schema", "$id", "title", "description", "default", "examples",
++        "deprecated", "readOnly", "writeOnly"
++    };
++    return keys.count(key) != 0;
++}
++
++[[noreturn]] void refuse(const std::string& reason) {
++    throw std::invalid_argument("strict tool schema: " + reason);
++}
++
++bool has_type(const json& types, const std::string& type) {
++    return types == type || (types.is_array() && std::find(types.begin(), types.end(), type) != types.end());
++}
++
++bool typed(const json& value, const json& types) {
++    if (types.is_null()) return true;
++    return (value.is_string() && has_type(types, "string")) ||
++           (value.is_boolean() && has_type(types, "boolean")) ||
++           (value.is_null() && has_type(types, "null")) ||
++           (value.is_object() && has_type(types, "object")) ||
++           (value.is_array() && has_type(types, "array")) ||
++           (value.is_number() && has_type(types, "number")) ||
++           (value.is_number_integer() && has_type(types, "integer"));
++}
++
++json expand(const json& schema, const json& root, std::set<std::string>& refs, int depth, size_t& work) {
++    if (depth > 64) refuse("schema/reference nesting exceeds 64 levels");
++    if (++work > 10000) refuse("expanded schema exceeds 10000 nodes");
++    if (schema.is_boolean()) return schema;
++    if (!schema.is_object()) refuse("expected an object or boolean schema");
++    if (schema.contains("$ref")) {
++        if (!schema["$ref"].is_string()) refuse("$ref must be a string");
++        const std::string ref = schema["$ref"];
++        if (!ref.starts_with("#/")) refuse("only local #/ references are supported");
++        for (const auto& [key, _] : schema.items())
++            if (key != "$ref" && !annotation(key)) refuse("assertions beside $ref are not supported");
++        if (!refs.insert(ref).second) refuse("recursive $ref is not supported");
++        json resolved = expand(root.at(json::json_pointer(ref.substr(1))), root, refs, depth + 1, work);
++        refs.erase(ref);
++        return resolved;
++    }
++    static const std::set<std::string> supported = {
++        "type", "properties", "required", "additionalProperties", "items",
++        "minItems", "maxItems", "minLength", "maxLength", "minimum", "maximum",
++        "exclusiveMinimum", "exclusiveMaximum", "enum", "const", "anyOf"
++    };
++    json out = schema;
++    out.erase("$defs"); out.erase("definitions");
++    for (const auto& [key, value] : schema.items()) {
++        if (key == "$defs" || key == "definitions" || annotation(key)) continue;
++        if (!supported.count(key)) refuse("unsupported assertion " + key);
++        if (key == "properties") {
++            if (!value.is_object()) refuse("properties must be an object");
++            for (const auto& [name, child] : value.items())
++                out[key][name] = expand(child, root, refs, depth + 1, work);
++        } else if (key == "items" || key == "additionalProperties") {
++            out[key] = expand(value, root, refs, depth + 1, work);
++        } else if (key == "anyOf") {
++            if (!value.is_array() || value.empty()) refuse("anyOf must be a nonempty array");
++            for (const auto& [other, _] : schema.items())
++                if (other != "anyOf" && other != "$defs" && other != "definitions" && !annotation(other))
++                    refuse("assertions beside anyOf are not supported");
++            for (size_t i = 0; i < value.size(); ++i) out[key][i] = expand(value[i], root, refs, depth + 1, work);
++        }
++    }
++    const json types = out.value("type", json());
++    if (out.contains("type") && (types.is_null() || (types.is_array() && types.empty())))
++        refuse("type must name at least one JSON type");
++    const std::vector<json> type_list = types.is_array() ? types.get<std::vector<json>>() : std::vector<json>{types};
++    for (const auto& type : type_list) {
++        if (types.is_array() && type.is_null()) refuse("a type array must contain type names");
++        if (!type.is_null() && (!type.is_string() ||
++            !std::set<std::string>{"object","array","string","number","integer","boolean","null"}.count(type.get<std::string>())))
++            refuse("unknown type");
++    }
++    for (const char* key : {"minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum"}) {
++        if (out.contains(key) && (types != "integer" || !out[key].is_number_integer()))
++            refuse(std::string(key) + " currently requires an integer schema and integer bound");
++        if (out.contains(key) && out[key].is_number_unsigned() &&
++            out[key].get<uint64_t>() > (uint64_t)std::numeric_limits<int64_t>::max())
++            refuse(std::string(key) + " exceeds the supported signed 64-bit range");
++    }
++    for (const char* key : {"minItems", "maxItems", "minLength", "maxLength"}) {
++        if (out.contains(key) && (!out[key].is_number_integer() || out[key].get<int64_t>() < 0 || out[key].get<int64_t>() > 200000))
++            refuse(std::string(key) + " must be an integer in [0, 200000]");
++        if (out.contains(key) && types != (std::string(key).find("Items") != std::string::npos ? "array" : "string"))
++            refuse(std::string(key) + " requires an explicit array/string type");
++    }
++    if (out.contains("items") && types != "array") refuse("items requires an explicit array type");
++    if ((out.contains("properties") || out.contains("required") || out.contains("additionalProperties")) &&
++        !types.is_null() && types != "object") refuse("object assertions require an object type");
++    if (out.contains("properties") || out.contains("required") || out.contains("additionalProperties") || types == "object") {
++        if (types.is_null()) out["type"] = "object";
++        if (!out.contains("properties")) out["properties"] = json::object();
++        if (out.contains("required")) {
++            if (!out["required"].is_array()) refuse("required must be an array");
++            for (const auto& key : out["required"])
++                if (!key.is_string() || !out["properties"].contains(key.get<std::string>()))
++                    refuse("required contains an undeclared property");
++        }
++        out["additionalProperties"] = false;
++    }
++    if (out.contains("const") || out.contains("enum")) {
++        for (const auto& [key, _] : out.items())
++            if (key != "const" && key != "enum" && key != "type" && !annotation(key))
++                refuse("assertions combined with enum/const are not supported");
++        if (out.contains("const") && out.contains("enum")) refuse("const and enum together are not supported");
++        const json values = out.contains("const") ? json::array({out["const"]}) : out["enum"];
++        if (!values.is_array() || values.empty()) refuse("enum must be a nonempty array");
++        for (const auto& value : values) if (!typed(value, types)) refuse("enum/const value conflicts with type");
++    }
++    return out;
++}
++
++}  // namespace
++
++Json strict_tool_schema(const Json& schema) {
++    std::set<std::string> refs;
++    size_t work = 0;
++    return expand(schema, schema, refs, 0, work);
++}
++
++std::string strict_tool_string(const Json& schema, const std::string& closing_tag) {
++    std::vector<std::string> values;
++    if (schema.contains("anyOf")) {
++        common_schema_info info;
++        for (const auto& branch : schema["anyOf"])
++            if (info.resolves_to_string(branch)) values.push_back(strict_tool_string(branch, closing_tag));
++        if (values.empty()) refuse("no string alternative can be represented in tagged arguments");
++    } else if (schema.contains("const") || schema.contains("enum")) {
++        const json choices = schema.contains("const") ? json::array({schema["const"]}) : schema["enum"];
++        for (const auto& value : choices) {
++            if (!value.is_string()) continue; // select only the representable string alternatives
++            const std::string text = value;
++            if (text.starts_with("<![CDATA[") || text.ends_with("]]>") ||
++                (!text.empty() && (text.front()=='\n' || text.front()=='\r' || text.back()=='\n' || text.back()=='\r')))
++                refuse("string enum/const has a boundary that the tagged value parser normalizes");
++            if (!closing_tag.empty() && text.find(closing_tag) != std::string::npos)
++                refuse("string enum/const contains the argument closing delimiter");
++            values.push_back(gbnf_format_literal(text));
++        }
++        if (values.empty()) refuse("enum/const has no string alternative");
++    } else {
++        for (const auto& [key, _] : schema.items())
++            if (key != "type" && !annotation(key))
++                refuse("tagged strings support type, enum and const; unsupported assertion " + key);
++        return "until-suffix";
++    }
++    std::string result = "(";
++    for (const auto& value : values) { if (result.size() > 1) result += " | "; result += value; }
++    return result + ")";
++}
++
++void strict_tool_json_literals(const Json& schema) {
++    auto literal = [&](auto&& self, const json& value) -> void {
++        if (value.is_string() && value.get<std::string>().find('<') != std::string::npos)
++            refuse("a JSON enum/const containing '<' cannot be embedded safely in tagged arguments");
++        if (value.is_object()) for (const auto& [key, child] : value.items()) {
++            if (key.find('<') != std::string::npos) refuse("a JSON constant key contains '<'");
++            self(self, child);
++        }
++        if (value.is_array()) for (const auto& child : value) self(self, child);
++    };
++    auto walk = [&](auto&& self, const json& node) -> void {
++        if (!node.is_object()) return;
++        if (node.contains("const")) literal(literal, node["const"]);
++        if (node.contains("enum")) literal(literal, node["enum"]);
++        if (node.contains("properties")) for (const auto& [key, child] : node["properties"].items()) {
++            if (key.find('<') != std::string::npos) refuse("a JSON property name contains '<'");
++            self(self, child);
++        }
++        if (node.contains("items")) self(self, node["items"]);
++        if (node.contains("anyOf")) for (const auto& child : node["anyOf"]) self(self, child);
++    };
++    walk(walk, schema);
++}
++
++}  // namespace rad
+diff --git a/core/text/tool_schema.h b/core/text/tool_schema.h
+new file mode 100644
+index 00000000..5bc7b986
+--- /dev/null
++++ b/core/text/tool_schema.h
+@@ -0,0 +1,23 @@
++/* tool_schema.h -- a tool's parameter schema as a strict tool grammar enforces it
++ * (--tool-strict-level; chatfmt.h, ChatGrammarRequest::strict_level).
++ *
++ * The supported subset: type, properties, required, additionalProperties (always made false),
++ * items, minItems/maxItems, minLength/maxLength, integer minimum/maximum and their exclusive forms,
++ * enum, const, anyOf and local $refs. Anything else throws std::invalid_argument naming it, so a
++ * strict request is refused rather than served with a relaxed constraint. */
++#pragma once
++#include "util/json.h"
++
++#include <string>
++
++namespace rad {
++
++/* The schema with local $refs expanded and object schemas closed; throws on what is unsupported. */
++Json strict_tool_schema(const Json& schema);
++/* The GBNF for a string-valued tagged argument: an enum's or const's literals, or `until-suffix`
++ * for a free string. `closing_tag` is the argument's closer, which no literal may contain. */
++std::string strict_tool_string(const Json& schema, const std::string& closing_tag);
++/* Throws where a JSON constant or property name holds '<', which a tagged format cannot carry. */
++void strict_tool_json_literals(const Json& schema);
++
++}  /* namespace rad */
+diff --git a/tests/config_test.cpp b/tests/config_test.cpp
+index 65683cbd..2e2141bd 100644
+--- a/tests/config_test.cpp
++++ b/tests/config_test.cpp
+@@ -122,6 +122,16 @@ TEST(thinking_reminder_cadence_rejects_nonpositive_or_noninteger_cli_values) {
+     CHECK(parse_fresh({"--thinking-wrapup", "sometimes"}) < 0);
+ }
+ 
++TEST(tool_strict_level_is_configurable_and_rejects_unknown_levels) {
++    for (const char* level : {"off", "function", "parameter"}) {
++        Config c;
++        CHECK_EQ(parse({"--tool-strict-level",level},&c),RAD_OK);
++        CHECK_EQ(c.tool_strict_level,std::string(level));
++    }
++    CHECK_EQ(Config{}.tool_strict_level,std::string("off"));
++    CHECK(parse_fresh({"--tool-strict-level","relaxed"}) < 0);
++}
++
+ TEST(an_empty_api_key_is_refused) {
+     CHECK_EQ(parse_fresh({ "--api-key", "" }), RAD_E_INVAL);
+     Config c;
+@@ -745,7 +755,7 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
+         { "--max-n", { "4" } }, { "--max-queued-requests", { "4096" } },
+         { "--max-stop-strings", { "8" } }, { "--max-stop-bytes", { "256" } },
+         { "--chat-template-kwargs", { "{\"enable_thinking\": false}" } },
+-        { "--reasoning-format", { "none" } }, { "--http-threads", { "4" } },
++        { "--reasoning-format", { "none" } }, { "--tool-strict-level", { "parameter" } }, { "--http-threads", { "4" } },
+         { "--read-timeout", { "10" } }, { "--write-timeout", { "10" } },
+         { "--keep-alive-timeout", { "2" } }, { "--max-body-mib", { "64" } },
+         { "--retry-after", { "2" } }, { "--image-min-pixels", { "1024" } },
+diff --git a/tests/server_test.cpp b/tests/server_test.cpp
+index 0774a2b7..519c0dd6 100644
+--- a/tests/server_test.cpp
++++ b/tests/server_test.cpp
+@@ -1423,6 +1423,62 @@ TEST(preserve_thinking_at_the_top_level_reaches_the_template) {
+ 
+ /* parallel_tool_calls reaches the template because it is the one tool-choice knob the generated
+  * grammar honours: it narrows the repetition rule rather than being advice. */
++/* --tool-strict-level: a strict request's grammar owns the call. It needs the grammar compiler,
++ * refuses a caller's grammar or response format beside it and a non-boolean `strict`; off reads
++ * no `strict` at all, so a request is served as before. */
++TEST(tool_strict_policy_and_function_strict_are_checked_at_admission) {
++    Fixture f;
++    const std::string body = R"({"messages":[{"role":"user","content":"hi"}],"tools":[{
++        "type":"function","function":{"name":"read","strict":true,
++        "parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}}
++    }]})";
++    CHECK_EQ(OaiLimits{}.tool_strict_level, std::string("off"));
++    OaiLimits lim=f.limits(); lim.tool_strict_level="parameter";
++    OaiRequest r; ApiError err;
++    CHECK_EQ(parse_chat_request(body,f.odeps(),lim,&r,&err),RAD_OK);
++    CHECK_EQ(f.tmpl.last_opt.tool_strict_level,std::string("parameter"));
++    auto d=f.odeps(); d.grammar=nullptr;
++    CHECK_EQ(parse_chat_request(body,d,lim,&r,&err),RAD_E_UNSUPPORTED);
++    lim.tool_strict_level="function";
++    CHECK_EQ(parse_chat_request(body,d,lim,&r,&err),RAD_E_UNSUPPORTED);
++    auto invalid=json::parse(body); invalid["tools"][0]["function"]["strict"]="yes";
++    CHECK_EQ(parse_chat_request(invalid.dump(),f.odeps(),lim,&r,&err),RAD_E_INVAL);
++    CHECK_EQ(err.param,std::string("tools[].function.strict"));
++    auto conflict=json::parse(body); conflict["response_format"]=json{{"type","json_object"}};
++    CHECK_EQ(parse_chat_request(conflict.dump(),f.odeps(),lim,&r,&err),RAD_E_INVAL);
++    CHECK_EQ(err.param,std::string("tools"));
++    conflict=json::parse(body); conflict["grammar"]="root ::= \"x\"";
++    CHECK_EQ(parse_chat_request(conflict.dump(),f.odeps(),lim,&r,&err),RAD_E_INVAL);
++    CHECK_EQ(err.param,std::string("tools"));
++    /* off: none of the above is strict. */
++    lim.tool_strict_level="off";
++    OaiRequest plain; ApiError perr;
++    CHECK_EQ(parse_chat_request(body,f.odeps(),lim,&plain,&perr),RAD_OK);
++    CHECK_EQ(f.tmpl.last_opt.tool_strict_level,std::string("off"));
++    CHECK_EQ(parse_chat_request(invalid.dump(),f.odeps(),lim,&plain,&perr),RAD_OK);
++}
++
++TEST(responses_and_messages_tools_preserve_strictness_through_chat_admission) {
++    Fixture f; std::string chat; ApiError err; OaiRequest r;
++    OaiLimits lim=f.limits(); lim.tool_strict_level="function";
++    const std::string body=R"({"input":"hi","tools":[
++      {"type":"function","name":"read","strict":true,"parameters":{"type":"object"}},
++      {"type":"namespace","name":"fs","tools":[
++        {"type":"function","name":"write","strict":false,"parameters":{"type":"object"}}
++      ]}]})";
++    CHECK_OK(responses_to_chat(body,lim,&chat,nullptr,&err));
++    const auto converted=json::parse(chat);
++    CHECK(converted["tools"][0]["function"]["strict"]==json(true));
++    CHECK(converted["tools"][1]["function"]["strict"]==json(false));
++    auto d=f.odeps(); d.grammar=nullptr;
++    CHECK_EQ(parse_chat_request(chat,d,lim,&r,&err),RAD_E_UNSUPPORTED);
++    CHECK_OK(anthropic_to_chat(R"({"messages":[{"role":"user","content":"hi"}],"tools":[
++      {"name":"read","strict":true,"input_schema":{"type":"object"}}
++    ]})",lim,&chat,nullptr,&err));
++    CHECK(json::parse(chat)["tools"][0]["function"]["strict"]==json(true));
++    CHECK_EQ(parse_chat_request(chat,d,lim,&r,&err),RAD_E_UNSUPPORTED);
++}
++
+ TEST(parallel_tool_calls_false_reaches_the_template) {
+     Fixture f;
+     f.sched.reply = "TOOL:a:{}";
+diff --git a/tests/tool_schema_test.cpp b/tests/tool_schema_test.cpp
+new file mode 100644
+index 00000000..98da1c90
+--- /dev/null
++++ b/tests/tool_schema_test.cpp
+@@ -0,0 +1,240 @@
++#include "rad_test.h"
++#include "text/chatfmt.h"
++#include "text/chatparse.h"
++#include "text/tool_schema.h"
++#include "sample/gbnf.h"
++#include "sample/vocab_view.h"
++#include "server/adapters.h"
++#include "util/json.h"
++#include <filesystem>
++#include <fstream>
++#include <sstream>
++
++using namespace rad;
++using json = Json;
++
++namespace {
++/* Qwen3.8's template: XML parameters, a JSON-valued tag for non-string values. */
++ChatFormat format() {
++    const std::filesystem::path base(RAD_CHAT_FIXTURES);
++    std::ifstream input(base / "qwen3.8/chat_template.jinja");
++    std::ostringstream source; source << input.rdbuf();
++    ChatFormat result; std::string why, refused;
++    if (chat_format_from_template(source.str(), "", "<|im_end|>",
++                                 &result, &refused, &why) < 0 || !refused.empty())
++        ::radtest::fail(__FILE__, __LINE__, why + refused);
++    return result;
++}
++
++json tools() {
++    return json::parse(R"([{"type":"function","function":{"name":"fetch","parameters":{
++      "type":"object","properties":{
++        "format":{"type":"string","enum":["text","json"]},
++        "count":{"type":"integer","minimum":1,"maximum":9},
++        "flag":{"type":"boolean"},
++        "data":{"type":"object","properties":{"text":{"type":"string"}},"required":["text"]}
++      },"required":["format","count"],"additionalProperties":false}}}])");
++}
++
++SimpleVocab vocabulary() {
++    SimpleVocab v;
++    for (int c = 32; c < 127; ++c) v.add(std::string(1, (char)c));
++    v.add("\n"); v.add("<eos>", true);
++    return v;
++}
++
++int admits(const std::string& grammar, const std::string& text) {
++    const SimpleVocab v = vocabulary();
++    std::unique_ptr<GbnfGrammar> g; std::string why;
++    if (GbnfGrammar::create(grammar, "root", &v, false, {}, {}, &g, &why) < 0) {
++        ::radtest::fail(__FILE__, __LINE__, why); return -1;
++    }
++    return g->accept_str(text) >= 0 && g->complete() ? 1 : 0;
++}
++
++std::string argument(const ChatFormat& f, const std::string& key, const std::string& value) {
++    return f.arg_prefix + key + f.arg_name_suffix + f.arg_value_prefix + value + f.arg_value_suffix;
++}
++std::string call(const ChatFormat& f, const std::string& args, const std::string& name = "fetch") {
++    return f.call_open + f.name_prefix + name + f.name_suffix + args + f.call_end + f.call_close;
++}
++/* `level`: ChatGrammarRequest::strict_level, 2 (parameter) unless named. */
++ChatGrammar grammar(const ChatFormat& f, const json& ts, int level = 2) {
++    ChatGrammarRequest request; request.tools = &ts; request.strict_level = level;
++    ChatGrammar result; std::string why;
++    if (chat_format_grammar(f, request, &result, &why) < 0)
++        ::radtest::fail(__FILE__, __LINE__, why);
++    return result;
++}
++} // namespace
++
++TEST(strict_tool_grammars_enforce_the_schema) {
++    {
++        const ChatFormat f = format();
++        const json ts = tools();
++        const auto g = grammar(f, ts);
++        REQUIRE(!g.text.empty()); CHECK(g.lazy); CHECK(!g.trigger_words.empty());
++        const auto fmt = argument(f, "format", "text"), count = argument(f, "count", "3");
++        CHECK_EQ(admits(g.text, call(f, fmt + count)), 1);
++        CHECK_EQ(admits(g.text, call(f, fmt + count + argument(f,"flag","true"))), 1);
++        for (const auto& bad : {
++            call(f, count), call(f, fmt), call(f, ""),
++            call(f, argument(f,"format","xml") + count),
++            call(f, fmt + argument(f,"count","\"3\"")),
++            call(f, fmt + argument(f,"count","oops")),
++            call(f, fmt + argument(f,"count","0")),
++            call(f, fmt + argument(f,"count","10")),
++            call(f, fmt + count + argument(f,"unknown","x")),
++            call(f, fmt + fmt + count),
++            call(f, fmt + count + argument(f,"flag","true") + argument(f,"flag","false")),
++            call(f, fmt + count + argument(f,"flag","\"true\"")),
++            call(f, fmt + count + argument(f,"data","{}")),
++            call(f, fmt + count + argument(f,"data","{\"text\":3}")),
++            call(f, fmt + count, "not_a_tool")
++        }) CHECK_EQ(admits(g.text, bad), 0);
++        CHECK_EQ(admits(g.text, call(f, fmt + count + argument(f,"data","{\"text\":\"OK\"}"))), 1);
++    }
++}
++
++TEST(strict_tools_mask_illegal_tokens_and_restore_state_after_speculation) {
++    {
++        const ChatFormat f = format(); const auto g = grammar(f, tools());
++        const SimpleVocab v = vocabulary();
++        std::unique_ptr<GbnfGrammar> state; std::string why;
++        REQUIRE_EQ(GbnfGrammar::create(g.text,"root",&v,true,g.trigger_words,{},&state,&why),RAD_OK);
++        auto feed = [&](const std::string& text) -> int {
++            std::vector<int32_t> tokens;
++            if (v.tokenize(text,&tokens) < 0) return RAD_E_INVAL;
++            for (int32_t token : tokens) { const int st=state->accept_token(token); if (st<0) return st; }
++            return RAD_OK;
++        };
++        CHECK_OK(feed("Reason freely before the tool call. "));
++        CHECK(state->awaiting_trigger());
++        const std::string prefix = f.call_open + f.name_prefix + "fetch" + f.name_suffix +
++                                  f.arg_prefix + "format" + f.arg_name_suffix + f.arg_value_prefix;
++        CHECK_OK(feed(prefix)); CHECK(!state->awaiting_trigger());
++        std::vector<uint32_t> before((v.n_tokens()+31)/32), after(before.size());
++        CHECK_OK(state->fill_mask(before.data(),before.size()));
++        auto allowed = [&](int id) { return (before[id/32] >> (id%32)) & 1u; };
++        CHECK(allowed('t'-32)); CHECK(allowed('j'-32)); CHECK(!allowed('x'-32));
++        CHECK(!allowed(v.n_tokens()-1)); // cannot finish while required arguments are missing
++        state->push_state(); CHECK_OK(feed("json"));
++        CHECK_OK(state->rollback()); CHECK_OK(state->fill_mask(after.data(),after.size()));
++        CHECK(before == after);
++        CHECK_OK(feed("text" + f.arg_value_suffix + argument(f,"count","2") +
++                      f.call_end + f.call_close));
++        CHECK(state->complete());
++    }
++}
++
++TEST(strict_json_arguments_escape_tag_delimiters_and_round_trip) {
++    {
++        const ChatFormat f = format(); const json ts = tools(); const auto g = grammar(f, ts);
++        const std::string first = argument(f,"format","text") + argument(f,"count","3");
++        const std::string bad = call(f,first + argument(f,"data","{\"text\":\"<p>hello</p>\"}"));
++        CHECK_EQ(admits(g.text,bad),0);
++        const std::string good = call(f,first + argument(f,"data",R"({"text":"\u003cp>hello\u003c/p>"})"));
++        CHECK_EQ(admits(g.text,good),1);
++        std::shared_ptr<const ReplyFormat> rf; std::string why;
++        REQUIRE_EQ(ReplyFormat::compile(f,&rf,&why),RAD_OK);
++        ReplyOptions ro; ro.tools=&ts;
++        std::shared_ptr<const ReplyParser> rp;
++        REQUIRE_EQ(ReplyParser::create(rf,ro,&rp,&why),RAD_OK);
++        const auto result = reply_parse(*rp,good);
++        REQUIRE_EQ(result.calls.size(),size_t(1));
++        CHECK_EQ(json::parse(result.calls[0].arguments)["data"]["text"].get<std::string>(),std::string("<p>hello</p>"));
++    }
++}
++
++TEST(strict_tool_schemas_refuse_unsupported_assertions_instead_of_relaxing_them) {
++    const ChatFormat f = format();
++    for (const auto& schema : {
++        R"({"type":"string","pattern":"^x+$"})", R"({"type":"string","minLength":2})",
++        R"({"type":"number","minimum":0})", R"({"type":"array","uniqueItems":true})",
++        R"({"oneOf":[{"type":"string"},{"type":"string"}]})",
++        R"({"type":"object","required":["missing"]})",
++        R"({"type":"string","enum":["<![CDATA[x]]>"]})",
++        R"({"type":"string","enum":["\nx"]})",
++        R"({"type":"integer","minimum":9223372036854775808})"
++    }) {
++        json ts = tools(); ts[0]["function"]["parameters"]["properties"]["format"] = json::parse(schema);
++        ChatGrammarRequest req; req.tools=&ts; req.strict_level=2;
++        ChatGrammar g; std::string why;
++        CHECK(chat_format_grammar(f,req,&g,&why)<0); CHECK(!why.empty());
++    }
++    json ts = tools();
++    ts[0]["function"]["parameters"]["$defs"]["local"] = json::parse(R"({"type":"string","enum":["text","json"]})");
++    ts[0]["function"]["parameters"]["properties"]["format"] = json::parse(R"({"$ref":"#/$defs/local"})");
++    CHECK(!grammar(f,ts).text.empty());
++    /* A tool's own "strict": true under function; off does not read it. */
++    ts[0]["function"]["strict"] = true;
++    CHECK_EQ(admits(grammar(f,ts,1).text,call(f,argument(f,"count","2"))),0);
++    CHECK_EQ(admits(grammar(f,ts,0).text,call(f,argument(f,"count","2"))),1);
++    ts[0]["function"]["strict"] = false;
++    CHECK_EQ(admits(grammar(f,ts,1).text,call(f,argument(f,"count","2"))),1);
++}
++
++TEST(strict_policy_controls_the_real_chat_bridge_and_keeps_auto_calls_lazy) {
++    std::ifstream input(std::filesystem::path(RAD_CHAT_FIXTURES)/"qwen3.8/chat_template.jinja");
++    std::ostringstream source; source << input.rdbuf();
++    VocabBuild vb; vb.tokens={"a","<|im_end|>"}; vb.types={RAD_TT_NORMAL,RAD_TT_CONTROL};
++    vb.eos=1; vb.chat_template=source.str();
++    Vocab vocab; CHECK_OK(vocab.load(std::move(vb)));
++    server::ChatTemplateBridge bridge; CHECK_OK(bridge.init(vocab));
++    const json messages=json::array({json{{"role","user"},{"content","Fetch three items."}}});
++    json ts=tools();
++    /* off and function without a strict tool: the call-format grammar as before, undeclared
++     * arguments admitted. parameter: every tool strict. All lazy for tool_choice auto. */
++    std::string off_grammar;
++    for (const std::string level : {"off","function","parameter"}) {
++        server::ChatRenderOptions options; options.tool_strict_level=level;
++        server::ChatRender render; std::string why;
++        CHECK_OK(bridge.apply(messages,ts,options,&render,&why));
++        CHECK(!render.grammar.empty());
++        CHECK(render.grammar_lazy);
++        CHECK_EQ(render.grammar.find("arg-undeclared")==std::string::npos,level=="parameter");
++        if (level=="off") off_grammar=render.grammar;
++        if (level=="function") CHECK(render.grammar==off_grammar);
++    }
++    ts[0]["function"]["strict"]=true;
++    server::ChatRenderOptions options; options.tool_strict_level="off";
++    server::ChatRender render; std::string why;
++    CHECK_OK(bridge.apply(messages,ts,options,&render,&why));
++    CHECK(render.grammar==off_grammar);
++    options.tool_strict_level="function";
++    CHECK_OK(bridge.apply(messages,ts,options,&render,&why));
++    CHECK(render.grammar.find("arg-undeclared")==std::string::npos); CHECK(render.grammar_lazy);
++    options.tool_choice="required"; options.tool_name="fetch";
++    CHECK_OK(bridge.apply(messages,ts,options,&render,&why)); CHECK(!render.grammar_lazy);
++}
++
++TEST(strict_json_object_dialects_enforce_parameters_and_refuse_non_json_strings) {
++    ChatFormat f; f.args_form=ChatArgs::Object; f.name_prefix="[CALL]";
++    f.triggers={"[CALL]"};
++    const auto g=grammar(f,tools());
++    CHECK_EQ(admits(g.text,R"([CALL]fetch{"format":"text","count":2})"),1);
++    CHECK_EQ(admits(g.text,R"([CALL]fetch{"format":"xml","count":2})"),0);
++    CHECK_EQ(admits(g.text,R"([CALL]fetch{"count":2})"),0);
++    f.object_string_open="<s>"; f.object_string_close="</s>";
++    const json ts=tools(); ChatGrammarRequest req; req.tools=&ts; req.strict_level=2;
++    ChatGrammar result; std::string why;
++    CHECK(chat_format_grammar(f,req,&result,&why)<0);
++}
++
++TEST(strict_json_values_are_unicode_safe_and_finite_for_the_runtime_parser) {
++    const ChatFormat f=format();
++    json ts=tools();
++    ts[0]["function"]["parameters"]["properties"]["data"]["properties"]["text"]["minLength"]=2;
++    ts[0]["function"]["parameters"]["properties"]["data"]["properties"]["amount"]=json{{"type","number"}};
++    const auto g=grammar(f,ts);
++    const auto lead=argument(f,"format","text")+argument(f,"count","2");
++    CHECK_EQ(admits(g.text,call(f,lead+argument(f,"data",R"({"text":"hi","amount":0.75})"))),1);
++    CHECK_EQ(admits(g.text,call(f,lead+argument(f,"data",R"({"text":"hi","amount":1e999})"))),0);
++    CHECK_EQ(admits(g.text,call(f,lead+argument(f,"data",R"({"text":"\ud800"})"))),0);
++    CHECK_EQ(admits(g.text,call(f,lead+argument(f,"data",R"({"text":"\ud83d\ude00"})"))),0);
++    // A real UTF-8 supplementary character is one character, not two UTF-16 escapes.
++    CHECK_EQ(admits(g.text,call(f,lead+argument(f,"data","{\"text\":\"😀\"}"))),0);
++    CHECK_EQ(admits(g.text,call(f,lead+argument(f,"data","{\"text\":\"😀a\"}"))),1);
++}
++
++RAD_TEST_MAIN()
+-- 
+2.53.0
+

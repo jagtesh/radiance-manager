@@ -1,0 +1,579 @@
+From 57ce013c041339d8520a1e79079c3e5d7f30ad0b Mon Sep 17 00:00:00 2001
+From: Jagtesh Chadha <27375+jagtesh@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 00:36:05 +0000
+Subject: [PATCH 31/33] server: thinking wrap-up, one reminder to finish
+ reasoning then the block closed
+
+--thinking-wrapup on|off (YAML key thinking-wrapup; default off),
+--thinking-wrapup-start N (default 8000) and --thinking-wrapup-interval N
+(default 1000) are the chat endpoint's defaults for the request fields
+`thinking_wrapup`, `thinking_wrapup_start` and `thinking_wrapup_interval`.
+
+With it on, once a reply's reasoning body reaches `start` tokens the
+sampler forces a short reminder into the reasoning ("I need to wrap up
+now. Finish the essential reasoning, then give the final answer or tool
+call. ..."), and if the block is still open `interval` tokens after the
+reminder began it is closed, as thinking_token_budget closes it, so the
+answer follows. Unlike a bare budget the model is told first and usually
+closes the block itself, in a state to answer.
+
+The reminder is given once: repeated identical reminders made the model
+copy them and loop. Its tokens count as reasoning. It follows each
+speculative path and never resumes a partial reminder on a wrong one. A
+caller's thinking_token_budget, a non-lazy grammar and suppressed tokens
+keep their authority (the reminder is skipped where it would conflict);
+an unknown reasoning span skips it, and a request that asks for it there
+is refused with 400.
+
+Radman: candidate
+---
+ core/config.cpp         |  17 ++++++
+ core/engine.cpp         |   3 +
+ core/rad_core.h         |  12 ++++
+ core/sample/sampler.cpp |  34 ++++++++++--
+ core/server/admin.cpp   |   3 +
+ core/server/oai.cpp     |  45 +++++++++++++++
+ core/server/oai.h       |   6 ++
+ core/server/server.cpp  |   3 +
+ core/server/server.h    |   4 ++
+ tests/config_test.cpp   |  29 ++++++++++
+ tests/sample_test.cpp   | 120 ++++++++++++++++++++++++++++++++++++++++
+ tests/server_test.cpp   |  62 +++++++++++++++++++++
+ 12 files changed, 333 insertions(+), 5 deletions(-)
+
+diff --git a/core/config.cpp b/core/config.cpp
+index 55f11533..ffec814a 100644
+--- a/core/config.cpp
++++ b/core/config.cpp
+@@ -413,6 +413,12 @@ static const Flag g_flags[] = {
+     "                                    N reasoning tokens the reasoning block is closed and the answer follows,\n"
+     "                                    so a client's max_tokens is not spent on reasoning alone. Unset is no\n"
+     "                                    limit. Needs a reasoning block that ends in one token, as </think> is" },
++    { "--thinking-wrapup",    "MODE",   "on | off (default): remind long reasoning once to wrap up, then\n"
++    "                                    end the reasoning block if it is still open. The default for chat\n"
++    "                                    requests that do not set `thinking_wrapup`" },
++    { "--thinking-wrapup-start", "N",   "reasoning tokens before the reminder (default 8000)" },
++    { "--thinking-wrapup-interval", "N", "reasoning tokens from the reminder to the forced end of reasoning\n"
++    "                                    (default 1000)" },
+     { "--typical-p",          "F",      "default typical_p, (0, 1]. This flag and the eleven below set the default\n"
+     "                                    for requests that do not name the field; a request that names it wins" },
+     { "--presence-penalty",   "F",      "default presence_penalty, [-2, 2]" },
+@@ -1326,6 +1332,14 @@ int config_parse(int argc, char** argv, Config* c) {
+             }
+         }
+         else if (S("--thinking-token-budget")) { if (!num(0, INT32_MAX, &c->thinking_token_budget)) return RAD_E_INVAL; }
++        else if (S("--thinking-wrapup")) {
++            if (!(v = need(i))) return RAD_E_INVAL;
++            if      (!std::strcmp(v, "on"))  c->thinking_wrapup = true;
++            else if (!std::strcmp(v, "off")) c->thinking_wrapup = false;
++            else { RAD_ERR("--thinking-wrapup takes on or off, not '%s'", v); return RAD_E_INVAL; }
++        }
++        else if (S("--thinking-wrapup-start"))    { if (!num(1, INT32_MAX, &c->thinking_wrapup_start)) return RAD_E_INVAL; }
++        else if (S("--thinking-wrapup-interval")) { if (!num(1, INT32_MAX, &c->thinking_wrapup_interval)) return RAD_E_INVAL; }
+         else if (S("--generation-config"))     { if (!(v = need(i))) return RAD_E_INVAL;
+                                                  c->generation_config = v; }
+         else if (S("--override-chat-template")) { if (!(v = need(i))) return RAD_E_INVAL;
+@@ -2020,6 +2034,9 @@ const ShowRow kShow[] = {
+     { "--reasoning-effort-map", [](const Config& c) { return joined(c.reasoning_effort_map, "="); } },
+     { "--thinking-token-budget", [](const Config& c) {
+           return c.thinking_token_budget < 0 ? std::string("none") : num(c.thinking_token_budget); } },
++    { "--thinking-wrapup",    [](const Config& c) { return onoff(c.thinking_wrapup); } },
++    { "--thinking-wrapup-start", [](const Config& c) { return num(c.thinking_wrapup_start); } },
++    { "--thinking-wrapup-interval", [](const Config& c) { return num(c.thinking_wrapup_interval); } },
+     { "--typical-p",          [](const Config& c) { return opt(c.sample_typical_p, "the request default"); } },
+     { "--presence-penalty",   [](const Config& c) { return opt(c.sample_pres_penalty, "the request default"); } },
+     { "--frequency-penalty",  [](const Config& c) { return opt(c.sample_freq_penalty, "the request default"); } },
+diff --git a/core/engine.cpp b/core/engine.cpp
+index 4eb325ad..6c389e97 100644
+--- a/core/engine.cpp
++++ b/core/engine.cpp
+@@ -4043,6 +4043,9 @@ int Engine::run_server() {
+     o.default_reasoning_effort = cfg_.reasoning_effort;
+     o.reasoning_effort_map = cfg_.reasoning_effort_map;
+     o.default_thinking_budget = cfg_.thinking_token_budget;
++    o.thinking_wrapup = cfg_.thinking_wrapup;
++    o.thinking_wrapup_start = cfg_.thinking_wrapup_start;
++    o.thinking_wrapup_interval = cfg_.thinking_wrapup_interval;
+     if (!gen_) {
+         /* The four sampler defaults a file can state: the served value and, per field, its
+          * source. A generator samples by its own rules and serves no text requests. */
+diff --git a/core/rad_core.h b/core/rad_core.h
+index d31360df..f6acd570 100644
+--- a/core/rad_core.h
++++ b/core/rad_core.h
+@@ -701,6 +701,12 @@ struct SamplingParams {
+      * `thinking_token_budget`). A budget needs a known span; the server refuses one otherwise. */
+     ReasoningSpan reasoning;
+     int32_t       thinking_budget = -1;
++    /* --thinking-wrapup: `thinking_nudge`, the reminder's tokens, is forced once the body reaches
++     * `thinking_nudge_at` tokens, and the block is closed `thinking_nudge_interval` body tokens
++     * after the reminder began (never before it is complete). Empty is off. */
++    int32_t              thinking_nudge_at = -1;
++    int32_t              thinking_nudge_interval = 1000;
++    std::vector<int32_t> thinking_nudge;
+ 
+     /* A lazy grammar constrains nothing until a trigger fires. That is the only way to enforce a
+      * tool-calling template: free prose until the model starts a call, grammar-shaped after. Treat
+@@ -1346,6 +1352,12 @@ struct Config {
+     std::map<std::string, std::string> reasoning_effort_map;
+     /* --thinking-token-budget: the chat endpoint's default `thinking_token_budget`, -1 for none. */
+     int64_t     thinking_token_budget = -1;
++    /* --thinking-wrapup on|off, --thinking-wrapup-start N, --thinking-wrapup-interval N: the chat
++     * endpoint's default `thinking_wrapup` (one reminder after N reasoning tokens, the block
++     * closed the interval later). Off by default. */
++    bool        thinking_wrapup = false;
++    int64_t     thinking_wrapup_start = 8000;
++    int64_t     thinking_wrapup_interval = 1000;
+     int         port = 8000;
+     /* --api-key: the bearer key every request but the probes and the dashboard page must carry.
+      * Empty serves without one. */
+diff --git a/core/sample/sampler.cpp b/core/sample/sampler.cpp
+index e45837b5..2455fdb1 100644
+--- a/core/sample/sampler.cpp
++++ b/core/sample/sampler.cpp
+@@ -563,7 +563,8 @@ int Sampler::check_request(const SamplingParams& sp, std::string* why) const {
+                                  "sample_temp (over the candidates, for temperature last)");
+     if (!missing) missing = need(dry_on(sp), op_dry_, "sample_dry");
+     if (!missing) missing = need(ngram_ban_on(sp), op_ngram_ban_, "sample_ngram_ban");
+-    if (!missing) missing = need(!sp.grammar.empty() || sp.thinking_budget >= 0, op_mask_,
++    if (!missing) missing = need(!sp.grammar.empty() || sp.thinking_budget >= 0 ||
++                                 !sp.thinking_nudge.empty(), op_mask_,
+                                  "sample_mask");
+     if (!missing) missing = need(penalties_on(sp), op_penalties_, "sample_penalties");
+     if (missing) {
+@@ -855,7 +856,8 @@ int Sampler::build_step(const std::vector<Request*>& reqs, int64_t step) {
+ 
+         /* The reasoning budget is walked over the window like the grammar: position k is
+          * judged by the committed reply plus drafts 0..k-1. */
+-        const bool budget = st && (sp.thinking_budget >= 0 || st->loop_close) && sp.reasoning.known();
++        const bool budget = st && (sp.thinking_budget >= 0 || !sp.thinking_nudge.empty() || st->loop_close) &&
++                            sp.reasoning.known();
+         ReasoningCount think;
+         if (budget) {
+             if (st->think_seen > (size_t)n_out) {
+@@ -1129,9 +1131,31 @@ int Sampler::build_step(const std::vector<Request*>& reqs, int64_t step) {
+             }
+             if (pushed) RAD_TRY(gr->rollback());   /* back to the committed state for the next row */
+ 
+-            if (budget && think.inside() &&
+-                (st->loop_close || (sp.thinking_budget >= 0 && think.body >= sp.thinking_budget)))
+-                force_close(p, row, sp.reasoning.close);
++            if (budget && think.inside()) {
++                const int64_t pos = n_out + dk;
++                /* --thinking-wrapup: one reminder, then the block is closed. */
++                const bool nudged = !sp.thinking_nudge.empty() && think.body >= sp.thinking_nudge_at;
++                const int64_t index = nudged ? think.body - sp.thinking_nudge_at : -1;
++                const bool close = st->loop_close ||
++                                   (sp.thinking_budget >= 0 && think.body >= sp.thinking_budget) ||
++                                   (nudged && index >= std::max<int64_t>(sp.thinking_nudge_interval,
++                                                                         (int64_t)sp.thinking_nudge.size()));
++                int32_t forced = close ? sp.reasoning.close : -1;
++                if (!close && nudged && index < (int64_t)sp.thinking_nudge.size()) {
++                    /* Never resume a partial reminder after a grammar or suppression refused an
++                     * earlier token of it, or on a wrong draft path. */
++                    bool prefix = true;
++                    for (int64_t j = 0; prefix && j < index; ++j) {
++                        const int64_t at = pos - index + j;
++                        prefix = at >= 0 && (at < n_out ? r->output[at] : anc[at - n_out]) ==
++                                                              sp.thinking_nudge[(size_t)j];
++                    }
++                    if (prefix) forced = sp.thinking_nudge[(size_t)index];
++                }
++                if (forced >= 0 && (close || std::find(sp.suppress_tokens.begin(), sp.suppress_tokens.end(),
++                                                       forced) == sp.suppress_tokens.end()))
++                    force_close(p, row, forced);
++            }
+             if (!sp.suppress_tokens.empty()) suppress(p, row, sp.suppress_tokens);
+ 
+             if (want_lp) {
+diff --git a/core/server/admin.cpp b/core/server/admin.cpp
+index 2c8b50dd..8e2e4b02 100644
+--- a/core/server/admin.cpp
++++ b/core/server/admin.cpp
+@@ -491,6 +491,9 @@ HttpResponse Server::handle_server_info(const HttpRequest& req) {
+     defs["reasoning_effort_map"] = std::move(emap);
+     defs["thinking_token_budget"] = opt_.default_thinking_budget < 0
+                                         ? json(nullptr) : json(opt_.default_thinking_budget);
++    defs["thinking_wrapup"] = opt_.thinking_wrapup;
++    defs["thinking_wrapup_start"] = opt_.thinking_wrapup_start;
++    defs["thinking_wrapup_interval"] = opt_.thinking_wrapup_interval;
+     json kw = json::object();
+     for (const auto& [k, v] : opt_.default_template_kwargs) {
+         json parsed = json::parse(v, nullptr, false);
+diff --git a/core/server/oai.cpp b/core/server/oai.cpp
+index 6265ef10..b4371b71 100644
+--- a/core/server/oai.cpp
++++ b/core/server/oai.cpp
+@@ -286,6 +286,7 @@ const char* kAcceptedChat[] = {
+     "chat_template_kwargs", "reasoning_effort", "reasoning", "thinking",
+     "enable_thinking", "preserve_thinking",
+     "thinking_token_budget", "thinking_budget", "thinking_budget_tokens",
++    "thinking_wrapup", "thinking_wrapup_start", "thinking_wrapup_interval",
+     "reasoning_budget_tokens", "reasoning_format", "continue_final_message",
+     "functions", "function_call",
+     /* Unlimited-OCR's picture modes: which of the checkpoint's two a request's pictures get. */
+@@ -2062,6 +2063,49 @@ static int parse_thinking_budget(const json& b, const OaiDeps& d, const OaiLimit
+     return RAD_OK;
+ }
+ 
++/* `thinking_wrapup`: one reminder at `start` reasoning tokens, the reasoning block forced closed
++ * `interval` tokens after the reminder began. Both count reasoning-body tokens, the reminder's own
++ * included. The reminder is not repeated: repeated identical reminders are text a model learns to
++ * copy, and guidance alone never ends a loop. A caller's non-lazy grammar or suppressed tokens keep
++ * their authority: the reminder is then skipped. */
++static int parse_thinking_wrapup(const json& b, const OaiDeps& d, const OaiLimits& lim,
++                                 OaiRequest* out, ApiError* err) {
++    bool enabled = lim.thinking_wrapup;
++    if (!get_bool(b, "thinking_wrapup", &enabled, err)) return RAD_E_INVAL;
++    int64_t start = lim.thinking_wrapup_start, interval = lim.thinking_wrapup_interval;
++    if (!get_int(b, "thinking_wrapup_start", &start, err) ||
++        !get_int(b, "thinking_wrapup_interval", &interval, err)) return RAD_E_INVAL;
++    if (start < 1 || interval < 1 || start > INT32_MAX || interval > INT32_MAX) {
++        *err = err_bad(start < 1 || start > INT32_MAX ? "thinking_wrapup_start" : "thinking_wrapup_interval",
++                       "must be between 1 and 2147483647");
++        return RAD_E_INVAL;
++    }
++    if (!enabled) return RAD_OK;
++    auto& sp = out->sp;
++    if (!sp.reasoning.known()) {
++        if (b.contains("thinking_wrapup") && b["thinking_wrapup"] == true) {
++            *err = err_unsupported("thinking_wrapup", "the reasoning span is unknown");
++            return RAD_E_UNSUPPORTED;
++        }
++        return RAD_OK;
++    }
++    static const std::string reminder =
++        "\n\nI need to wrap up now. Finish the essential reasoning, then give the final answer "
++        "or tool call. Anything unresolved can be handled in the next iteration; briefly "
++        "note it in the final response.\n\n";
++    if (!d.tok || (!sp.grammar.empty() && !sp.grammar_lazy)) return RAD_OK;
++    auto tokens = d.tok->encode(reminder, false, false);
++    if (tokens.empty()) return RAD_OK;
++    for (int32_t token : tokens)
++        if (std::find(sp.suppress_tokens.begin(), sp.suppress_tokens.end(), token) != sp.suppress_tokens.end())
++            return RAD_OK;
++    sp.thinking_nudge_at = (int32_t)start;
++    /* The reminder is finished before the block is closed, even for a tiny configured interval. */
++    sp.thinking_nudge_interval = (int32_t)std::max<int64_t>(interval, (int64_t)tokens.size());
++    sp.thinking_nudge = std::move(tokens);
++    return RAD_OK;
++}
++
+ /* Logprobs, in each endpoint's spelling, into one count.
+  *
+  *   chat         `logprobs` true, with `top_logprobs` alternatives (0 when absent, OpenAI's default)
+@@ -2546,6 +2590,7 @@ int parse_chat_request(const std::string& body, const OaiDeps& d, const OaiLimit
+                   render.generation_prompt.size(), (long long)p.history_end, p.tokens.size());
+     }
+     RAD_TRY(clamp_max_tokens(p.tokens.size(), lim, "messages", out, err));
++    RAD_TRY(parse_thinking_wrapup(b, d, lim, out, err));
+     out->prompts.push_back(std::move(p));
+     return RAD_OK;
+ }
+diff --git a/core/server/oai.h b/core/server/oai.h
+index 9e60c6c2..428c59f3 100644
+--- a/core/server/oai.h
++++ b/core/server/oai.h
+@@ -248,6 +248,12 @@ struct OaiLimits {
+      * leaves no answer. Applied only to a request that names no budget, and only where the
+      * reply's reasoning block can be counted. */
+     int64_t     default_thinking_budget = -1;
++    /* The deployment's default `thinking_wrapup`: one reminder to wrap up after
++     * `thinking_wrapup_start` reasoning tokens, and the block closed `thinking_wrapup_interval`
++     * tokens after the reminder began. A request's fields of the same names win. */
++    bool        thinking_wrapup = false;
++    int64_t     thinking_wrapup_start = 8000;
++    int64_t     thinking_wrapup_interval = 1000;
+ 
+     /* The sampler a request that sends no sampler fields is served with, field by field.
+      *
+diff --git a/core/server/server.cpp b/core/server/server.cpp
+index 386513b8..239305b2 100644
+--- a/core/server/server.cpp
++++ b/core/server/server.cpp
+@@ -45,6 +45,9 @@ Server::Server(const Deps& d, const ServerOptions& o)
+     lim_.supports_logprobs = opt_.supports_logprobs;
+     lim_.default_reasoning_effort = opt_.default_reasoning_effort;
+     lim_.default_thinking_budget = opt_.default_thinking_budget;
++    lim_.thinking_wrapup = opt_.thinking_wrapup;
++    lim_.thinking_wrapup_start = opt_.thinking_wrapup_start;
++    lim_.thinking_wrapup_interval = opt_.thinking_wrapup_interval;
+     lim_.default_sampling = opt_.default_sampling;
+     lim_.default_dry_breakers_set = opt_.default_dry_breakers_set;
+     lim_.default_template_kwargs = opt_.default_template_kwargs;
+diff --git a/core/server/server.h b/core/server/server.h
+index b54340fa..bdeace27 100644
+--- a/core/server/server.h
++++ b/core/server/server.h
+@@ -168,6 +168,10 @@ struct ServerOptions {
+     /* Deployment default for `thinking_token_budget`, -1 for none. See
+      * OaiLimits::default_thinking_budget. */
+     int64_t     default_thinking_budget = -1;
++    /* Deployment default for `thinking_wrapup` and its two counts. See OaiLimits. */
++    bool        thinking_wrapup = false;
++    int64_t     thinking_wrapup_start = 8000;
++    int64_t     thinking_wrapup_interval = 1000;
+     /* Sampling for a request that sends no sampler fields; only the sampler knobs are read. See
+      * OaiLimits::default_sampling. */
+     SamplingParams default_sampling;
+diff --git a/tests/config_test.cpp b/tests/config_test.cpp
+index 4255bd96..65683cbd 100644
+--- a/tests/config_test.cpp
++++ b/tests/config_test.cpp
+@@ -95,6 +95,33 @@ TEST(a_retired_flag_is_refused) {
+  * was typo'd -- must not start a server that looks guarded on its command line and answers every
+  * route keyless. The shipped compose files fail closed on ${RADIANCE_API_KEY:?}; this is the
+  * refusal for every other way the binary meets an empty value. */
++/* Reminder cadence is configurable without creating an implicit reasoning budget. */
++TEST(thinking_reminder_defaults_are_off_with_an_eight_thousand_token_start) {
++    Config c;
++    CHECK(!c.thinking_wrapup);
++    CHECK_EQ(c.thinking_wrapup_start, 8000);
++    CHECK_EQ(c.thinking_wrapup_interval, 1000);
++    CHECK_OK(parse({"--thinking-wrapup", "on", "--thinking-wrapup-start", "3",
++                    "--thinking-wrapup-interval", "5"}, &c));
++    CHECK(c.thinking_wrapup);
++    CHECK_EQ(c.thinking_wrapup_start, 3);
++    CHECK_EQ(c.thinking_wrapup_interval, 5);
++    CHECK_OK(parse({"--thinking-wrapup", "off", "--thinking-wrapup-start", "1",
++                    "--thinking-wrapup-interval", "1"}, &c));
++    CHECK(!c.thinking_wrapup);
++    CHECK_EQ(c.thinking_wrapup_start, 1);
++    CHECK_EQ(c.thinking_wrapup_interval, 1);
++}
++
++TEST(thinking_reminder_cadence_rejects_nonpositive_or_noninteger_cli_values) {
++    for (const char* flag : {"--thinking-wrapup-start", "--thinking-wrapup-interval"}) {
++        for (const char* value : {"0", "-1", "1.5", "oops", "2147483648"})
++            CHECK(parse_fresh({flag, value}) < 0);
++        CHECK(parse_fresh({flag}) < 0);
++    }
++    CHECK(parse_fresh({"--thinking-wrapup", "sometimes"}) < 0);
++}
++
+ TEST(an_empty_api_key_is_refused) {
+     CHECK_EQ(parse_fresh({ "--api-key", "" }), RAD_E_INVAL);
+     Config c;
+@@ -706,6 +733,8 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
+         { "--temp", { "0.7" } }, { "--top-k", { "40" } }, { "--top-p", { "0.9" } },
+         { "--min-p", { "0.05" } }, { "--reasoning-effort", { "low" } },
+         { "--reasoning-effort-map", { "high=xhigh" } }, { "--thinking-token-budget", { "128" } },
++        { "--thinking-wrapup", { "on" } }, { "--thinking-wrapup-start", { "3" } },
++        { "--thinking-wrapup-interval", { "5" } },
+         { "--typical-p", { "0.9" } }, { "--presence-penalty", { "0.5" } },
+         { "--frequency-penalty", { "0.5" } }, { "--repetition-penalty", { "1.1" } },
+         { "--repeat-last-n", { "64" } }, { "--dry-multiplier", { "0.8" } },
+diff --git a/tests/sample_test.cpp b/tests/sample_test.cpp
+index 0f5d0ec0..c8d24757 100644
+--- a/tests/sample_test.cpp
++++ b/tests/sample_test.cpp
+@@ -2359,6 +2359,126 @@ TEST(a_thinking_budget_forces_the_close_only_where_the_grammar_admits_it) {
+     CHECK_EQ(tok[0], 0);
+ }
+ 
++/* The reminder spends ordinary reasoning-body tokens and is given once. Reasoning still open
++ * interval tokens after it began is closed, so a model that ignores it cannot loop. */
++TEST(thinking_reminder_is_given_once_and_then_the_reasoning_block_is_closed) {
++    HostChain ch(8, 1, 0);
++    NEED_CHAIN(ch)
++    SamplingParams sp = greedy_params();
++    sp.reasoning.close = 5;
++    sp.reasoning.starts_open = true;
++    sp.thinking_nudge_at = 3;
++    sp.thinking_nudge_interval = 5;
++    sp.thinking_nudge = {6, 7};
++    Request r = make_req(1, {3}, sp);
++    std::vector<float> lg(8, 0.0f);
++    lg[1] = 9.0f;
++    std::vector<int32_t> tok;
++    for (int body = 0; body < 23; ++body) {
++        CHECK_OK(ch.step({&r}, lg, &tok));
++        /* 3 body tokens, the reminder, 3 more, the close, then the reply unforced. */
++        const int expected = body == 3 ? 6 : body == 4 ? 7 : body == 8 ? 5 : 1;
++        CHECK_EQ(tok[0], expected);
++        r.output.push_back(tok[0]);
++    }
++}
++
++TEST(thinking_reminders_count_body_not_prompt_or_opener_and_stop_after_natural_close) {
++    HostChain ch(8, 1, 0);
++    NEED_CHAIN(ch)
++    SamplingParams sp = greedy_params();
++    sp.reasoning.open = 4;
++    sp.reasoning.close = 5;
++    sp.thinking_nudge_at = 3;
++    sp.thinking_nudge_interval = 5;
++    sp.thinking_nudge = {6, 7};
++    Request r = make_req(1, std::vector<int32_t>(20, 1), sp);
++    std::vector<float> lg(8, 0.0f);
++    lg[1] = 9.0f;
++    std::vector<int32_t> tok;
++    r.output = {4, 1, 1};
++    CHECK_OK(ch.step({&r}, lg, &tok));
++    CHECK_EQ(tok[0], 1);  /* two body tokens, despite the opener and long prompt */
++    r.output.push_back(1);
++    CHECK_OK(ch.step({&r}, lg, &tok));
++    CHECK_EQ(tok[0], 6);
++    r.output.push_back(6);
++    CHECK_OK(ch.step({&r}, lg, &tok));
++    CHECK_EQ(tok[0], 7);
++    r.output.push_back(7);
++    /* The model can naturally close between reminders; no later cadence reopens it. */
++    lg[5] = 10.0f;
++    CHECK_OK(ch.step({&r}, lg, &tok));
++    CHECK_EQ(tok[0], 5);
++    r.output.push_back(5);
++    lg[5] = 0.0f;
++    r.output.insert(r.output.end(), 10, 1);
++    CHECK_OK(ch.step({&r}, lg, &tok));
++    CHECK_EQ(tok[0], 1);
++}
++
++TEST(thinking_reminders_follow_each_speculative_path_and_do_not_resume_a_wrong_prefix) {
++    HostChain ch(8, 1, 2);
++    NEED_CHAIN(ch)
++    SamplingParams sp = greedy_params();
++    sp.reasoning.close = 5;
++    sp.reasoning.starts_open = true;
++    sp.thinking_nudge_at = 3;
++    sp.thinking_nudge_interval = 5;
++    sp.thinking_nudge = {6, 7};
++    std::vector<float> lg(3 * 8, 0.0f);
++    for (int row = 0; row < 3; ++row) lg[row * 8 + 1] = 9.0f;
++    std::vector<int32_t> tok;
++    Request first = make_req(1, {3}, sp);
++    first.output = {1, 1};
++    int32_t right[2] = {1, 6};
++    first.n_draft = 2;
++    first.draft = right;
++    CHECK_OK(ch.step({&first}, lg, &tok));
++    CHECK(tok == std::vector<int32_t>({1, 6, 7}));
++    Request wrong = make_req(2, {3}, sp);
++    wrong.output = {1, 1};
++    int32_t mismatch[2] = {1, 2};
++    wrong.n_draft = 2;
++    wrong.draft = mismatch;
++    CHECK_OK(ch.step({&wrong}, lg, &tok));
++    CHECK(tok == std::vector<int32_t>({1, 6, 1}));
++    /* The close is forced on the speculative path too, and nothing after it. */
++    Request closing = make_req(3, {3}, sp);
++    closing.output = {1, 1, 1, 6, 7, 1, 1};
++    int32_t ends[2] = {1, 5};
++    closing.n_draft = 2;
++    closing.draft = ends;
++    CHECK_OK(ch.step({&closing}, lg, &tok));
++    CHECK(tok == std::vector<int32_t>({1, 5, 1}));
++    Request closed = make_req(4, {3}, sp);
++    closed.output = {1, 1};
++    int32_t closes[2] = {5, 1};
++    closed.n_draft = 2;
++    closed.draft = closes;
++    CHECK_OK(ch.step({&closed}, lg, &tok));
++    CHECK(tok == std::vector<int32_t>({1, 1, 1}));
++}
++
++TEST(explicit_thinking_budget_retains_authority_over_a_reminder) {
++    HostChain ch(8, 1, 0);
++    NEED_CHAIN(ch)
++    SamplingParams sp = greedy_params();
++    sp.reasoning.close = 5;
++    sp.reasoning.starts_open = true;
++    sp.thinking_budget = 3;
++    sp.thinking_nudge_at = 3;
++    sp.thinking_nudge_interval = 5;
++    sp.thinking_nudge = {6, 7};
++    Request r = make_req(1, {3}, sp);
++    r.output = {1, 1, 1};
++    std::vector<float> lg(8, 0.0f);
++    lg[1] = 9.0f;
++    std::vector<int32_t> tok;
++    CHECK_OK(ch.step({&r}, lg, &tok));
++    CHECK_EQ(tok[0], 5);
++}
++
+ /* The loop guard's three signals, at MegaCapybara 1.38's thresholds. */
+ TEST(the_loop_guard_reports_an_exact_repeat_after_two_periods_and_256_tokens) {
+     LoopGuard g;
+diff --git a/tests/server_test.cpp b/tests/server_test.cpp
+index 51c123a8..0774a2b7 100644
+--- a/tests/server_test.cpp
++++ b/tests/server_test.cpp
+@@ -2186,6 +2186,65 @@ TEST(the_deployment_s_thinking_budget_is_a_default_a_request_can_override) {
+     CHECK(s.check_thinking_budget().empty());
+ }
+ 
++/* Reminders are a reasoning-body cadence, independent of output/context budgets. */
++TEST(thinking_reminders_reach_sampling_with_deployment_defaults_and_request_overrides) {
++    CHECK(!OaiLimits{}.thinking_wrapup);
++    CHECK_EQ(OaiLimits{}.thinking_wrapup_start, 8000);
++    CHECK_EQ(OaiLimits{}.thinking_wrapup_interval, 1000);
++    Fixture f;
++    f.tmpl.think_close = "|";
++    f.tmpl.think_starts_open = true;
++    OaiLimits lim = f.limits();
++    CHECK(chat_with(f, lim, "").sp.thinking_nudge.empty());
++    lim.thinking_wrapup = true;
++    auto defaults = chat_with(f, lim, "");
++    CHECK(!defaults.sp.thinking_nudge.empty());
++    CHECK_EQ(defaults.sp.thinking_nudge_at, 8000);
++    CHECK_EQ(defaults.sp.thinking_nudge_interval, 1000);
++    CHECK_EQ(defaults.sp.thinking_budget, -1);
++    CHECK_EQ(defaults.max_tokens, 32);
++
++    lim.thinking_wrapup_start = 7;
++    lim.thinking_wrapup_interval = 2000;
++    auto inherited = chat_with(f, lim, "");
++    CHECK_EQ(inherited.sp.thinking_nudge_at, 7);
++    CHECK_EQ(inherited.sp.thinking_nudge_interval, 2000);
++    auto overridden = chat_with(f, lim,
++        R"("thinking_wrapup_start":3,"thinking_wrapup_interval":5000,"max_tokens":8)");
++    CHECK_EQ(overridden.sp.thinking_nudge_at, 3);
++    CHECK_EQ(overridden.sp.thinking_nudge_interval, 5000);
++    auto tiny_interval = chat_with(f, lim, R"("thinking_wrapup_interval":1)");
++    CHECK_EQ(tiny_interval.sp.thinking_nudge_interval,
++             (int32_t)tiny_interval.sp.thinking_nudge.size());
++    CHECK_EQ(overridden.max_tokens, 8);
++    CHECK_EQ(overridden.sp.thinking_budget, -1);
++    CHECK(overridden.sp.thinking_nudge == defaults.sp.thinking_nudge);
++    CHECK(chat_with(f, lim, R"("thinking_wrapup":false)").sp.thinking_nudge.empty());
++    CHECK(!chat_with(f, f.limits(), R"("thinking_wrapup":true)").sp.thinking_nudge.empty());
++    CHECK_EQ(chat_with(f, lim, R"("thinking_token_budget":9)").sp.thinking_budget, 9);
++}
++
++TEST(thinking_reminder_api_rejects_bad_cadence_without_silently_clamping_it) {
++    Fixture f;
++    f.tmpl.think_close = "|";
++    f.tmpl.think_starts_open = true;
++    struct Case { const char* extra; const char* field; };
++    for (const auto& c : {
++        Case{R"("thinking_wrapup_start":0)", "thinking_wrapup_start"},
++        Case{R"("thinking_wrapup_start":-1)", "thinking_wrapup_start"},
++        Case{R"("thinking_wrapup_start":1.5)", "thinking_wrapup_start"},
++        Case{R"("thinking_wrapup_start":"3")", "thinking_wrapup_start"},
++        Case{R"("thinking_wrapup_interval":0)", "thinking_wrapup_interval"},
++        Case{R"("thinking_wrapup_interval":-2)", "thinking_wrapup_interval"},
++        Case{R"("thinking_wrapup_interval":true)", "thinking_wrapup_interval"},
++        Case{R"("thinking_wrapup":"on")", "thinking_wrapup"}}) {
++        auto r = f.post("/v1/chat/completions",
++            std::string(R"({"messages":[{"role":"user","content":"hi"}],)") + c.extra + "}");
++        CHECK_EQ(r.status, 400);
++        CHECK_EQ(json::parse(r.body)["error"]["param"].get<std::string>(), std::string(c.field));
++    }
++}
++
+ /* ================================================================== timings */
+ 
+ /* Where the request's time went, in llama.cpp's shape, on every path a client can take: the
+@@ -5717,6 +5776,9 @@ TEST(every_request_key_is_served_refused_or_ignored_as_its_list_says) {
+         { "reasoning", { json::parse(R"({"effort":"low"})"), none } },
+         { "thinking", { json::parse(R"({"type":"adaptive"})"), none } },
+         { "enable_thinking", { false, none } },
++        { "thinking_wrapup", { false, none } },
++        { "thinking_wrapup_start", { 8000, none } },
++        { "thinking_wrapup_interval", { 1000, none } },
+         { "preserve_thinking", { true, none } }, { "thinking_token_budget", { -1, none } },
+         { "thinking_budget", { -1, none } }, { "thinking_budget_tokens", { -1, none } },
+         { "reasoning_budget_tokens", { -1, none } }, { "reasoning_format", { "none", none } },
+-- 
+2.53.0
+

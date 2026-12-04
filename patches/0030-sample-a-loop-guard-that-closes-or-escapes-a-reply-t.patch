@@ -1,0 +1,559 @@
+From 96c20dc83bb026a03bb63263386685677bd23461 Mon Sep 17 00:00:00 2001
+From: Jagtesh Chadha <27375+jagtesh@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 00:34:14 +0000
+Subject: [PATCH 30/33] sample: a loop guard that closes or escapes a reply
+ that repeats itself
+
+--loop-guard off|escape|end_thinking (YAML key loop-guard; default off)
+watches each request's committed reply with three signals, after the
+detector MegaCapybara 1.38 ships, at its thresholds
+(core/sample/loop_guard.h): an exact repeat (a period of up to 1024
+tokens held for two periods and 256 tokens, 512 for a period of 8 or
+less), repeated n-grams (75% of the 16-grams sampled every 8th token
+over 1024 tokens or more were seen in the last 2048), and sustained
+full draft acceptance while 40% of the 16-grams repeat.
+
+On a signal, end_thinking closes an open reasoning block (the same
+forced close a thinking_token_budget uses), so the answer follows;
+escape, and end_thinking outside a reasoning block, samples the next
+64-512 tokens of a non-greedy request under DRY with no sequence
+breakers. Greedy output and every request without a signal are
+unchanged; with the option off nothing is computed.
+
+In a fork serving Qwen3.5 with a lenient speculative rule, the model fell into long
+repetitive reasoning in agentic sessions (7000-token turns that were
+70-90% repeated text); penalties and DRY did not stop it. With the
+guard on, the longest reasoning turn in the same 22-turn sessions fell
+to about 2300 tokens.
+
+Radman: candidate
+---
+ core/config.cpp          |  16 +++++
+ core/engine.cpp          |   1 +
+ core/rad_core.h          |   3 +
+ core/sample/loop_guard.h | 150 +++++++++++++++++++++++++++++++++++++++
+ core/sample/sampler.cpp  |  71 ++++++++++++++++--
+ core/sample/sampler.h    |  13 ++++
+ tests/config_test.cpp    |   1 +
+ tests/sample_test.cpp    | 113 ++++++++++++++++++++++++++++-
+ 8 files changed, 363 insertions(+), 5 deletions(-)
+ create mode 100644 core/sample/loop_guard.h
+
+diff --git a/core/config.cpp b/core/config.cpp
+index 829b100a..55f11533 100644
+--- a/core/config.cpp
++++ b/core/config.cpp
+@@ -301,6 +301,10 @@ static const Flag g_flags[] = {
+     "                                    couples the target's draw to it: more accepted drafts on sampled\n"
+     "                                    requests, the same output law, other tokens than off for a fixed\n"
+     "                                    seed" },
++    { "--loop-guard",         "MODE",   "off (default) | escape | end_thinking -- when a reply repeats\n"
++    "                                    itself: escape samples the next stretch under DRY with no\n"
++    "                                    sequence breakers; end_thinking closes a reasoning block\n"
++    "                                    instead (escape outside one)" },
+     { "--draft-verify",       "MODE",   "token (default, alias rowwise) | block | traversal -- how a coupled draft chain is\n"
+     "                                    verified: token decides each row on its own (maximal coupling);\n"
+     "                                    block decides the whole chain at once (Block Verification, arXiv\n"
+@@ -1119,6 +1123,16 @@ int config_parse(int argc, char** argv, Config* c) {
+                 return RAD_E_INVAL;
+             }
+         }
++        else if (S("--loop-guard")) {
++            if (!(v = need(i))) return RAD_E_INVAL;
++            if      (!std::strcmp(v, "off"))          c->loop_guard = 0;
++            else if (!std::strcmp(v, "escape"))       c->loop_guard = 1;
++            else if (!std::strcmp(v, "end_thinking")) c->loop_guard = 2;
++            else {
++                RAD_ERR("--loop-guard takes off, escape or end_thinking, not '%s'", v);
++                return RAD_E_INVAL;
++            }
++        }
+         else if (S("--draft-verify")) {
+             if (!(v = need(i))) return RAD_E_INVAL;
+             if      (!std::strcmp(v, "token") || !std::strcmp(v, "rowwise")) {
+@@ -1953,6 +1967,8 @@ const ShowRow kShow[] = {
+     { "--draft-hybrid-match", [](const Config& c) { return num(c.draft_hybrid_match); } },
+     { "--dspark-walk",        [](const Config& c) { return onoff(c.dspark_walk); } },
+     { "--draft-coupling",     [](const Config& c) { return onoff(c.draft_coupling); } },
++    { "--loop-guard",         [](const Config& c) {
++          return std::string(c.loop_guard == 2 ? "end_thinking" : c.loop_guard == 1 ? "escape" : "off"); } },
+     { "--draft-verify",       [](const Config& c) {
+           return std::string(c.draft_verify_block ? "block" : c.draft_verify_traversal ? "traversal" : "token"); } },
+     { "--draft-depth",        [](const Config& c) { return std::string(c.draft_depth_adaptive ? "adaptive" : "fixed"); } },
+diff --git a/core/engine.cpp b/core/engine.cpp
+index 63477bdf..4eb325ad 100644
+--- a/core/engine.cpp
++++ b/core/engine.cpp
+@@ -1119,6 +1119,7 @@ int Engine::declare_sampler(int rank, RadBuilder* b, int64_t logits_width, bool
+     sc.draft_coupling = cfg_.draft_coupling;
+     sc.draft_verify_block = cfg_.draft_verify_block;
+     sc.draft_verify_traversal = cfg_.draft_verify_traversal;
++    sc.loop_guard = cfg_.loop_guard;
+     RAD_TRY(smp.declare(b, sc));
+ 
+     /* Where the chain writes the sampled ids. The engine declares it because rad-kbench drives the
+diff --git a/core/rad_core.h b/core/rad_core.h
+index 1e0882da..d31360df 100644
+--- a/core/rad_core.h
++++ b/core/rad_core.h
+@@ -1227,6 +1227,9 @@ struct Config {
+      * tokens than token-wise, and it needs --draft-coupling on. */
+     bool        draft_verify_block = false;
+     bool        draft_verify_traversal = false;
++    /* --loop-guard: what to do when a reply falls into repeating itself (core/sample/loop_guard.h).
++     * 0 off, 1 escape, 2 end_thinking. */
++    int         loop_guard = 0;
+     /* --draft-depth fixed|adaptive (core/sched/draft_depth.h): adaptive stops a coupled serial
+      * chain within the step as soon as the head's own laws make the next draft unlikely, so a step
+      * drafts 1 .. draft_depth_max tokens (0: num-speculative-tokens) and its verify carries that
+diff --git a/core/sample/loop_guard.h b/core/sample/loop_guard.h
+new file mode 100644
+index 00000000..0a0bd3db
+--- /dev/null
++++ b/core/sample/loop_guard.h
+@@ -0,0 +1,150 @@
++/* loop_guard.h -- a reply that has fallen into repeating itself.
++ *
++ * One guard per request, fed every committed token and every speculative round. Three signals,
++ * after the detector MegaCapybara 1.38 ships (its thresholds, read from the binary):
++ *
++ *   ExactRepeat      the reply matches itself `period` tokens back for at least two periods and
++ *                    256 tokens in all (512 for a period of 8 or less, which short lists and
++ *                    separators produce honestly).
++ *   RepeatedGrams    of the 16-grams sampled every 8th token over at least 1024 tokens, three
++ *                    quarters were already seen in the last 2048: a loop that is not verbatim.
++ *   FullAcceptance   the drafter has been right about nearly everything for 32 rounds while 40%
++ *                    of the sampled 16-grams repeat: a drafter is only that good at text it has
++ *                    already seen.
++ *
++ * The guard reports; what to do about it is the sampler's (--loop-guard): end_thinking closes an
++ * open reasoning block, escape (and end_thinking outside a block) samples the next 64-512 tokens
++ * under DRY with no sequence breakers.
++ */
++#pragma once
++#include <algorithm>
++#include <cstdint>
++#include <deque>
++#include <unordered_map>
++#include <utility>
++#include <vector>
++
++namespace rad {
++
++class LoopGuard {
++public:
++    enum class Signal { None, ExactRepeat, RepeatedGrams, FullAcceptance };
++    static const char* name(Signal s) {
++        return s == Signal::ExactRepeat ? "exact repeat" : s == Signal::RepeatedGrams ? "repeated n-grams"
++             : s == Signal::FullAcceptance ? "sustained full acceptance" : "none";
++    }
++
++    static constexpr int kMaxPeriod = 1024, kGram = 16, kGramEvery = 8, kGramWindow = 256;
++    static constexpr int kRounds = 32;
++
++    /* `full_round` is the most tokens one round can emit (drafts + 1); a streak counts as full
++     * acceptance from half of it, where MegaCapybara asks 7.5 of its 8: DFlash2's fifteen drafts
++     * are rarely all kept even inside a loop, and the n-gram test carries the rest. */
++    explicit LoopGuard(int full_round = 16) : run_(kMaxPeriod + 1, 0), full_round_(full_round) {}
++
++    void reset() {
++        hist_.clear();
++        std::fill(run_.begin(), run_.end(), 0);
++        grams_.clear();
++        seen_.clear();
++        repeated_ = 0;
++        rounds_.clear();
++        round_sum_ = 0;
++    }
++
++    size_t size() const { return hist_.size(); }
++
++    /* Whether emitting `token` next would complete a loop. *period is the repeat distance of an
++     * exact repeat, 0 otherwise. Call before push(token). */
++    Signal check(int32_t token, int* period = nullptr) const {
++        if (period) *period = 0;
++        const int n = (int)hist_.size();
++        const int reach = std::min(n, kMaxPeriod);
++        /* `shorter`: how far the periods of 8 or less already explain the tail, so a long period
++         * that is only a multiple of a short one is not reported in its place. */
++        int shorter = 0;
++        for (int d = 1; d <= reach; ++d) {
++            if (hist_[(size_t)(n - d)] != token) {
++                if (d < 9) shorter = std::max(shorter, d);
++                continue;
++            }
++            const int len = run_[(size_t)d] + 1, span = len + d;
++            if (d <= 8) {
++                shorter = std::max(shorter, span);
++                if (len >= 2 * d && span >= 512) { if (period) *period = d; return Signal::ExactRepeat; }
++            } else if (shorter < span && len >= 2 * d && span >= 256) {
++                if (period) *period = d;
++                return Signal::ExactRepeat;
++            }
++        }
++        if (n < kGram - 1 || ((n + 1) % kGramEvery) != 0) return Signal::None;
++        const auto it = grams_.find(gram_hash(token));
++        const int  rep = repeated_ + (it != grams_.end() && it->second > 0 ? 1 : 0);
++        const int  windows = (int)seen_.size() + 1;
++        const double share = (double)rep / (double)windows;
++        if (windows * kGramEvery >= 1024 && share >= 0.75) return Signal::RepeatedGrams;
++        if ((int)rounds_.size() >= kRounds && round_sum_ >= kRounds * full_round_ / 2 &&
++            windows * kGramEvery >= 256 && share >= 0.4)
++            return Signal::FullAcceptance;
++        return Signal::None;
++    }
++
++    /* Share of the sampled 16-grams that repeat, for the log. */
++    double repeated_share() const { return seen_.empty() ? 0.0 : (double)repeated_ / (double)seen_.size(); }
++
++    void push(int32_t token) {
++        const int n = (int)hist_.size();
++        const int reach = std::min(n, kMaxPeriod);
++        for (int d = 1; d <= reach; ++d)
++            run_[(size_t)d] = hist_[(size_t)(n - d)] == token ? run_[(size_t)d] + 1 : 0;
++        if (n >= kGram - 1 && ((n + 1) % kGramEvery) == 0) {
++            const uint64_t h = gram_hash(token);
++            int& count = grams_[h];
++            const bool again = count > 0;
++            ++count;
++            seen_.emplace_back(h, again);
++            repeated_ += again ? 1 : 0;
++            while ((int)seen_.size() > kGramWindow) {
++                const auto old = seen_.front();
++                seen_.pop_front();
++                repeated_ -= old.second ? 1 : 0;
++                const auto it = grams_.find(old.first);
++                if (it != grams_.end() && --it->second == 0) grams_.erase(it);
++            }
++        }
++        hist_.push_back(token);
++    }
++
++    /* One speculative round that emitted `tokens`. */
++    void round(int tokens) {
++        rounds_.push_back(tokens);
++        round_sum_ += tokens;
++        while ((int)rounds_.size() > kRounds) { round_sum_ -= rounds_.front(); rounds_.pop_front(); }
++    }
++
++    /* The last n tokens. */
++    std::vector<int32_t> tail(int n) const {
++        const size_t take = std::min<size_t>((size_t)std::max(n, 0), hist_.size());
++        return std::vector<int32_t>(hist_.end() - (ptrdiff_t)take, hist_.end());
++    }
++
++private:
++    /* FNV-1a over the last 15 tokens and `token`. */
++    uint64_t gram_hash(int32_t token) const {
++        uint64_t h = 0xcbf29ce484222325ull;
++        const size_t n = hist_.size();
++        for (size_t i = n - (kGram - 1); i < n; ++i) h = (h ^ (uint32_t)hist_[i]) * 0x100000001b3ull;
++        return (h ^ (uint32_t)token) * 0x100000001b3ull;
++    }
++
++    std::vector<int32_t>                   hist_;
++    std::vector<int>                       run_;     /* run_[d]: how long the tail has matched itself d back */
++    std::unordered_map<uint64_t, int>      grams_;
++    std::deque<std::pair<uint64_t, bool>>  seen_;    /* sampled 16-grams, and whether each was a repeat */
++    int                                    repeated_ = 0;
++    std::deque<int>                        rounds_;
++    int                                    round_sum_ = 0;
++    int                                    full_round_;
++};
++
++}  /* namespace rad */
+diff --git a/core/sample/sampler.cpp b/core/sample/sampler.cpp
+index a0e7ca4e..e45837b5 100644
+--- a/core/sample/sampler.cpp
++++ b/core/sample/sampler.cpp
+@@ -747,8 +747,70 @@ int Sampler::build_step(const std::vector<Request*>& reqs, int64_t step) {
+ 
+     for (Request* r : reqs) {
+         if (!r) continue;
+-        const SamplingParams& sp = r->sp;
+         const int n_pos = r->n_draft + 1;
++        /* --loop-guard: feed the detector what the last round committed and act on a signal.
++         * Inside a reasoning block end_thinking closes it and the answer follows; otherwise (and
++         * under escape) the next stretch is sampled under DRY with no sequence breakers, which is
++         * what makes the repeated continuation unlikely enough to leave. */
++        const SamplingParams* guarded = nullptr;
++        if (cfg_.loop_guard) {
++            const auto lit = seqs_.find(r->id);
++            if (lit != seqs_.end()) {
++                SeqState&    ls = lit->second;
++                const size_t n = r->output.size();
++                if (!ls.guard || ls.loop_seen > n) {
++                    ls.guard = std::make_unique<LoopGuard>(std::max(2, cfg_.max_spec + 1));
++                    ls.loop_think.start(r->sp.reasoning);
++                    ls.loop_seen = 0;
++                    ls.loop_close = false;
++                    ls.escape_until = -1;
++                    ls.loop_sp.reset();
++                }
++                if (n > ls.loop_seen && ls.loop_seen > 0) ls.guard->round((int)(n - ls.loop_seen));
++                LoopGuard::Signal sig = LoopGuard::Signal::None;
++                int               period = 0;
++                double            share = 0;
++                for (; ls.loop_seen < n; ++ls.loop_seen) {
++                    const int32_t tok = r->output[ls.loop_seen];
++                    if (sig == LoopGuard::Signal::None) {
++                        sig = ls.guard->check(tok, &period);
++                        if (sig != LoopGuard::Signal::None) share = ls.guard->repeated_share();
++                    }
++                    ls.guard->push(tok);
++                    if (r->sp.reasoning.known()) ls.loop_think.push(r->sp.reasoning, tok);
++                }
++                if (ls.loop_close && !ls.loop_think.inside()) ls.loop_close = false;
++                if (ls.escape_until >= 0 && (int64_t)n >= ls.escape_until) {
++                    ls.escape_until = -1;
++                    ls.loop_sp.reset();
++                }
++                if (sig != LoopGuard::Signal::None) {
++                    const bool thinking = r->sp.reasoning.known() && ls.loop_think.inside();
++                    const bool close = cfg_.loop_guard == 2 && thinking && op_mask_;
++                    const int  span = period > 0 ? period : 128;
++                    if (close) {
++                        ls.loop_close = true;
++                    } else if (op_dry_ && !r->sp.greedy()) {
++                        ls.loop_sp = std::make_unique<SamplingParams>(r->sp);
++                        if (!dry_on(*ls.loop_sp)) {
++                            ls.loop_sp->dry_multiplier = 0.8f;
++                            ls.loop_sp->dry_base = 1.75f;
++                            ls.loop_sp->dry_allowed_length = 2;
++                            ls.loop_sp->dry_penalty_last_n = -1;
++                        }
++                        ls.loop_sp->dry_seq_breakers.clear();
++                        ls.escape_until = (int64_t)n + std::clamp(2 * span, 64, 512);
++                    }
++                    RAD_INFO("sampler: request %llu: loop guard (%s, period %d, %.0f%% repeated "
++                             "n-grams) after %zu tokens: %s", (unsigned long long)r->id,
++                             LoopGuard::name(sig), period, 100.0 * share, n,
++                             close ? "end thinking" : ls.loop_sp ? "escape" : "no action (greedy)");
++                    ls.guard->reset();
++                }
++                guarded = ls.loop_sp.get();
++            }
++        }
++        const SamplingParams& sp = guarded ? *guarded : r->sp;
+ 
+         if (n_pos > 1 && !allows_speculation(r->id)) {
+             RAD_ERR("sampler: request %llu has %d draft tokens and a constraining grammar that "
+@@ -772,7 +834,7 @@ int Sampler::build_step(const std::vector<Request*>& reqs, int64_t step) {
+ 
+         auto it = seqs_.find(r->id);
+         SeqState* st = it == seqs_.end() ? nullptr : &it->second;
+-        const DryBreakers* brk = st && !st->dry.empty() ? &st->dry : nullptr;
++        const DryBreakers* brk = st && !guarded && !st->dry.empty() ? &st->dry : nullptr;
+ 
+         /* The window is walked, then rewound: position k is masked against the state after
+          * accepting drafts 0..k-1. The push happens even when the grammar is not yet
+@@ -793,7 +855,7 @@ int Sampler::build_step(const std::vector<Request*>& reqs, int64_t step) {
+ 
+         /* The reasoning budget is walked over the window like the grammar: position k is
+          * judged by the committed reply plus drafts 0..k-1. */
+-        const bool budget = st && sp.thinking_budget >= 0 && sp.reasoning.known();
++        const bool budget = st && (sp.thinking_budget >= 0 || st->loop_close) && sp.reasoning.known();
+         ReasoningCount think;
+         if (budget) {
+             if (st->think_seen > (size_t)n_out) {
+@@ -1067,7 +1129,8 @@ int Sampler::build_step(const std::vector<Request*>& reqs, int64_t step) {
+             }
+             if (pushed) RAD_TRY(gr->rollback());   /* back to the committed state for the next row */
+ 
+-            if (budget && think.inside() && think.body >= sp.thinking_budget)
++            if (budget && think.inside() &&
++                (st->loop_close || (sp.thinking_budget >= 0 && think.body >= sp.thinking_budget)))
+                 force_close(p, row, sp.reasoning.close);
+             if (!sp.suppress_tokens.empty()) suppress(p, row, sp.suppress_tokens);
+ 
+diff --git a/core/sample/sampler.h b/core/sample/sampler.h
+index 5e5c2b07..af435cbe 100644
+--- a/core/sample/sampler.h
++++ b/core/sample/sampler.h
+@@ -82,6 +82,7 @@
+ #include "../rad_core.h"
+ #include "grammar.h"
+ #include "host_ref.h"
++#include "loop_guard.h"
+ #include "vocab_view.h"
+ 
+ #include <memory>
+@@ -133,6 +134,8 @@ struct SamplerConfig {
+     /* --draft-verify traversal: `mtp_trav_verify` replaces the row-wise verify behind the pick
+      * (needs draft_coupling) and a per-row topology plane rides with the state plane. */
+     bool    draft_verify_traversal = false;
++    /* --loop-guard: 0 off, 1 escape, 2 end_thinking (escape outside a reasoning block). */
++    int     loop_guard = 0;
+ };
+ 
+ /* ================================================================== the driver */
+@@ -276,6 +279,16 @@ private:
+          * `couple` are live; 0 for a request whose drafts carry no coupled proposal. */
+         RadMtpCoupleState couple[RAD_MTP_COUPLE_MAX_ROUNDS]{};
+         int               couple_n = 0;
++        /* --loop-guard: the detector over the committed reply, fed up to `loop_seen`, and what a
++         * signal left behind. `loop_sp`: the request's parameters with DRY on and no sequence
++         * breakers, in force until the reply reaches `escape_until`. `loop_close`: its reasoning
++         * block is being closed. */
++        std::unique_ptr<LoopGuard>      guard;
++        ReasoningCount                  loop_think;
++        size_t                          loop_seen = 0;
++        bool                            loop_close = false;
++        int64_t                         escape_until = -1;
++        std::unique_ptr<SamplingParams> loop_sp;
+     };
+ 
+     /* Mask staged row `row` to the reasoning block's close token, once the budget is spent
+diff --git a/tests/config_test.cpp b/tests/config_test.cpp
+index 35234880..4255bd96 100644
+--- a/tests/config_test.cpp
++++ b/tests/config_test.cpp
+@@ -682,6 +682,7 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
+         { "--draft-probe-backoff", { "3" } }, { "--draft-hybrid", { "on" } },
+         { "--draft-hybrid-match", { "12" } }, { "--dspark-walk", { "on" } },
+         { "--draft-coupling", { "on" } }, { "--draft-verify", { "block" } },
++        { "--loop-guard", { "end_thinking" } },
+         { "--draft-suffix", { "on" } }, { "--draft-suffix-min-match", { "5" } },
+         { "--draft-suffix-max", { "6" } }, { "--draft-suffix-min-score", { "0.4" } },
+         { "--draft-depth", { "adaptive" } }, { "--draft-depth-max", { "5" } },
+diff --git a/tests/sample_test.cpp b/tests/sample_test.cpp
+index b101e524..0f5d0ec0 100644
+--- a/tests/sample_test.cpp
++++ b/tests/sample_test.cpp
+@@ -1529,7 +1529,8 @@ struct HostChain {
+ 
+     HostChain(int64_t n_vocab, int64_t max_seqs, int max_spec, const VocabView* vocab = nullptr,
+               int64_t max_candidates = 8, const char* second_plugin = nullptr,
+-              bool draft_coupling = false, bool verify_block = false, bool verify_traversal = false)
++              bool draft_coupling = false, bool verify_block = false, bool verify_traversal = false,
++              int loop_guard = 0)
+         : nv(n_vocab) {
+         /* libref alone: it is the implementation under test, and a directory scan would also
+          * pick up whatever else was built beside it. */
+@@ -1575,6 +1576,7 @@ struct HostChain {
+         cfg.draft_coupling = draft_coupling;
+         cfg.draft_verify_block = verify_block;
+         cfg.draft_verify_traversal = verify_traversal;
++        cfg.loop_guard = loop_guard;
+         if (s.declare(&b, cfg) < 0) return;
+         if (b.finish() < 0) return;
+         prog = std::move(b.program());
+@@ -2357,6 +2359,115 @@ TEST(a_thinking_budget_forces_the_close_only_where_the_grammar_admits_it) {
+     CHECK_EQ(tok[0], 0);
+ }
+ 
++/* The loop guard's three signals, at MegaCapybara 1.38's thresholds. */
++TEST(the_loop_guard_reports_an_exact_repeat_after_two_periods_and_256_tokens) {
++    LoopGuard g;
++    int period = -1, fired_at = -1;
++    for (int i = 0; i < 2000 && fired_at < 0; ++i) {
++        const int32_t tok = 100 + i % 40;                    /* period 40 */
++        if (g.check(tok, &period) == LoopGuard::Signal::ExactRepeat) fired_at = i;
++        g.push(tok);
++    }
++    CHECK_EQ(period, 40);
++    CHECK_EQ(fired_at, 40 + 215);                            /* run 216 >= 80, run + 40 >= 256 */
++    LoopGuard fresh;                                         /* text that never repeats */
++    bool any = false;
++    for (int i = 0; i < 5000; ++i) {
++        const int32_t tok = (int32_t)((i * 2654435761u) >> 12);
++        any = any || fresh.check(tok) != LoopGuard::Signal::None;
++        fresh.push(tok);
++    }
++    CHECK(!any);
++}
++
++TEST(the_loop_guard_asks_512_tokens_of_a_short_period) {
++    LoopGuard g;
++    int fired_at = -1;
++    for (int i = 0; i < 2000 && fired_at < 0; ++i) {
++        const int32_t tok = 7 + i % 3;
++        if (g.check(tok) == LoopGuard::Signal::ExactRepeat) fired_at = i;
++        g.push(tok);
++    }
++    CHECK_EQ(fired_at, 3 + 508);                             /* run 509 + 3 >= 512 */
++}
++
++TEST(the_loop_guard_reports_repeated_n_grams_in_a_loop_that_is_not_verbatim) {
++    /* Two fixed blocks of 119 tokens in a shuffled order, each followed by one fresh token: no
++     * period holds for two rounds, but nearly every 16-gram comes round again. */
++    LoopGuard g;
++    LoopGuard::Signal got = LoopGuard::Signal::None;
++    uint32_t x = 12345;
++    int32_t  fresh = 100000;
++    for (int i = 0; i < 100 && got == LoopGuard::Signal::None; ++i) {
++        x = x * 1664525u + 1013904223u;
++        const int block = (int)((x >> 16) % 2);
++        for (int j = 0; j <= 119 && got == LoopGuard::Signal::None; ++j) {
++            const int32_t tok = j < 119 ? 1000 * (block + 1) + j : fresh++;
++            got = g.check(tok);
++            g.push(tok);
++        }
++    }
++    CHECK(got == LoopGuard::Signal::RepeatedGrams);
++}
++
++TEST(the_loop_guard_reports_sustained_full_acceptance_before_the_n_gram_share_alone_would) {
++    auto run = [](bool full) {
++        LoopGuard g(16);
++        uint32_t x = 99;
++        int32_t  fresh = 100000;
++        int      at = -1, n = 0;
++        for (int i = 0; i < 200 && at < 0; ++i) {
++            x = x * 1664525u + 1013904223u;
++            /* Three blocks in four repeat and one is new text: about 65% of the 16-grams, short
++             * of what the n-gram signal asks on its own. */
++            const bool again = ((x >> 20) & 3) != 0;
++            const int  block = (int)((x >> 16) % 4);
++            for (int j = 0; j < 64 && at < 0; ++j, ++n) {
++                const int32_t tok = again ? 1000 * (block + 1) + j : fresh++;
++                if (g.check(tok) == LoopGuard::Signal::FullAcceptance) at = n;
++                g.push(tok);
++                if (j % 16 == 15 && j != 63) g.round(full ? 12 : 4);
++            }
++            g.round(full ? 12 : 4);
++        }
++        return at;
++    };
++    CHECK(run(true) >= 0);
++    CHECK(run(false) < 0);
++}
++
++/* --loop-guard end_thinking: a reply inside its reasoning block that has repeated itself for 256
++ * tokens is closed at the next position; the same reply with the guard off, or a reply that does
++ * not repeat, keeps the model's own choice. */
++TEST(the_loop_guard_closes_a_looping_reasoning_block_and_nothing_else) {
++    auto first = [](int guard, bool looping) {
++        HostChain ch(64, 1, 0, nullptr, 8, nullptr, false, false, false, guard);
++        if (!ch.loaded || !ch.ok) return -100;
++        SamplingParams sp = greedy_params();
++        sp.reasoning.close = 5;
++        sp.reasoning.starts_open = true;
++        Request r = make_req(1, { 3 }, sp);
++        uint32_t x = 7;
++        for (int i = 0; i < 300; ++i) {
++            x = x * 1664525u + 1013904223u;
++            r.output.push_back(looping ? 10 + i % 40 : 10 + (int32_t)((x >> 16) % 50));
++        }
++        std::vector<float> lg(64, 0.0f);
++        lg[1] = 9.0f;
++        std::vector<int32_t> tok;
++        if (ch.step({ &r }, lg, &tok) < 0) return -200;
++        return tok[0];
++    };
++    {
++        HostChain probe(64, 1, 0);
++        NEED_CHAIN(probe)
++    }
++    CHECK_EQ(first(2, true), 5);     /* end_thinking: the block is closed */
++    CHECK_EQ(first(0, true), 1);     /* off: unchanged */
++    CHECK_EQ(first(2, false), 1);    /* no loop: unchanged */
++    CHECK_EQ(first(1, true), 1);     /* escape on a greedy request: nothing to escape with */
++}
++
+ /* The count a budget is held against and the count usage reports are one definition. */
+ TEST(reasoning_count_follows_the_parser_s_reading_of_the_block) {
+     ReasoningSpan s;
+-- 
+2.53.0
+
