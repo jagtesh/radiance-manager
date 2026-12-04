@@ -3,6 +3,7 @@
 pub mod config;
 pub mod engine;
 pub mod gateway;
+pub mod images;
 mod litellm;
 pub mod listing;
 pub mod logs;

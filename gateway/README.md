@@ -22,6 +22,7 @@ memory arbitration, the KV saves and the worker protocol taken out.
       src/gateway.rs              shared state, reload
       src/server.rs               listener, auth, gateway routes, request rewriting, the proxy
       src/routing.rs              route resolution, presets, multipart editing, refused paths
+      src/images.rs               radium's image fields: mode translated, variations/stages refused
       src/routes.rs               routes.toml
       src/loras.rs                lora.conf and the profile expansion
       src/listing.rs              /v1/models
@@ -78,12 +79,49 @@ Loopback only, no key: `POST /manager/reload` (gateway.toml, routes, LoRA profil
 the engine, which re-reads its YAML), `/manager/restart`, `/manager/stop` (holds the engine down),
 `/manager/start`.
 
+Unloading and parking, loopback only, no key (with `admin-loopback-only = false`, a key from
+elsewhere), through the engine's fleet admin `POST /admin/models/NAME/unload|park` (upstream
+docs/MULTIMODEL.md):
+
+- radium's `/unload` and `/api/models/unload` (any method): every model `/admin/fleet` shows loaded
+  or parked; `/api/models/unload/ID`: one. Radium took these with a key from the LAN; now they are
+  operator routes, refused from elsewhere with 403 "unloading models is loopback only".
+- `POST /manager/unload`, `/manager/unload/ID`, `/manager/park/ID`.
+
+ID may be a route (it stands for its model: `text-adapter` is radiance-swift). The answer is radium's
+`{"msg": "ok", "stopped": [...]}` (`"parked"` for a park) with each model's `results` and `failed`;
+for one ID, the engine's refusal passes on with its status (404 unknown, 409 pinned or busy).
+
 ## Request rewriting
 
 1. The ID: a route of `routes.toml` applies its `set` and `defaults` and names its model; any
-   other ID goes to the engine as it is. The reply carries `x-radiance-model`.
-2. The LoRA profile (image routes): `lora_profile` from the request or the route becomes `loras`.
-3. On `/v1/images/*`, the old `steps` is renamed `num_inference_steps`.
+   other ID goes to the engine as it is. The reply carries `x-radiance-model`. A route with
+   `refuse = "..."` is answered 501 with that message (krea2-dual). A route, or a model
+   gateway.toml names, whose model the engine does not list (it is not in radiance.yaml yet:
+   kroma, kroma-031, the upscalers, krea2-hq) is answered 404 "ID: model 'NAME' is not served yet
+   (the engine does not list it)" instead of the engine's refusal. That check starts once the
+   engine has listed its models, and the list is read again before refusing.
+2. Radium's image fields (`src/images.rs`), on `/v1/images/*`, after the route's fields:
+   - `mode = "generate"`: removed; the request goes to `/v1/images/generations` unless it carries
+     pictures (upstream reads references on its edits route only).
+   - `mode = "identity_edit"`: removed; the request goes to `/v1/images/edits`, its default stack
+     is the model's `edit-lora-profile`, and the model's `edit-lora` (example_edit_v2 at 1)
+     goes first in `loras`, any other mention of it taken out. A model without `edit-lora`: 400. With
+     `lora` or a `<lora:...>` tag instead of `loras`: 400.
+   - `mode = "enhance"`: 501 `not_implemented`, "mode "enhance" is not served yet: the new engine
+     has no image-to-image `strength` yet...". Once it has, `images::ENHANCE_SERVED = true` sends it
+     to `/v1/images/edits` without `mode` and with `strength` 0.25 (radium's Kroma enhancement
+     denoise) unless the client sent one.
+   - any other `mode`: 400.
+   - `variations`, `branch_at_percent`, `stages`: 400 "`variations` is not served: the new engine
+     (upstream Radiance) has no shared-denoising variations..." (and likewise). Their neutral values
+     (`variations: 1`, `stages: []`, null) are dropped.
+   - `reference_position` and every other field pass on; the engine judges them.
+3. The LoRA profile (image routes): `lora_profile` from the request or the route becomes `loras`.
+4. On `/v1/images/*`, the old `steps` is renamed `num_inference_steps`.
+
+A form (multipart) gets the same, its fields read as JSON where they parse (`variations=1`), `loras`
+written as JSON text.
 
 The MCP tools' quality "high" sends the call to the model's `high-quality` model (krea2 to
 krea2-hq), keeping the route's fields. An HTTP body's `quality` is passed on unchanged.
@@ -110,8 +148,8 @@ same way. The rules, as the old engine had them:
 
 - A request naming `loras`, `lora` or a `<lora:...>` prompt tag gets no profile. Naming a profile as
   well is a 400.
-- A request naming neither gets its model's `lora-profile` (gateway.toml). An empty profile sends
-  no `loras`.
+- A request naming neither gets its model's `lora-profile` (gateway.toml), an identity edit its
+  `edit-lora-profile`. An empty profile sends no `loras`.
 - A route's `defaults = { lora_profile = ... }` gives way to explicit LoRAs. A `set` profile does not.
 - `lora-section` lets a model use another model's section (krea2-hq uses krea2's).
 - `lora-dir` must be the engine's `lora-dir`. Every file must be inside it, and names must pass the
@@ -128,20 +166,33 @@ engine has ever answered, the list is the `[models.*]` names of gateway.toml. On
   loaded, so the last value seen is kept in `model-meta-file`.
 - The engine's `root` (a local path) is left out.
 - `listed = false` models are hidden.
+- A raw id a route sends with `set.model` (the Pi adapter, `radiance-swift:example-text-adapter`) is
+  listed only as the route's id (example-text-adapter), which is listed while the engine serves both
+  its model and that id. A request naming the raw id still passes.
 
 The routes follow, each listed while the engine serves its model. They carry `parent`, and the
 model's capabilities.
 
+## Not ported, and why
+
+- The Krea 2 Lab (`/v1/experiments/ui`, the manager's `experiments.rs` and
+  `experiment_assets.rs`) is not a static page over the image API: each action is a job on the
+  worker's private experiment route (`ROUTE_IMAGE_EXPERIMENT` of radium's manager protocol), which
+  returns a latent checkpoint per denoising step, takes noise masks, inversion and continuation
+  from a saved latent, and the manager keeps trees of those checkpoints. Upstream's public API has
+  nothing like it, so porting it needs an engine plugin or patch first (docs/PLAN.md, L2), and the
+  page is not served.
+- WebSocket upgrades: no client of the old stack used one. radium's manager never proxied them
+  (it dropped `Upgrade`), neither radiance.conf nor radiance.yaml serves an audio model, and
+  upstream's only WebSocket routes are `/v1/realtime` and `/v1/audio/speech/stream` (audio). Not
+  implemented; needed only if an audio model is added.
+
 ## TODO
 
-- The Krea 2 Lab (`experiments.rs`, `experiment_assets.rs` of the manager) is not ported.
-- krea2-edit (`mode = "identity_edit"`) and krea2-dual (`sampler = "euler_dpmpp_2m"`) need radium's
-  krea2 modes as an engine plugin (docs/PLAN.md, L2). Upstream refuses both, so the two routes are
-  unlisted. The MCP crate's `variations`, `stages` and `reference_position` have the same problem.
-- `example-text-adapter` sends `radiance-swift:example-text-adapter`. That adapter name must match
-  radiance.yaml's `lora:` entry for radiance-swift, which does not exist yet.
-- `/unload` and `/api/models/unload` are gone. They would need the engine's
-  `/admin/models/{name}/unload`, which the gateway does not use.
-- WebSocket upgrades are not proxied.
+- krea2-edit (`mode = "identity_edit"`) is translated (above) but unlisted until the engine side of
+  krea2's identity edit lands: its `listed = false` in routes.toml is the one switch. Then `mode =
+  "enhance"` is `images::ENHANCE_SERVED`, once the engine takes `strength`.
+- MCP: `reference_position` is sent for `image-reference-layout` models; upstream refuses it until
+  the engine accepts it.
 - Per-model queue limits and 429s are the engine's now. The gateway has only `max-connections` and
   the hold.

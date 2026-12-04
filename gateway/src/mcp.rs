@@ -28,6 +28,8 @@ pub(crate) fn catalog(m: &Gateway) -> Catalog {
     let cfg = m.cfg();
     let routes = m.routes();
     let mut models = vec![];
+    // quality "high" is offered only while the engine serves the high-quality model.
+    let served = crate::listing::served_ids(m);
     for id in crate::listing::listed_ids(m) {
         let target = routes.target(&cfg, &id);
         let model = cfg.model(&target.model);
@@ -48,7 +50,7 @@ pub(crate) fn catalog(m: &Gateway) -> Catalog {
             generate: !target.is_image_edit_preset(),
             edit: model.capabilities_in.iter().any(|s| s == "image"),
             reference_layout: model.image_reference_layout,
-            high_quality: target.high_quality.is_some(),
+            high_quality: target.high_quality.as_ref().is_some_and(|hq| served.as_ref().is_none_or(|s| s.contains(hq))),
         });
     }
     Catalog { models, default_image: cfg.mcp.default_image.clone(), default_edit: cfg.mcp.default_edit.clone() }

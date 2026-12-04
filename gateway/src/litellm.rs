@@ -58,11 +58,9 @@ fn model_info(m: &Gateway) -> Resp {
         let (input, output) = (&model.capabilities_in, &model.capabilities_out);
         let image_output = output.iter().any(|modality| modality == "image");
         let mode = if image_output { "image_generation" } else { "chat" };
-        let dual_sampler = target.params.as_ref().and_then(|p| p.get("sampler"))
-            .and_then(Value::as_str) == Some("euler_dpmpp_2m");
         let mut info = json!({
             "mode": mode,
-            "supports_vision": !dual_sampler && input.iter().any(|modality| modality == "image"),
+            "supports_vision": input.iter().any(|modality| modality == "image"),
         });
         if mode == "chat" && model.supports_function_calling {
             info["supports_function_calling"] = json!(true);

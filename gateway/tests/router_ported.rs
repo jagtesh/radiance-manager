@@ -98,13 +98,17 @@ fn engine_models() -> Value {
         {"id": "krea2", "state": "parked"},
         {"id": "krea2-hq"},
         {"id": "qwen-image"},
+        {"id": "moss"},
+        {"id": "pinned"},
     ])
 }
 
 const ROUTES: &str = "[\"krea2-{profile}\"]\nmodel = \"krea2\"\nfor-each = \"lora-profile\"\nskip = [\"default\", \"base\", \"edit\"]\n\
                       name = \"Krea 2 · {profile}\"\ndefaults = { lora_profile = \"{profile}\" }\n\
-                      [krea2-edit]\nmodel = \"krea2\"\nset = { mode = \"identity_edit\" }\ndefaults = { lora_profile = \"edit\" }\n\
-                      [krea2-dual]\nmodel = \"krea2\"\nset = { sampler = \"euler_dpmpp_2m\" }\n\
+                      [krea2-edit]\nmodel = \"krea2\"\nset = { mode = \"identity_edit\" }\n\
+                      [krea2-dual]\nmodel = \"krea2\"\nrefuse = \"no dual sampler here\"\n\
+                      [kroma-mid]\nmodel = \"kroma\"\nset = { size = \"1536x1536\" }\n\
+                      [qwen-image-mid]\nmodel = \"qwen-image\"\nset = { size = \"1024x1024\" }\n\
                       [swift-fixed]\nmodel = \"swift\"\nset = { temperature = 0.7, chat_template_kwargs = { enable_thinking = false } }\n\
                       [text-adapter]\nmodel = \"swift\"\nset = { model = \"swift:pi\" }\n\
                       [qwen-edit]\nmodel = \"qwen-image\"\n\
@@ -115,7 +119,11 @@ const LORAS: &str = "[krea2]\nrealism = example_style_v1.safetensors\nskye = exa
 
 const MODELS: &str = "[models.swift]\ndisplay-name = \"Swift\"\ncapabilities-in = [\"text\", \"image\"]\ncapabilities-out = [\"text\"]\nsupports-function-calling = true\n\
                       [models.krea2]\ncapabilities-in = [\"text\", \"image\"]\ncapabilities-out = [\"image\"]\nhigh-quality = \"krea2-hq\"\nlora-profile = \"default\"\n\
-                      [models.krea2-hq]\nlisted = false\nlora-section = \"krea2\"\nlora-profile = \"default\"\n\
+                      edit-lora = \"edit\"\nedit-lora-profile = \"edit\"\n\
+                      [models.krea2-hq]\nlisted = false\nlora-section = \"krea2\"\nlora-profile = \"default\"\nedit-lora = \"edit:1\"\nedit-lora-profile = \"edit\"\n\
+                      [models.kroma]\ncapabilities-in = [\"text\"]\ncapabilities-out = [\"image\"]\n\
+                      [models.moss]\ncapabilities-in = [\"text\"]\ncapabilities-out = [\"image\"]\n\
+                      [models.pinned]\nlisted = false\n\
                       [models.qwen-image]\ncapabilities-in = [\"text\", \"image\"]\ncapabilities-out = [\"image\"]\ndescription = \"Qwen\"\n\
                       [models.hidden]\nlisted = false\n";
 
@@ -285,8 +293,10 @@ fn auth_models_aliases_presets_and_health() {
     g.ready();
     let ids: Vec<String> = g.cards().iter().map(|c| c["id"].as_str().unwrap().to_string()).collect();
     // The engine's models in its order (krea2-hq unlisted), then the routes whose model it serves.
-    assert_eq!(ids, ["swift", "swift:pi", "example-moe", "krea2", "qwen-image", "krea2-aster", "krea2-edit", "krea2-dual", "swift-fixed",
-                     "text-adapter", "qwen-edit"]);
+    // swift:pi is what the text-adapter route sends: listed as the route only. krea2-dual is refused,
+    // kroma-mid's model is not served: neither is listed.
+    assert_eq!(ids, ["swift", "example-moe", "krea2", "qwen-image", "moss", "krea2-aster", "krea2-edit", "qwen-image-mid", "swift-fixed", "text-adapter",
+                     "qwen-edit"]);
     let card = g.get("/v1/models/qwen-edit").json();
     assert_eq!(card["parent"], "qwen-image");
     assert_eq!(card["capabilities"], json!({"in": ["text", "image"], "out": ["image"]}));
@@ -294,7 +304,12 @@ fn auth_models_aliases_presets_and_health() {
     let swift = g.card("swift").unwrap();
     assert_eq!((swift["name"].as_str(), swift["state"].as_str(), swift["context_length"].as_i64()), (Some("Swift"), Some("resident"), Some(8192)));
     assert!(swift.get("root").is_none(), "the engine's local path is not shown: {swift}");
-    assert_eq!(g.card("swift:pi").unwrap()["parent"], "swift");
+    assert!(g.card("swift:pi").is_none());
+    assert_eq!(g.get("/v1/models/swift:pi").status, 404);
+    assert_eq!(g.card("text-adapter").unwrap()["parent"], "swift");
+    // The raw id still passes when a client names it.
+    let r = g.post("/v1/chat/completions", json!({"model": "swift:pi"}));
+    assert_eq!((r.status, r.json()["received"]["model"].as_str()), (200, Some("swift:pi")));
     assert_eq!(g.card("krea2-aster").unwrap()["name"], "Krea 2 · aster");
     assert_eq!(g.get("/v1/models/nope").status, 404);
     assert_eq!(g.get("/v1/models/krea2-hq").status, 404);
@@ -343,7 +358,8 @@ fn model_info_advertises_vision_and_dedicated_image_generation() {
     for name in ["krea2", "krea2-aster", "qwen-image", "qwen-edit"] {
         assert_eq!(info(name), json!({"mode": "image_generation", "supports_vision": true, "supported_output_modalities": ["image"]}));
     }
-    assert_eq!(info("krea2-dual"), json!({"mode": "image_generation", "supports_vision": false, "supported_output_modalities": ["image"]}));
+    // A refused route is not listed.
+    assert!(entries.iter().all(|e| e["model_name"] != "krea2-dual"), "{list}");
     assert_eq!(info("krea2-edit")["supported_endpoints"], json!(["/v1/images/edits"]));
     assert!(!entries.iter().any(|e| e["model_name"] == "krea2-hq" || e["model_name"] == "hidden"));
 }
@@ -404,10 +420,13 @@ fn lora_profiles_become_the_engines_loras() {
     assert!(st == 400 && e["error"]["message"].as_str().unwrap().contains("unknown LoRA profile: nope"), "{e}");
     let (st, _) = gen(json!({"model": "qwen-image", "prompt": "p", "lora_profile": "aster"}));
     assert_eq!(st, 400);
-    // The edit route's default stack; the old `steps` is upstream's num_inference_steps.
-    let r = gen(json!({"model": "krea2-edit", "prompt": "p", "steps": 6})).1;
-    assert_eq!(r["loras"], json!([{"name": "example_style_v1", "weight": 0.8}, {"name": "example_edit_v2", "weight": 1.0}]));
-    assert_eq!((r["num_inference_steps"].as_i64(), r.get("steps"), r["mode"].as_str()), (Some(6), None, Some("identity_edit")));
+    // The edit route: an identity edit (edits endpoint, its LoRA first, its default stack, no
+    // `mode`); the old `steps` is upstream's num_inference_steps.
+    let r = g.post("/v1/images/generations", json!({"model": "krea2-edit", "prompt": "p", "steps": 6})).json();
+    assert_eq!(r["path"], "/v1/images/edits");
+    let r = &r["received"];
+    assert_eq!(r["loras"], json!([{"name": "example_edit_v2", "weight": 1.0}, {"name": "example_style_v1", "weight": 0.8}]));
+    assert_eq!((r["num_inference_steps"].as_i64(), r.get("steps"), r.get("mode")), (Some(6), None, None));
     // A text request is left alone: no default profile, `steps` untouched.
     assert_eq!(g.post("/v1/chat/completions", json!({"model": "swift", "steps": 2})).json()["received"], json!({"model": "swift", "steps": 2}));
 
@@ -650,7 +669,7 @@ fn only_the_mcp_tools_reach_the_unlisted_high_quality_variant() {
     let generate = &tools["result"]["tools"][0]["inputSchema"]["properties"];
     let ids: Vec<&str> = generate["model"]["enum"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
     // The edit preset is in generate_image's list too (the MCP crate lists every image ID there).
-    assert_eq!(ids, ["krea2", "qwen-image", "krea2-aster", "krea2-edit", "krea2-dual", "qwen-edit"], "{tools}");
+    assert_eq!(ids, ["krea2", "qwen-image", "moss", "krea2-aster", "krea2-edit", "qwen-image-mid", "qwen-edit"], "{tools}");
     let q = generate["quality"]["description"].as_str().unwrap();
     assert!(q.contains("krea2, krea2-aster") && !q.contains("qwen"), "{q}");
     for body in [
@@ -762,7 +781,8 @@ fn mcp_upload_generation_edit_and_presets_use_the_normal_dispatch() {
                               "params": {"name": "edit_image", "arguments": {"prompt": "combine", "model": "revise", "image": [image, reference]}}})).json();
     let result = &edited["result"]["structuredContent"];
     assert_eq!(result["status"], "completed", "{edited}");
-    assert_eq!(result["result"]["request"]["mode"], "identity_edit");
+    assert!(result["result"]["request"].get("mode").is_none(), "{result}");
+    assert_eq!(result["result"]["request"]["loras"][0], json!({"name": "example_edit_v2", "weight": 1.0}));
     assert_eq!(result["result"]["request"]["images"].as_array().unwrap().len(), 2);
     // Reload: the routes file re-read, the engine told to re-read its own (SIGHUP).
     let text = std::fs::read_to_string(s.dir.join("routes.toml")).unwrap().replace("[qwen-edit]", "[renamed-edit]");
@@ -854,4 +874,151 @@ fn check_and_print_config() {
     std::fs::write(s.dir.join("gateway.toml"), t).unwrap();
     let r = run(&["--check"]);
     assert!(!r.status.success());
+}
+
+/// Radium's image fields: `mode` translated (generate, identity_edit) or refused (enhance, 501);
+/// `variations`, `branch_at_percent` and `stages` refused (400) unless neutral; `reference_position`
+/// passed on; a refused route (krea2-dual) and a route or model the engine does not serve
+/// (kroma) answered by the gateway, never reaching the engine. JSON and forms alike.
+#[test]
+fn image_modes_are_translated_and_radium_only_fields_refused() {
+    let s = Setup::new("modes");
+    let g = s.start();
+    g.ready();
+    let post = |path: &str, v: Value| {
+        let r = g.post(path, v);
+        (r.status, r.json())
+    };
+    let requests = || g.fake()["requests"].as_i64().unwrap();
+    // generate: upstream's plain request; a generation unless it carries pictures.
+    let (st, v) = post("/v1/images/edits", json!({"model": "krea2", "prompt": "p", "mode": "generate", "lora_profile": "base"}));
+    assert_eq!((st, v["path"].as_str(), &v["received"]), (200, Some("/v1/images/generations"), &json!({"model": "krea2", "prompt": "p"})));
+    let pic = json!([{"image_url": "data:image/png;base64,AAAA"}]);
+    let (_, v) = post("/v1/images/edits", json!({"model": "krea2", "prompt": "p", "mode": "generate", "images": pic, "lora_profile": "base",
+                                                 "reference_position": "beside"}));
+    assert_eq!(v["path"], "/v1/images/edits");
+    assert_eq!(v["received"], json!({"model": "krea2", "prompt": "p", "images": pic, "reference_position": "beside"}));
+    // identity_edit by field: the edit LoRA ahead of the request's own stack (or profile).
+    let (_, v) = post("/v1/images/generations?trace=1", json!({"model": "krea2", "prompt": "p", "mode": "identity_edit", "lora_profile": "aster"}));
+    assert_eq!(v["path"], "/v1/images/edits");
+    assert_eq!(v["received"]["loras"], json!([{"name": "example_edit_v2", "weight": 1.0}, {"name": "example_style_v1", "weight": 1.0},
+                                              {"name": "example-style-a", "weight": 0.8}]));
+    let (_, v) = post("/v1/images/edits", json!({"model": "krea2-edit", "prompt": "p", "loras": [{"name": "mine", "weight": 0.5}]}));
+    assert_eq!(v["received"]["loras"], json!([{"name": "example_edit_v2", "weight": 1.0}, {"name": "mine", "weight": 0.5}]));
+    // ... and with quality "high" from the MCP tools the variant's own edit-lora (same LoRA).
+    let before = requests();
+    // Refused here, never reaching the engine.
+    let refused: &[(&str, Value, u16, &str)] = &[
+        ("/v1/images/edits", json!({"model": "qwen-image", "prompt": "p", "mode": "identity_edit"}), 400, "has no identity edit"),
+        ("/v1/images/edits", json!({"model": "krea2", "prompt": "p", "mode": "enhance", "images": pic}), 501, "\"enhance\" is not served yet"),
+        ("/v1/images/edits", json!({"model": "krea2", "prompt": "p", "mode": "sketch"}), 400, "\"sketch\" is not one"),
+        ("/v1/images/generations", json!({"model": "krea2", "prompt": "p", "variations": 3}), 400, "`variations` is not served"),
+        ("/v1/images/generations", json!({"model": "krea2", "prompt": "p", "variations": 2, "branch_at_percent": 75}), 400, "`variations` is not served"),
+        ("/v1/images/generations", json!({"model": "krea2-aster", "prompt": "p", "stages": [{"scale": 0.5, "steps": 2}]}), 400, "`stages` is not served"),
+        ("/v1/images/generations", json!({"model": "krea2-dual", "prompt": "p"}), 501, "krea2-dual: no dual sampler here"),
+        ("/v1/images/generations", json!({"model": "kroma-mid", "prompt": "p"}), 404, "kroma-mid: model 'kroma' is not served yet"),
+        ("/v1/images/generations", json!({"model": "kroma", "prompt": "p"}), 404, "model 'kroma' is not served yet"),
+    ];
+    for (path, body, status, word) in refused {
+        let (st, v) = post(path, body.clone());
+        let msg = v["error"]["message"].as_str().unwrap_or("");
+        assert!(st == *status && msg.contains(word), "{body}: {st} {v}");
+    }
+    assert_eq!(requests(), before, "a refused request reached the engine");
+    assert!(g.card("krea2-dual").is_none() && g.card("kroma-mid").is_none());
+    // Neutral values ask for nothing and are dropped; an id nobody configured is the engine's.
+    let (st, v) = post("/v1/images/generations", json!({"model": "qwen-image", "prompt": "p", "variations": 1, "stages": []}));
+    assert_eq!((st, &v["received"]), (200, &json!({"model": "qwen-image", "prompt": "p"})));
+    assert_eq!(post("/v1/images/generations", json!({"model": "nope", "prompt": "p"})).1["received"]["model"], "nope");
+    // steps, size and profiles for each served image model.
+    for (id, model, size) in [("krea2", "krea2", None), ("moss", "moss", None), ("qwen-image-mid", "qwen-image", Some("1024x1024"))] {
+        let (st, v) = post("/v1/images/generations", json!({"model": id, "prompt": "p", "steps": 5, "size": "640x640"}));
+        let r = &v["received"];
+        assert_eq!((st, r["model"].as_str(), r["num_inference_steps"].as_i64(), r.get("steps")), (200, Some(model), Some(5), None), "{v}");
+        assert_eq!(r["size"].as_str(), Some(size.unwrap_or("640x640")));
+        assert_eq!(r.get("loras").is_some(), model == "krea2", "{v}");
+    }
+
+    // A form: the same translation, `loras` as JSON text, the picture byte for byte.
+    let bnd = "----radmodes";
+    let form = |fields: &[(&str, &str)]| {
+        let mut b = Vec::new();
+        for (k, v) in fields {
+            b.extend_from_slice(format!("--{bnd}\r\nContent-Disposition: form-data; name=\"{k}\"\r\n\r\n{v}\r\n").as_bytes());
+        }
+        b.extend_from_slice(format!("--{bnd}\r\nContent-Disposition: form-data; name=\"image[]\"; filename=\"a.png\"\r\nContent-Type: image/png\r\n\r\n").as_bytes());
+        b.extend_from_slice(b"\x89PNG\r\n--not-a-boundary\r\n");
+        b.extend_from_slice(format!("\r\n--{bnd}--\r\n").as_bytes());
+        b
+    };
+    let ct = format!("multipart/form-data; boundary={bnd}");
+    let edit = |path: &str, fields: &[(&str, &str)]| g.req("POST", path, &[("Authorization", &auth()), ("Content-Type", &ct)], &form(fields));
+    let r = edit("/v1/images/generations", &[("model", "krea2-edit"), ("prompt", "x"), ("steps", "4"), ("variations", "1"), ("reference_position", "aligned")]);
+    assert_eq!(r.status, 200, "{}", r.text());
+    let v = r.json();
+    let f = &v["fields"];
+    assert_eq!(v["path"], "/v1/images/edits");
+    assert!(f.get("mode").is_none() && f.get("variations").is_none() && f.get("steps").is_none(), "{f}");
+    assert_eq!((f["num_inference_steps"].as_str(), f["reference_position"].as_str()), (Some("4"), Some("aligned")));
+    assert_eq!(serde_json::from_str::<Value>(f["loras"].as_str().unwrap()).unwrap(),
+               json!([{"name": "example_edit_v2", "weight": 1.0}, {"name": "example_style_v1", "weight": 0.8}]));
+    assert_eq!(v["files"][0]["bytes"], 24);
+    let r = edit("/v1/images/edits", &[("model", "krea2"), ("prompt", "x"), ("mode", "identity_edit"), ("loras", "[\"mine:0.5\"]")]);
+    assert_eq!(serde_json::from_str::<Value>(r.json()["fields"]["loras"].as_str().unwrap()).unwrap(),
+               json!([{"name": "example_edit_v2", "weight": 1.0}, "mine:0.5"]));
+    let before = requests();
+    for (fields, status) in [
+        (&[("model", "krea2"), ("prompt", "x"), ("variations", "2")][..], 400),
+        (&[("model", "krea2"), ("prompt", "x"), ("mode", "enhance")][..], 501),
+        (&[("model", "kroma-mid"), ("prompt", "x")][..], 404),
+    ] {
+        assert_eq!(edit("/v1/images/edits", fields).status, status, "{fields:?}");
+    }
+    assert_eq!(requests(), before);
+}
+
+/// quality "high" is offered by the MCP tools only while the engine serves the high-quality
+/// model; asked for anyway (the HTTP body cannot) it would be "not served yet".
+#[test]
+fn mcp_quality_high_is_offered_only_while_the_engine_serves_the_variant() {
+    let mut s = Setup::new("hqgone");
+    let models: Vec<Value> = engine_models().as_array().unwrap().iter().filter(|m| m["id"] != "krea2-hq").cloned().collect();
+    s.engine = json!({"models": models});
+    let g = s.start();
+    g.ready();
+    let tools = g.mcp(json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})).json();
+    assert!(tools["result"]["tools"][0]["inputSchema"]["properties"].get("quality").is_none(), "{tools}");
+    let r = g.mcp(json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                         "params": {"name": "generate_image", "arguments": {"prompt": "x", "model": "krea2", "quality": "high"}}})).json();
+    // The catalogue no longer marks krea2 as having one: served as standard.
+    assert_eq!(g.fake()["last"]["model"], "krea2", "{r}");
+}
+
+/// Radium's /unload, /api/models/unload[/ID] and the gateway's /manager/unload[/ID],
+/// /manager/park/ID become the engine's POST /admin/models/NAME/unload|park, from loopback
+/// without a key; a route stands for its model; the engine's refusals pass on.
+#[test]
+fn unload_and_park_map_to_the_fleets_admin_routes() {
+    let s = Setup::new("unload");
+    let g = s.start();
+    g.ready();
+    let admin = || g.fake()["admin"].clone();
+    let r = g.control("/api/models/unload/krea2-aster");
+    assert_eq!((r.status, &r.json()["stopped"]), (200, &json!(["krea2"])), "{}", r.text());
+    let r = g.control("/manager/park/text-adapter");
+    assert_eq!((r.status, &r.json()["parked"]), (200, &json!(["swift"])), "{}", r.text());
+    assert_eq!(g.control("/manager/unload/qwen-image").json()["results"][0]["state"], "cold");
+    assert_eq!(admin(), json!(["unload krea2", "park swift", "unload qwen-image"]));
+    // Every model the fleet has loaded or parked (the fake's fleet: swift, swift:pi, krea2).
+    let r = g.req("GET", "/unload", &[], b"");
+    assert_eq!((r.status, &r.json()["stopped"]), (200, &json!(["swift", "swift:pi", "krea2"])), "{}", r.text());
+    assert_eq!(g.control("/api/models/unload").json()["stopped"].as_array().unwrap().len(), 3);
+    // The engine's refusals, with its message.
+    let r = g.control("/manager/unload/ghost");
+    assert!(r.status == 404 && r.text().contains("no model 'ghost' is configured"), "{} {}", r.status, r.text());
+    let r = g.control("/api/models/unload/pinned");
+    assert!(r.status == 409 && r.text().contains("pinned; unpin it first"), "{} {}", r.status, r.text());
+    // The engine's own /admin stays refused through the proxy.
+    assert_eq!(g.req("POST", "/admin/models/krea2/unload", &[("Authorization", &auth())], b"").status, 403);
+    assert!(g.logs().contains("unload krea2-aster: 1 done"), "{}", g.logs());
 }

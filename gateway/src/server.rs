@@ -3,6 +3,7 @@
 
 use crate::engine::{self, Engine, Gone, Lease, Refusal, State};
 use crate::gateway::Gateway;
+use crate::images;
 use crate::routing::{self, JsonRoute};
 use bytes::Bytes;
 use http_body_util::{combinators::UnsyncBoxBody, BodyExt, Full, Limited};
@@ -159,7 +160,20 @@ async fn handle(gw: Arc<Gateway>, req: Request<Incoming>, peer: SocketAddr, gone
         }
         return control(&gw, &path).await;
     }
-    if !routing::authorized(&cfg.api_keys, header(req.headers(), "authorization"), header(req.headers(), "x-api-key")) {
+    let keyed = routing::authorized(&cfg.api_keys, header(req.headers(), "authorization"), header(req.headers(), "x-api-key"));
+    // Radium's unload routes, now the engine's fleet admin: operator routes, loopback only.
+    if let Some(id) = unload_path(&path) {
+        if !loopback(&peer) {
+            if cfg.admin_loopback_only {
+                return error(StatusCode::FORBIDDEN, "permission_error", "unloading models is loopback only (an operator route)");
+            }
+            if !keyed {
+                return error(StatusCode::UNAUTHORIZED, "authentication_error", "a valid API key is required");
+            }
+        }
+        return fleet_action(&gw, "unload", id.as_deref()).await;
+    }
+    if !keyed {
         let mut r = error(StatusCode::UNAUTHORIZED, "authentication_error", "a valid API key is required");
         r.headers_mut().insert("www-authenticate", HeaderValue::from_static("Bearer"));
         return r;
@@ -352,8 +366,77 @@ async fn control(gw: &Arc<Gateway>, path: &str) -> Resp {
             }
         }
         "/manager/restart" | "/manager/stop" | "/manager/start" => unsupervised(),
+        "/manager/unload" => fleet_action(gw, "unload", None).await,
+        p if p.starts_with("/manager/unload/") => fleet_action(gw, "unload", Some(&routing::percent_decode(&p["/manager/unload/".len()..]))).await,
+        p if p.starts_with("/manager/park/") => fleet_action(gw, "park", Some(&routing::percent_decode(&p["/manager/park/".len()..]))).await,
         _ => error(StatusCode::NOT_FOUND, "not_found_error", "no such gateway route"),
     }
+}
+
+/// Radium's unload routes (any method, as radium took them): `/unload` and `/api/models/unload`
+/// (every loaded model), `/api/models/unload/ID` (one). Some(None): all; Some(Some(ID)): one.
+fn unload_path(path: &str) -> Option<Option<String>> {
+    match path {
+        "/unload" | "/api/models/unload" | "/api/models/unload/" => Some(None),
+        p => p.strip_prefix("/api/models/unload/").filter(|id| !id.is_empty() && !id.contains('/')).map(|id| Some(routing::percent_decode(id))),
+    }
+}
+
+/// A model name as one path segment.
+fn segment(name: &str) -> String {
+    name.bytes()
+        .map(|b| if b.is_ascii_alphanumeric() || b"-._~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") })
+        .collect()
+}
+
+/// Unload or park through the engine's fleet admin (`POST /admin/models/NAME/unload|park`,
+/// upstream docs/MULTIMODEL.md). `id`: a public ID (a route stands for its model) or an engine
+/// model; None (unload only): every model the fleet has loaded or parked.
+async fn fleet_action(gw: &Arc<Gateway>, action: &str, id: Option<&str>) -> Resp {
+    if gw.engine.state() != State::Ready {
+        return error(StatusCode::SERVICE_UNAVAILABLE, "service_unavailable", "the engine is not running");
+    }
+    let names: Vec<String> = match id {
+        Some(id) => vec![gw.routes().target(&gw.cfg(), id).model],
+        None => {
+            let Some(fleet) = engine::get_json(gw, "/admin/fleet").await else {
+                return error(StatusCode::BAD_GATEWAY, "bad_gateway", "the engine's /admin/fleet did not answer");
+            };
+            fleet["models"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|m| !matches!(m["state"].as_str().unwrap_or(""), "" | "cold" | "failed"))
+                .filter_map(|m| m["id"].as_str().map(String::from))
+                .collect()
+        }
+    };
+    let (mut done, mut failed) = (Vec::new(), Vec::new());
+    for n in names {
+        let path = format!("/admin/models/{}/{action}", segment(&n));
+        match engine::post(gw, &path, Duration::from_secs(300)).await {
+            Some((st @ (200 | 202), b)) => {
+                let v: Value = serde_json::from_slice(&b).unwrap_or(Value::Null);
+                done.push(json!({ "model": n, "state": v["state"], "pending": st == 202 }));
+            }
+            Some((st, b)) => {
+                let v: Value = serde_json::from_slice(&b).unwrap_or(Value::Null);
+                let msg = v["error"]["message"].as_str().or(v["error"].as_str()).map(String::from).unwrap_or_else(|| String::from_utf8_lossy(&b).into_owned());
+                failed.push((st, json!({ "model": n, "status": st, "error": msg })));
+            }
+            None => failed.push((502, json!({ "model": n, "status": 502, "error": "the engine did not answer" }))),
+        }
+    }
+    gw.log(&format!("{action} {}: {} done, {} refused", id.unwrap_or("(all)"), done.len(), failed.len()));
+    if id.is_some() {
+        if let Some((st, f)) = failed.pop() {
+            let status = StatusCode::from_u16(st).unwrap_or(StatusCode::BAD_GATEWAY);
+            return error(status, "fleet_error", &format!("{action} {}: {}", f["model"].as_str().unwrap_or(""), f["error"].as_str().unwrap_or("")));
+        }
+    }
+    let key = if action == "park" { "parked" } else { "stopped" };
+    let names: Vec<Value> = done.iter().map(|d| d["model"].clone()).collect();
+    json_resp(StatusCode::OK, &json!({ "msg": "ok", key: names, "results": done, "failed": failed.into_iter().map(|(_, f)| f).collect::<Vec<_>>() }))
 }
 
 pub(crate) async fn read_body(gw: &Gateway, req: Request<Incoming>) -> Result<(hyper::http::request::Parts, Bytes), Resp> {
@@ -375,15 +458,16 @@ fn bad(msg: &str) -> Resp {
     error(StatusCode::BAD_REQUEST, "invalid_request_error", msg)
 }
 
-/// A POST: the route preset and the LoRA profile applied to its JSON body or multipart form,
-/// then the proxy. A body that is neither, or names no model, goes as it is. `high`: the MCP
-/// tools' quality "high", a parameter of this in-process call, never anything in the body.
+/// A POST: the route preset, radium's image fields (crate::images) and the LoRA profile applied
+/// to its JSON body or multipart form, then the proxy. A body that is neither, or names no model,
+/// goes as it is. `high`: the MCP tools' quality "high", a parameter of this in-process call,
+/// never anything in the body.
 pub(crate) async fn inference_body(
     gw: Arc<Gateway>, parts: hyper::http::request::Parts, body: Bytes, peer: SocketAddr, gone: Arc<Gone>, high: bool,
 ) -> Resp {
     let cfg = gw.cfg();
     let routes = gw.routes();
-    let pq = parts.uri.path_and_query().map(|x| x.as_str().to_string()).unwrap_or_else(|| "/".into());
+    let mut pq = parts.uri.path_and_query().map(|x| x.as_str().to_string()).unwrap_or_else(|| "/".into());
     let image = routing::is_image_path(parts.uri.path());
     let ct = header(&parts.headers, "content-type").unwrap_or("").to_string();
     if let Some(bnd) = routing::multipart_boundary(&ct) {
@@ -394,6 +478,9 @@ pub(crate) async fn inference_body(
             return proxy(gw, None, parts, pq, body, peer, gone).await;
         };
         let t = routes.target(&cfg, &id);
+        if let Some(r) = refused_route(&id, &t) {
+            return r;
+        }
         let field = |b: &[u8], k: &str| routing::multipart_field(b, &bnd, k);
         let explicit = |b: &[u8]| {
             field(b, "loras").is_some() || field(b, "lora").is_some() || field(b, "prompt").is_some_and(|p| p.contains("<lora:"))
@@ -410,18 +497,40 @@ pub(crate) async fn inference_body(
         let Some(b) = routing::multipart_edit(&body, &bnd, &sets, &[]) else {
             return bad("a malformed multipart body");
         };
+        let sent = field(&b, "model").unwrap_or_else(|| t.model.clone());
+        if let Some(r) = not_served(&gw, &id, &t, &sent).await {
+            return r;
+        }
+        let mut plan = images::Plan::default();
+        if image {
+            let pictures = routing::multipart_parts(&b, &bnd).is_some_and(|(ps, _)| ps.iter().any(|p| p.name == "image" || p.name == "image[]"));
+            plan = match image_plan(&cfg, &t.model, &|k| field(&b, k).map(|v| images::form_value(&v)), pictures) {
+                Ok(p) => p,
+                Err(r) => return r,
+            };
+        }
         // The profile, now that the route's fields are in.
         let profile = field(&b, "lora_profile").map(Value::String);
-        let spec = cfg.model(&t.model);
-        let default = if image { spec.lora_profile.as_str() } else { "" };
-        let loras = match crate::loras::choose(cfg.loras.as_ref(), cfg.lora_section(&t.model), profile.as_ref(), explicit(&b), default) {
+        let default = if image { cfg.default_profile(&t.model, plan.identity_edit()) } else { "" };
+        let mut loras = match crate::loras::choose(cfg.loras.as_ref(), cfg.lora_section(&t.model), profile.as_ref(), explicit(&b), default) {
             Ok(v) => v,
             Err(e) => return bad(&e),
         };
+        if let Some((name, w)) = &plan.edit_lora {
+            let current = loras.take().or_else(|| field(&b, "loras").map(|s| images::form_value(&s)));
+            loras = match images::with_edit_lora(current.as_ref(), name, *w) {
+                Ok(v) => Some(v),
+                Err(e) => return bad(&e),
+            };
+        }
         let mut sets2 = Vec::new();
         let mut remove = vec!["lora_profile"];
+        remove.extend(plan.remove.iter().copied());
         if let Some(v) = loras {
             sets2.push(("loras".to_string(), v.to_string(), false));
+        }
+        for (k, v) in &plan.set {
+            sets2.push((k.to_string(), v.as_str().map(String::from).unwrap_or_else(|| v.to_string()), true));
         }
         if image {
             if let Some(steps) = field(&b, "steps") {
@@ -432,14 +541,43 @@ pub(crate) async fn inference_body(
         let Some(b) = routing::multipart_edit(&b, &bnd, &sets2, &remove) else {
             return bad("a malformed multipart body");
         };
+        if let Some(p) = plan.path {
+            pq = with_path(&pq, p);
+        }
         return proxy(gw, Some(&t.model), parts, pq, Bytes::from(b), peer, gone).await;
     }
     match routing::route_json(&body, |id| routes.target(&cfg, id), high) {
-        JsonRoute::Routed { target, body: mut obj, .. } => {
-            let spec = cfg.model(&target.model);
-            let default = if image { spec.lora_profile.as_str() } else { "" };
+        JsonRoute::Routed { id, target, body: mut obj } => {
+            if let Some(r) = refused_route(&id, &target) {
+                return r;
+            }
+            let sent = obj.get("model").and_then(Value::as_str).unwrap_or(&target.model).to_string();
+            if let Some(r) = not_served(&gw, &id, &target, &sent).await {
+                return r;
+            }
+            let mut plan = images::Plan::default();
+            if image {
+                let pictures = obj.contains_key("images") || obj.contains_key("image");
+                plan = match image_plan(&cfg, &target.model, &|k| obj.get(k).cloned(), pictures) {
+                    Ok(p) => p,
+                    Err(r) => return r,
+                };
+                for k in &plan.remove {
+                    obj.remove(*k);
+                }
+                for (k, v) in &plan.set {
+                    obj.entry(k.to_string()).or_insert_with(|| v.clone());
+                }
+            }
+            let default = if image { cfg.default_profile(&target.model, plan.identity_edit()) } else { "" };
             if let Err(e) = crate::loras::expand_json(&mut obj, cfg.loras.as_ref(), cfg.lora_section(&target.model), default) {
                 return bad(&e);
+            }
+            if let Some((name, w)) = &plan.edit_lora {
+                match images::with_edit_lora(obj.get("loras"), name, *w) {
+                    Ok(v) => obj.insert("loras".into(), v),
+                    Err(e) => return bad(&e),
+                };
             }
             // The old engine's `steps` is upstream's num_inference_steps.
             if image {
@@ -447,11 +585,58 @@ pub(crate) async fn inference_body(
                     obj.entry("num_inference_steps").or_insert(s);
                 }
             }
+            if let Some(p) = plan.path {
+                pq = with_path(&pq, p);
+            }
             let b = Bytes::from(serde_json::to_vec(&Value::Object(obj)).unwrap());
             proxy(gw, Some(&target.model), parts, pq, b, peer, gone).await
         }
         JsonRoute::NoModel | JsonRoute::NotJson => proxy(gw, None, parts, pq, body, peer, gone).await,
     }
+}
+
+/// The image plan for a request to `model`, or the refusal as a response.
+fn image_plan(cfg: &crate::config::Config, model: &str, field: &dyn Fn(&str) -> Option<Value>, pictures: bool) -> Result<images::Plan, Resp> {
+    let edit_lora = cfg.edit_lora(model).map_err(|e| error(StatusCode::INTERNAL_SERVER_ERROR, "configuration_error", &e))?;
+    images::plan(field, pictures, model, edit_lora).map_err(|r| {
+        error(StatusCode::from_u16(r.status).unwrap_or(StatusCode::BAD_REQUEST), r.kind, &r.message)
+    })
+}
+
+/// `pq` with its path replaced, the query kept.
+fn with_path(pq: &str, path: &str) -> String {
+    match pq.split_once('?') {
+        Some((_, q)) => format!("{path}?{q}"),
+        None => path.to_string(),
+    }
+}
+
+/// A route of routes.toml with `refuse`: answered here, never passed on.
+fn refused_route(id: &str, t: &routing::Target) -> Option<Resp> {
+    (!t.refuse.is_empty()).then(|| error(StatusCode::NOT_IMPLEMENTED, "not_implemented", &format!("{id}: {}", t.refuse)))
+}
+
+/// A route, or a model gateway.toml names, whose model the engine does not list: "not served yet"
+/// (404) instead of the engine's own refusal or a proxy failure. Decided only once the engine has
+/// listed its models; the list is read again before refusing, so a model just added counts. Any
+/// other ID is the engine's to judge.
+async fn not_served(gw: &Arc<Gateway>, id: &str, t: &routing::Target, sent: &str) -> Option<Resp> {
+    let cfg = gw.cfg();
+    if t.kind == routing::IdKind::Model && !cfg.models.iter().any(|(n, _)| n == sent || *n == t.model) {
+        return None;
+    }
+    let listed = |ids: Option<Vec<String>>| ids.map(|v| v.iter().any(|m| m == sent));
+    if listed(crate::listing::served_ids(gw)) != Some(false) {
+        return None;
+    }
+    if gw.engine.state() == State::Ready {
+        crate::listing::refresh(gw).await;
+        if listed(crate::listing::served_ids(gw)) != Some(false) {
+            return None;
+        }
+    }
+    let via = if id == sent { String::new() } else { format!("{id}: ") };
+    Some(error(StatusCode::NOT_FOUND, "not_found_error", &format!("{via}model '{sent}' is not served yet (the engine does not list it)")))
 }
 
 const HOP: &[&str] = &[

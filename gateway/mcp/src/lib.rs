@@ -29,6 +29,9 @@ pub struct Model {
     pub high_quality: bool,
 }
 
+/// Radium's tool arguments the new engine does not serve: refused by name, never in the schema.
+const UNSERVED: &[&str] = &["variations", "branch_at_percent", "stages"];
+
 pub struct Catalog {
     pub models: Vec<Model>,
     pub default_image: String,
@@ -76,8 +79,6 @@ impl Catalog {
                 "model":model,
                 "seed":{"type":"integer","minimum":0,"maximum":9007199254740991u64,"description":"Omit for a random seed; the result reports the seed."},
                 "steps":{"type":"integer","minimum":1,"description":"Omit to use the selected model's configured sampler count."},
-                "variations":{"type":"integer","minimum":1,"maximum":4,"default":1,"description":"Total related images, including the original (1..4). Use 2..4 to reuse early denoising and prompt/reference preparation in this one call. Supported by Krea, Qwen and Kroma flow Euler pipelines; masks and dual samplers are unsupported. These are correlated variations, not independent full-seed generations."},
-                "branch_at_percent":{"type":"number","exclusiveMinimum":0,"exclusiveMaximum":100,"description":"Only with variations > 1. Percentage of denoising STEPS shared before fresh noise creates each additional variation. Higher means more shared work, less variety and usually faster completion. Default 50; try 75 for closer variants. Rounded to the nearest whole step, retaining at least one shared and one finishing step; actual split is reported. Example: variations:4, branch_at_percent:75. Reproduce with the original request seed and these settings; a child seed alone does not reproduce its image."},
                 "resolution":{"type":"string","pattern":"^[1-9][0-9]*x[1-9][0-9]*$","description":"WIDTHxHEIGHT. Omit to use the model default; the engine validates supported sizes."},
                 "lora_profile":{"type":"string","minLength":1,"description":"Optional named LoRA stack supported by the selected model; omit for its configured default."},
                 "request_id":{"type":"string","minLength":1,"maxLength":128,"description":"Optional retry key. Reuse only with exactly the same arguments; an existing job is recovered, never resubmitted."}
@@ -110,13 +111,6 @@ impl Catalog {
                     "description":format!("high: serve the request from the model's high-quality container (8-bit weights, closer to the unquantised model), with the same model ID, LoRA profile and preset settings. Slower to start (a separate, larger worker loads on first use) and needs more GPU memory, so it may displace other models. Applies to {which}; ignored by other models.")});
             }
             if !edit {
-                properties["stages"] = json!({"type":"array","maxItems":16,
-                    "items":{"type":"object","properties":{
-                        "scale":{"type":"number","exclusiveMinimum":0,"maximum":1,"description":"Canvas as a fraction of each side of the final resolution."},
-                        "size":{"type":"string","pattern":"^[1-9][0-9]*x[1-9][0-9]*$","description":"Canvas as WIDTHxHEIGHT, no larger than the final resolution."},
-                        "steps":{"type":"integer","minimum":1,"description":"Denoising steps on this canvas."}},
-                        "required":["steps"],"additionalProperties":false},
-                    "description":"Staged resolution for text-to-image on Krea models (no image input, no variations): the opening denoising steps run on smaller canvases, in order, and the remaining steps at the final resolution, which is much faster for large images. Omit to keep the model's default (krea2 stages 2048x2048 automatically). Pass [] for unstaged generation: every step at the full resolution, slower, and a different image for the same seed. Each stage gives steps and either scale or size; canvases must not shrink and at least one step must remain at full size. Example for 8 steps: [{\"scale\":0.25,\"steps\":2},{\"scale\":0.5,\"steps\":2}]."});
                 properties["model"]["description"] = json!(format!("Exact served ID. If image is omitted, default is {}; if image is supplied, default is {} and model must support image input.", self.default_image, self.default_edit));
                 properties["model"]
                     .as_object_mut()
@@ -153,16 +147,16 @@ impl Catalog {
             "model",
             "seed",
             "steps",
-            "variations",
-            "branch_at_percent",
             "resolution",
-            "stages",
             "lora_profile",
             "quality",
             "request_id",
             "image",
         ];
         for k in a.keys() {
+            if UNSERVED.contains(&k.as_str()) {
+                return Err(format!("{k} is not served: the new engine (upstream Radiance) has no shared-denoising variations or staged sampling. Omit {k}."));
+            }
             if !allowed.contains(&k.as_str()) {
                 return Err(format!("Unknown argument: {k}"));
             }
@@ -201,19 +195,6 @@ impl Catalog {
             }
             body["steps"] = steps.clone();
         }
-        if let Some(v) = a.get("variations") {
-            if v.as_u64().is_none_or(|n| !(1..=4).contains(&n)) {
-                return Err("variations must be an integer in 1..4".into());
-            }
-            body["variations"] = v.clone();
-        }
-        if let Some(p) = a.get("branch_at_percent") {
-            if a.get("variations").and_then(Value::as_u64).unwrap_or(1) <= 1 ||
-               p.as_f64().is_none_or(|n| !n.is_finite() || n <= 0.0 || n >= 100.0) {
-                return Err("branch_at_percent requires variations > 1 and a percentage greater than 0 and less than 100".into());
-            }
-            body["branch_at_percent"] = p.clone();
-        }
         if let Some(res) = a.get("resolution") {
             let (w, h) = res
                 .as_str()
@@ -225,35 +206,6 @@ impl Catalog {
                 return Err("dimensions must be positive".into());
             }
             body["size"] = json!(format!("{w}x{h}"));
-        }
-        if let Some(stages) = a.get("stages") {
-            let list = stages.as_array().filter(|l| l.len() <= 16).ok_or("stages must be an array of at most 16 stages")?;
-            if edit {
-                return Err("stages apply to text-to-image generation without image input".into());
-            }
-            if !list.is_empty() && a.get("variations").and_then(Value::as_u64).unwrap_or(1) > 1 {
-                return Err("stages cannot be combined with variations".into());
-            }
-            for stage in list {
-                let o = stage.as_object().ok_or("each stage must be an object")?;
-                if o.keys().any(|k| !matches!(k.as_str(), "scale" | "size" | "steps")) {
-                    return Err("a stage takes scale or size, and steps".into());
-                }
-                if o.get("steps").and_then(Value::as_u64).is_none_or(|n| n == 0) {
-                    return Err("each stage needs a positive integer steps".into());
-                }
-                let scale = o.get("scale").map(|v| v.as_f64().is_some_and(|x| x > 0.0 && x <= 1.0));
-                let size = o.get("size").map(|v| {
-                    v.as_str().and_then(|r| r.split_once('x')).is_some_and(|(w, h)| {
-                        w.parse::<u32>().is_ok_and(|w| w > 0) && h.parse::<u32>().is_ok_and(|h| h > 0)
-                    })
-                });
-                match (scale, size) {
-                    (Some(true), None) | (None, Some(true)) => {}
-                    _ => return Err("each stage needs either scale in (0, 1] or size as WIDTHxHEIGHT".into()),
-                }
-            }
-            body["stages"] = stages.clone();
         }
         if let Some(profile) = a.get("lora_profile") {
             if profile.as_str().is_none_or(|s| s.is_empty()) {
@@ -1181,32 +1133,28 @@ mod tests {
         for bad in [
             json!({"prompt":"cat","seed":-1}),
             json!({"prompt":"cat","steps":0}),
-            json!({"prompt":"cat","variations":5}),
-            json!({"prompt":"cat","variations":2.5}),
-            json!({"prompt":"cat","branch_at_percent":75}),
-            json!({"prompt":"cat","variations":2,"branch_at_percent":100}),
             json!({"prompt":"cat","resolution":"100x0"}),
             json!({"prompt":"cat","lora_profile":null}),
-            json!({"prompt":"cat","stages":"off"}),
-            json!({"prompt":"cat","stages":[{"scale":0.5}]}),
-            json!({"prompt":"cat","stages":[{"scale":0.5,"steps":0}]}),
-            json!({"prompt":"cat","stages":[{"scale":1.5,"steps":2}]}),
-            json!({"prompt":"cat","stages":[{"scale":0.5,"size":"512x512","steps":2}]}),
-            json!({"prompt":"cat","stages":[{"size":"512","steps":2}]}),
-            json!({"prompt":"cat","stages":[{"steps":2}]}),
-            json!({"prompt":"cat","stages":[{"scale":0.5,"steps":2,"filter":"bicubic"}]}),
-            json!({"prompt":"cat","variations":2,"stages":[{"scale":0.5,"steps":2}]}),
         ] {
             assert!(c.prepare(false, &bad).is_err());
         }
-        // Stages pass through as given; an empty list asks for unstaged generation.
-        let staged = json!([{"scale":0.25,"steps":2},{"size":"1024x1024","steps":2}]);
-        let body = c.prepare(false, &json!({"prompt":"cat","resolution":"2048x2048","stages":staged})).unwrap();
-        assert_eq!(body["stages"], staged);
-        let body = c.prepare(false, &json!({"prompt":"cat","stages":[]})).unwrap();
-        assert_eq!(body["stages"], json!([]));
-        assert!(c.prepare(false, &json!({"prompt":"cat"})).unwrap().get("stages").is_none());
-        assert!(c.prepare(true, &json!({"prompt":"cat","image":"https://example.org/a.png","stages":[]})).is_err());
+        // Radium's variations and stages: not in either schema, refused by name, whatever the value.
+        for tool in &schema["tools"].as_array().unwrap()[..2] {
+            for k in ["variations", "branch_at_percent", "stages"] {
+                assert!(tool["inputSchema"]["properties"].get(k).is_none(), "{k} in {}", tool["name"]);
+                assert!(!tool["description"].as_str().unwrap().contains(k));
+            }
+        }
+        for bad in [
+            json!({"prompt":"cat","variations":1}),
+            json!({"prompt":"cat","variations":3,"branch_at_percent":75}),
+            json!({"prompt":"cat","branch_at_percent":75}),
+            json!({"prompt":"cat","stages":[]}),
+            json!({"prompt":"cat","stages":[{"scale":0.5,"steps":2}]}),
+        ] {
+            let e = c.prepare(false, &bad).unwrap_err();
+            assert!(e.contains("is not served") && e.contains("Omit"), "{e}");
+        }
         assert_eq!(
             initialize(&json!({"protocolVersion":"2025-06-18"}))["protocolVersion"],
             "2025-06-18"
@@ -1219,7 +1167,7 @@ mod tests {
     #[tokio::test]
     async fn direct_generate_persists_result_and_retry_does_not_resubmit() {
         let f = Fixture::new();
-        let args = json!({"prompt":"cat","model":"image-style","seed":0,"resolution":"512x768","steps":4,"variations":3,"branch_at_percent":75,"request_id":"one"});
+        let args = json!({"prompt":"cat","model":"image-style","seed":0,"resolution":"512x768","steps":4,"request_id":"one"});
         let result = f
             .call("generate_image", args.clone(), |input| async move {
                 assert_eq!(input.path, "/v1/images/generations");
@@ -1227,8 +1175,7 @@ mod tests {
                 assert_eq!(input.body["seed"], 0);
                 assert_eq!(input.body["size"], "512x768");
                 assert_eq!(input.body["steps"], 4);
-                assert_eq!(input.body["variations"], 3);
-                assert_eq!(input.body["branch_at_percent"], 75);
+                assert!(input.body.get("variations").is_none() && input.body.get("stages").is_none());
                 image_response()
             })
             .await;

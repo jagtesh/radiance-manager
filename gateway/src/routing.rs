@@ -20,6 +20,8 @@ pub struct Target {
     pub listed: bool,
     /// The model an MCP call asking quality "high" goes to instead (gateway.toml `high-quality`).
     pub high_quality: Option<String>,
+    /// routes.toml `refuse`: nonempty, every request to the ID is refused with it.
+    pub refuse: String,
 }
 
 impl Target {
@@ -33,6 +35,7 @@ impl Target {
             description: String::new(),
             listed: true,
             high_quality: cfg.high_quality(id).map(String::from),
+            refuse: String::new(),
         }
     }
 
@@ -49,6 +52,12 @@ impl Target {
 
     pub fn is_image_edit_preset(&self) -> bool {
         matches!(self.params.as_ref().and_then(|p| p.get("mode")).and_then(Value::as_str), Some("identity_edit" | "enhance"))
+    }
+
+    /// The model name a route's `set.model` sends instead of its model (a text adapter as
+    /// `BASE:ADAPTER`).
+    pub fn set_model(&self) -> Option<&str> {
+        self.params.as_ref().and_then(|p| p.get("model")).and_then(Value::as_str)
     }
 }
 
@@ -71,7 +80,7 @@ pub struct Routes {
 impl Routes {
     pub fn new(cfg: &Config) -> Routes {
         let mut r = Routes::default();
-        for (id, Route { model, params, name, description, listed }) in &cfg.routes {
+        for (id, Route { model, params, name, description, listed, refuse }) in &cfg.routes {
             let (params, kind) = if params.is_empty() { (None, IdKind::Alias) } else { (Some(params.clone()), IdKind::Preset) };
             let t = Target {
                 model: model.clone(),
@@ -81,6 +90,7 @@ impl Routes {
                 description: description.clone(),
                 listed: *listed,
                 high_quality: cfg.high_quality(model).map(String::from),
+                refuse: refuse.clone(),
             };
             r.ids.insert(id.clone(), t);
             r.order.push(id.clone());
@@ -337,7 +347,7 @@ pub fn split_upstream(path: &str) -> Option<(String, String)> {
     Some((percent_decode(id), tail.to_string()))
 }
 
-fn percent_decode(s: &str) -> String {
+pub(crate) fn percent_decode(s: &str) -> String {
     let b = s.as_bytes();
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;

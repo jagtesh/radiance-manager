@@ -71,6 +71,12 @@ pub fn known_models(gw: &Gateway) -> Vec<String> {
     }
 }
 
+/// The engine's model ids as it last listed them; None before it has ever answered.
+pub fn served_ids(gw: &Gateway) -> Option<Vec<String>> {
+    let l = gw.listing.lock().unwrap();
+    l.cards.as_ref().map(|c| c.iter().filter_map(|c| c["id"].as_str().map(String::from)).collect())
+}
+
 fn capabilities(card: &mut Value, ci: &[String], co: &[String]) {
     if !ci.is_empty() || !co.is_empty() {
         card["capabilities"] = json!({ "in": ci, "out": co });
@@ -88,10 +94,15 @@ pub fn cards(gw: &Gateway) -> Vec<Value> {
     };
     let ctx = |m: &str| l.meta.get(m).and_then(|x| x.get("context_length")).cloned();
     let mut out = Vec::new();
-    let mut known = Vec::new();
+    let known: Vec<String> = engine.iter().filter_map(|c| c["id"].as_str().map(String::from)).collect();
+    // A raw id a route sends (a text adapter as BASE:ADAPTER) is listed as the route's id only.
+    let routes = gw.routes();
+    let routed: Vec<&str> = routes.in_order().filter_map(|(_, t)| t.set_model()).collect();
     for c in &engine {
         let Some(id) = c["id"].as_str() else { continue };
-        known.push(id.to_string());
+        if routed.contains(&id) {
+            continue;
+        }
         let parent = c["parent"].as_str();
         let base = parent.unwrap_or(id);
         let named = cfg.models.iter().any(|(n, _)| n == id);
@@ -124,18 +135,21 @@ pub fn cards(gw: &Gateway) -> Vec<Value> {
         }
         out.push(card);
     }
-    for (id, t) in gw.routes().in_order() {
-        if let Some(card) = route_card(gw, &known, id, t, &ctx) {
+    for (id, t) in routes.in_order() {
+        if let Some(card) = route_card(gw, &known, l.cards.is_some(), id, t, &ctx) {
             out.push(card);
         }
     }
     out
 }
 
-fn route_card(gw: &Gateway, known: &[String], id: &str, t: &Target, ctx: &dyn Fn(&str) -> Option<Value>) -> Option<Value> {
+/// `live`: `known` is the engine's own list (not gateway.toml's, before it answered), so a route's
+/// `set.model` must be in it too.
+fn route_card(gw: &Gateway, known: &[String], live: bool, id: &str, t: &Target, ctx: &dyn Fn(&str) -> Option<Value>) -> Option<Value> {
     let cfg = gw.cfg();
     let spec = cfg.model(&t.model);
-    if !t.listed || !spec.listed || !known.iter().any(|k| *k == t.model) {
+    let served = |m: &str| known.iter().any(|k| k == m);
+    if !t.listed || !spec.listed || !served(&t.model) || (live && t.set_model().is_some_and(|m| !served(m))) {
         return None;
     }
     let mut card = json!({ "id": id, "object": "model", "created": gw.started_unix, "owned_by": "radiance", "parent": t.model });

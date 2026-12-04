@@ -13,6 +13,10 @@
 //! for-each = "lora-profile"
 //! skip = ["default", "base", "edit"]
 //! defaults = { lora_profile = "{profile}" }
+//!
+//! [krea2-dual]
+//! model = "krea2"
+//! refuse = "..."                          # every request answered 501 with this message; never listed
 //! ```
 //!
 //! An ID with neither `set` nor `defaults` is an alias: the name only. `{profile}` is replaced in
@@ -43,6 +47,8 @@ struct Spec {
     for_each: Option<String>,
     #[serde(default)]
     skip: Vec<String>,
+    #[serde(default)]
+    refuse: String,
 }
 
 fn yes() -> bool {
@@ -68,7 +74,14 @@ pub fn load(cfg: &Config, path: &Path) -> Result<(Vec<(String, Route)>, Vec<Stri
             }
             params.insert(format!("{k}?"), json(v));
         }
-        let route = Route { model: spec.model.clone(), params, name: spec.name, description: spec.description, listed: spec.listed };
+        let route = Route {
+            model: spec.model.clone(),
+            params,
+            name: spec.name,
+            description: spec.description,
+            listed: spec.listed && spec.refuse.is_empty(),
+            refuse: spec.refuse,
+        };
         let mut add = |id: String, route: Route| -> Result<(), String> {
             if !ids.insert(id.clone()) {
                 return Err(format!("routes-file {ps}: {id} is already an ID"));
@@ -153,6 +166,7 @@ fn substitute(r: &Route, profile: &str) -> Route {
         name: r.name.replace("{profile}", profile),
         description: r.description.replace("{profile}", profile),
         listed: r.listed,
+        refuse: r.refuse.replace("{profile}", profile),
     }
 }
 
@@ -196,6 +210,10 @@ mod tests {
         assert!(bad("[x]\nmodel = \"krea2\"\nfor-each = \"lora-profile\"\n").contains("{profile}"));
         assert!(bad("[\"x-{profile}\"]\nmodel = \"qwen\"\nfor-each = \"lora-profile\"\n").contains("no [qwen:PROFILE]"));
         assert!(bad("[x]\nmodel = \"krea2\"\ndefaults = { lora_profile = \"nope\" }\n").contains("unknown LoRA profile: nope"));
+        // `refuse`: never listed, the message kept.
+        std::fs::write(d.join("routes.toml"), "[old]\nmodel = \"krea2\"\nrefuse = \"gone\"\n").unwrap();
+        let c = load_text(&d.join("gateway.toml"), BASE).unwrap();
+        assert_eq!((c.routes[0].1.listed, c.routes[0].1.refuse.as_str()), (false, "gone"));
         std::fs::remove_dir_all(&d).unwrap();
     }
 
@@ -243,5 +261,13 @@ mod tests {
         let c = load_text(&conf.join("gateway.toml"), text).unwrap();
         assert!(c.routes.iter().any(|(id, _)| id == "krea2-mid"));
         assert!(!c.routes.iter().any(|(_, r)| r.model == "radiance-qwen-amd"));
+        let route = |id: &str| &c.routes.iter().find(|(x, _)| x == id).unwrap().1;
+        // krea2-edit: the identity edit, unlisted (the one switch); krea2-dual refused.
+        assert_eq!((route("krea2-edit").listed, route("krea2-edit").params["mode"].as_str()), (false, Some("identity_edit")));
+        assert!(!route("krea2-dual").listed && route("krea2-dual").refuse.contains("no such sampler"));
+        // Every image route goes to a model gateway.toml or radiance.yaml knows.
+        for (id, r) in &c.routes {
+            assert!(["krea2", "krea2-hq", "qwen-image", "moss", "kroma", "kroma-031", "radiance-swift"].contains(&r.model.as_str()), "{id}: {}", r.model);
+        }
     }
 }

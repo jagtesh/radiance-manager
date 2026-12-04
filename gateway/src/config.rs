@@ -197,6 +197,16 @@ pub struct ModelSpec {
     /// The profile a request gets when it names no profile and no LoRAs; empty: none.
     #[serde(default)]
     pub lora_profile: String,
+    /// The identity edit (a request's `mode = "identity_edit"`): the LoRA it always applies, as
+    /// `NAME` or `NAME:STRENGTH` (NAME one of the model's lora.conf LoRAs, strength 1 by default),
+    /// put ahead of the request's stack. Empty: the model has no identity edit. Radium's
+    /// `image-edit-lora`.
+    #[serde(default)]
+    pub edit_lora: String,
+    /// The stack an identity edit naming no profile and no LoRAs gets (empty: `lora-profile`).
+    /// Radium's `image-edit-lora-profile`.
+    #[serde(default)]
+    pub edit_lora_profile: String,
 }
 
 impl ModelSpec {
@@ -214,6 +224,9 @@ pub struct Route {
     pub name: String,
     pub description: String,
     pub listed: bool,
+    /// Nonempty: every request to this ID is refused with this message (501), and it is never
+    /// listed. For an old ID whose feature the engine does not have.
+    pub refuse: String,
 }
 
 #[derive(Debug, Clone)]
@@ -270,6 +283,42 @@ impl Config {
             model
         } else {
             s
+        }
+    }
+    /// The identity edit's LoRA as the engine names it, and its strength (`edit-lora`); None: the
+    /// model has no identity edit.
+    pub fn edit_lora(&self, model: &str) -> Result<Option<(String, f64)>, String> {
+        let spec = self.model(model);
+        if spec.edit_lora.is_empty() {
+            return Ok(None);
+        }
+        let (key, weight) = match spec.edit_lora.rsplit_once(':') {
+            Some((k, w)) => {
+                let w: f64 = w.trim().parse().map_err(|_| format!("edit-lora = {:?}: the strength after ':' is not a number", spec.edit_lora))?;
+                (k.trim(), w)
+            }
+            None => (spec.edit_lora.trim(), 1.0),
+        };
+        if !weight.is_finite() || weight == 0.0 || weight.abs() > 16.0 {
+            return Err(format!("edit-lora = {:?}: the strength must be nonzero and within [-16, 16]", spec.edit_lora));
+        }
+        let section = self.lora_section(model);
+        let cat = self.loras.as_ref().ok_or("edit-lora needs lora-profiles")?;
+        let lora = cat
+            .sections
+            .get(section)
+            .and_then(|s| s.lora(key))
+            .ok_or_else(|| format!("edit-lora = {:?}: {key} is not one of [{section}]'s LoRAs in {}", spec.edit_lora, cat.path.display()))?;
+        Ok(Some((lora.engine_name.clone(), weight)))
+    }
+    /// The profile a request gets when it names none and no LoRAs: for an identity edit its
+    /// `edit-lora-profile` (else `lora-profile`), otherwise `lora-profile`.
+    pub fn default_profile(&self, model: &str, identity_edit: bool) -> &str {
+        let s = self.model(model);
+        if identity_edit && !s.edit_lora_profile.is_empty() {
+            &s.edit_lora_profile
+        } else {
+            &s.lora_profile
         }
     }
     pub fn max_body_bytes(&self) -> usize {
@@ -393,11 +442,17 @@ pub fn load_text(path: &Path, text: &str) -> Result<Config, String> {
         return Err(format!("{ps}: lora-dir is set but lora-profiles is not"));
     }
     for (name, s) in &cfg.models {
-        if s.lora_profile.is_empty() {
-            continue;
+        for (key, profile) in [("lora-profile", &s.lora_profile), ("edit-lora-profile", &s.edit_lora_profile)] {
+            if profile.is_empty() {
+                continue;
+            }
+            let cat = cfg.loras.as_ref().ok_or_else(|| format!("{ps}: [models.{name}] {key} needs lora-profiles"))?;
+            cat.loras_of(cfg.lora_section(name), profile).map_err(|e| format!("{ps}: [models.{name}] {key}: {e}"))?;
         }
-        let cat = cfg.loras.as_ref().ok_or_else(|| format!("{ps}: [models.{name}] lora-profile needs lora-profiles"))?;
-        cat.loras_of(cfg.lora_section(name), &s.lora_profile).map_err(|e| format!("{ps}: [models.{name}] lora-profile: {e}"))?;
+        if !s.edit_lora_profile.is_empty() && s.edit_lora.is_empty() {
+            return Err(format!("{ps}: [models.{name}] edit-lora-profile needs edit-lora"));
+        }
+        cfg.edit_lora(name).map_err(|e| format!("{ps}: [models.{name}] {e}"))?;
     }
     if let Some(p) = cfg.routes_file.clone() {
         let (routes, warnings) = crate::routes::load(&cfg, &p)?;
@@ -493,6 +548,29 @@ mod tests {
         assert!(p.contains("(2 keys)") && !p.contains("k1"), "{p}");
         std::fs::write(d.join("keys"), "# none\n").unwrap();
         assert!(load_text(&d.join("gateway.toml"), "keys-file = \"keys\"\n[engine]\nsupervise = false\n").unwrap_err().contains("no key"));
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// `edit-lora`: a LoRA of the model's section, sent by its engine name, strength 1 unless
+    /// given; `edit-lora-profile` the identity edit's default stack.
+    #[test]
+    fn config_edit_lora_and_its_profile() {
+        let d = std::env::temp_dir().join(format!("gw-conf-edit-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("lora.conf"), "[krea2]\nid = sub/example_edit_v2.safetensors\nr = r.safetensors\n[krea2:default]\nr = 1\n[krea2:edit]\nr = 0.8\n").unwrap();
+        let base = "lora-profiles = \"lora.conf\"\nlora-dir = \".\"\n[engine]\nsupervise = false\n";
+        let load = |models: &str| load_text(&d.join("gateway.toml"), &format!("{base}{models}"));
+        let c = load("[models.krea2]\nlora-profile = \"default\"\nedit-lora = \"id\"\nedit-lora-profile = \"edit\"\n[models.hq]\nlora-section = \"krea2\"\nedit-lora = \"id:0.5\"\n").unwrap();
+        assert_eq!(c.edit_lora("krea2").unwrap(), Some(("sub/example_edit_v2".to_string(), 1.0)));
+        assert_eq!(c.edit_lora("hq").unwrap(), Some(("sub/example_edit_v2".to_string(), 0.5)));
+        assert_eq!(c.edit_lora("other").unwrap(), None);
+        assert_eq!((c.default_profile("krea2", true), c.default_profile("krea2", false)), ("edit", "default"));
+        assert_eq!(c.default_profile("hq", true), "");
+        assert!(load("[models.krea2]\nedit-lora = \"nope\"\n").unwrap_err().contains("not one of [krea2]'s LoRAs"));
+        assert!(load("[models.krea2]\nedit-lora = \"id:x\"\n").unwrap_err().contains("not a number"));
+        assert!(load("[models.krea2]\nedit-lora = \"id:0\"\n").unwrap_err().contains("nonzero"));
+        assert!(load("[models.krea2]\nedit-lora-profile = \"edit\"\n").unwrap_err().contains("needs edit-lora"));
+        assert!(load("[models.krea2]\nedit-lora = \"id\"\nedit-lora-profile = \"nope\"\n").unwrap_err().contains("unknown LoRA profile"));
         std::fs::remove_dir_all(&d).unwrap();
     }
 

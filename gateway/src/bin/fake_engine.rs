@@ -35,6 +35,8 @@ struct St {
     in_flight: AtomicI64,
     hups: AtomicI64,
     last: Mutex<Value>,
+    /// The fleet admin calls received (`unload NAME`, `park NAME`).
+    admin: Mutex<Vec<String>>,
 }
 
 fn full(v: Value) -> Response<RB> {
@@ -139,8 +141,27 @@ async fn handle(st: Arc<St>, req: Request<Incoming>, gone: Arc<Gone>) -> Respons
             "in_flight": st.in_flight.load(Ordering::SeqCst),
             "hups": st.hups.load(Ordering::SeqCst),
             "last": *st.last.lock().unwrap(),
+            "admin": *st.admin.lock().unwrap(),
         })),
         "/fake/crash" => std::process::exit(3),
+        // The fleet's model actions (upstream core/fleet/fleet.cpp): the local operator only.
+        p if p.starts_with("/admin/models/") && p.matches('/').count() == 4 => {
+            if !keyed && !(host.starts_with("127.0.0.1") || host.starts_with("localhost")) {
+                return status(full(json!({"error": {"message": "the fleet's admin routes answer the local operator only"}})), 403);
+            }
+            let rest = &p["/admin/models/".len()..];
+            let (name, action) = rest.split_once('/').unwrap();
+            let name = name.replace("%3A", ":");
+            let known = st.conf["models"].as_array().into_iter().flatten().any(|m| m["id"] == name.as_str());
+            if !known {
+                return status(full(json!({"error": {"message": format!("no model '{name}' is configured")}})), 404);
+            }
+            if name == "pinned" {
+                return status(full(json!({"error": {"message": format!("model '{name}' is pinned; unpin it first")}})), 409);
+            }
+            st.admin.lock().unwrap().push(format!("{action} {name}"));
+            full(json!({"id": name, "state": if action == "park" { "parked" } else { "cold" }}))
+        }
         p if p.starts_with("/admin") || ["/diagnostics", "/reset_prefix_cache", "/sessions"].iter().any(|x| p.starts_with(x)) || p.contains("load_lora_adapter") => {
             full(json!({"reached": p}))
         }
@@ -226,6 +247,7 @@ fn main() {
         in_flight: 0.into(),
         hups: 0.into(),
         last: Mutex::new(Value::Null),
+        admin: Mutex::new(Vec::new()),
     });
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
     rt.block_on(async move {

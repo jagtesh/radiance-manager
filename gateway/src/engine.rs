@@ -599,6 +599,16 @@ pub fn api_key(gw: &Gateway) -> Option<String> {
 /// GET `path` on the engine as its local operator (loopback Host, its key), within 2 s: the
 /// status and body.
 pub async fn get(gw: &Gateway, path: &str) -> Option<(u16, bytes::Bytes)> {
+    call(gw, hyper::Method::GET, path, Duration::from_secs(2)).await
+}
+
+/// POST `path` (no body) on the engine as its local operator, within `timeout`: the status and
+/// body. For the fleet's admin routes (/admin/models/NAME/unload, /park).
+pub async fn post(gw: &Gateway, path: &str, timeout: Duration) -> Option<(u16, bytes::Bytes)> {
+    call(gw, hyper::Method::POST, path, timeout).await
+}
+
+async fn call(gw: &Gateway, method: hyper::Method, path: &str, timeout: Duration) -> Option<(u16, bytes::Bytes)> {
     use http_body_util::{BodyExt, Empty};
     let cfg = gw.cfg();
     let (host, port) = (cfg.engine_host.clone(), cfg.engine_port);
@@ -607,7 +617,7 @@ pub async fn get(gw: &Gateway, path: &str) -> Option<(u16, bytes::Bytes)> {
         let s = tokio::net::TcpStream::connect((host.as_str(), port)).await.ok()?;
         let (mut tx, conn) = hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(s)).await.ok()?;
         tokio::spawn(conn);
-        let mut b = hyper::Request::get(path).header("host", format!("127.0.0.1:{port}"));
+        let mut b = hyper::Request::builder().method(method).uri(path).header("host", format!("127.0.0.1:{port}"));
         if let Some(k) = key {
             b = b.header("authorization", format!("Bearer {k}"));
         }
@@ -616,7 +626,7 @@ pub async fn get(gw: &Gateway, path: &str) -> Option<(u16, bytes::Bytes)> {
         let body = r.into_body().collect().await.ok()?.to_bytes();
         Some((st, body))
     };
-    tokio::time::timeout(Duration::from_secs(2), fut).await.ok().flatten()
+    tokio::time::timeout(timeout, fut).await.ok().flatten()
 }
 
 pub async fn get_json(gw: &Gateway, path: &str) -> Option<serde_json::Value> {
