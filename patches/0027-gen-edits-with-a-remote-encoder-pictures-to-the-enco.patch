@@ -1,0 +1,319 @@
+From e51447b0150f992ba054e1d7609765170ce74932 Mon Sep 17 00:00:00 2001
+From: Jagtesh Chadha <27375+jagtesh@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 04:13:39 +0000
+Subject: [PATCH] gen: edits with a remote encoder (pictures to the encoder,
+ image_slots back)
+
+With image-encoder-url an edit's conditioning pictures go to the encoder instead of the vision
+tower: each as image_<i>, F32 [1, h, w, 3] in [0, 1], the frame the vision tower would have read,
+with keep_vision false. The encoder reads them with the prompt and returns the text rows only,
+plus positive.image_slots: per picture, the text row it precedes. The slots ride in the branch
+(Branch::ext_slots) and build_layout puts each picture's latent rows there, so the generator's
+own VAE encoder and the plugin's COND pass treat the references as they do without a remote
+encoder. Edits are then offered by a plugin whose generator takes references (the remote
+encoder stands in for the vision tower), and no longer refused outright.
+
+httplib's client no longer sends Expect: 100-continue on large bodies (the encoders and VAEs
+refuse the header; radium sets the same).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Radman: candidate
+---
+ core/engine.cpp        |  2 ++
+ core/gen/gen.cpp       | 10 +++++++--
+ core/gen/gen.h         |  3 +++
+ core/gen/remote.cpp    | 48 ++++++++++++++++++++++++++++++++++++++----
+ core/gen/remote.h      | 18 +++++++++++++---
+ core/server/images.cpp | 17 +++++++++++----
+ tests/gen_test.cpp     | 20 ++++++++++++++++++
+ vendor/CMakeLists.txt  |  3 +++
+ 8 files changed, 108 insertions(+), 13 deletions(-)
+
+diff --git a/core/engine.cpp b/core/engine.cpp
+index 2395ebad..e970c723 100644
+--- a/core/engine.cpp
++++ b/core/engine.cpp
+@@ -4526,6 +4526,8 @@ int Engine::run_server() {
+             return RAD_E_INVAL;
+         }
+         in.encoder_url = cfg_.image_encoder_url;
++        /* A remote encoder reads the pictures in place of a vision tower (core/gen/remote.h). */
++        if (!in.encoder_url.empty()) in.max_refs = gd.max_refs;
+         in.fixed_schedule = !pg.gen_str.sigmas.empty();
+         in.fixed_steps = (int64_t)pg.gen_str.sigmas.size();
+         in.default_cfg = gd.default_cfg;
+diff --git a/core/gen/gen.cpp b/core/gen/gen.cpp
+index 4fb975be..d5e427fe 100644
+--- a/core/gen/gen.cpp
++++ b/core/gen/gen.cpp
+@@ -336,6 +336,11 @@ int build_layout(const Branch& b, int64_t slot_rows,
+     if (b.media)
+         for (const mm::RopeLayout::Run& r : b.media->rope.runs)
+             runs.push_back({ r.tok, r.n, r.item });
++    /* A remote encoder's rows (Branch::ext) hold no picture rows: each picture takes no row of
++     * its own and its latent rows go in before the row the encoder placed it at. */
++    const bool ext_pics = !b.ext.empty() && !b.ext_slots.empty();
++    for (size_t i = 0; ext_pics && i < b.ext_slots.size(); ++i)
++        runs.push_back({ b.ext_slots[i], 0, (int32_t)i });
+     if (runs.size() != ref_hw.size()) {
+         if (why) *why = "the prompt places " + std::to_string(runs.size()) + " picture(s) and " +
+                         std::to_string(ref_hw.size()) + " were encoded for it";
+@@ -358,7 +363,7 @@ int build_layout(const Branch& b, int64_t slot_rows,
+         rows = text;
+         for (size_t i = 0; i < runs.size(); ++i) {
+             const int64_t lat = (int64_t)ref_hw[i].first * ref_hw[i].second;
+-            if (runs[i].n * slot_rows != lat) {
++            if (!ext_pics && runs[i].n * slot_rows != lat) {
+                 if (why) *why = "picture " + std::to_string(i + 1) + " has " +
+                                 std::to_string(runs[i].n) + " encoder rows, which do not tile its " +
+                                 std::to_string(ref_hw[i].first) + " x " +
+@@ -384,7 +389,7 @@ int build_layout(const Branch& b, int64_t slot_rows,
+             in_text = false;
+         }
+     };
+-    while (t < T) {
++    while (t < T || ri < runs.size()) {
+         if (ri < runs.size() && t == runs[ri].tok) {
+             close_text();
+             const int32_t h = ref_hw[ri].first, w = ref_hw[ri].second;
+@@ -403,6 +408,7 @@ int build_layout(const Branch& b, int64_t slot_rows,
+             ++ri;
+             continue;
+         }
++        if (t >= T) break;
+         in_text = true;
+         out->src[(size_t)row] = (int32_t)t;
+         for (int c = 0; c < 3; ++c) out->rope[(size_t)(c * rows + row)] = pos;
+diff --git a/core/gen/gen.h b/core/gen/gen.h
+index 6b666702..6908cd87 100644
+--- a/core/gen/gen.h
++++ b/core/gen/gen.h
+@@ -56,6 +56,9 @@ struct Branch {
+      * the layout that plugin reads. `tokens` then holds one placeholder a conditioning row, so the
+      * layout's rows are the remote rows; empty for a prompt the plugin encodes itself. */
+     std::vector<uint16_t>            ext;
++    /* With `ext` and pictures: per picture, the conditioning row its latent rows precede (the
++     * encoder returns the text rows only and places the pictures among them). */
++    std::vector<int32_t>             ext_slots;
+ };
+ 
+ /* One finished image, or a preview of one. */
+diff --git a/core/gen/remote.cpp b/core/gen/remote.cpp
+index a68aa541..428ddc34 100644
+--- a/core/gen/remote.cpp
++++ b/core/gen/remote.cpp
+@@ -33,7 +33,7 @@ int fail(std::string* why, int status, const std::string& w) {
+ }  /* namespace */
+ 
+ int remote_condition(const std::string& url, const std::string& prompt, int64_t max_rows,
+-                     RemoteRows* out, std::string* why) {
++                     RemoteRows* out, std::string* why, const std::vector<RemoteImage>& images) {
+     /* http://HOST:PORT/PATH: the origin for the client, the path for the POST. */
+     const size_t slash = url.rfind("http://", 0) == 0 ? url.find('/', 7) : std::string::npos;
+     if (slash == std::string::npos) return fail(why, RAD_E_INVAL, "'" + url + "' is not http://HOST:PORT/PATH");
+@@ -46,14 +46,34 @@ int remote_condition(const std::string& url, const std::string& prompt, int64_t
+     meta["prompt"] = prompt;
+     meta["negative_prompt"] = "";
+     meta["images"] = Json::array();
+-    meta["keep_vision"] = true;
++    meta["keep_vision"] = images.empty();
+     meta["encode_negative"] = false;
++    Json th = Json::object();
++    uint64_t at = 0;
++    for (size_t i = 0; i < images.size(); ++i) {
++        const RemoteImage& im = images[i];
++        const uint64_t n = (uint64_t)im.w * im.h * 3 * 4;
++        if (im.w < 1 || im.h < 1 || im.rgb.size() * 4 != n)
++            return fail(why, RAD_E_INVAL, "a picture's pixels and size disagree");
++        meta["images"].push_back(nullptr);
++        Json t = Json::object();
++        t["dtype"] = "F32";
++        t["shape"] = Json::array({ 1, im.h, im.w, 3 });
++        t["data_offsets"] = Json::array({ at, at + n });
++        th["image_" + std::to_string(i)] = t;
++        at += n;
++    }
+     const std::string m = meta.dump();
++    std::string h = th.empty() ? std::string("{}") : th.dump();
++    h.resize((h.size() + 7) / 8 * 8, ' ');   /* the header is padded to 8 bytes */
+     std::string body;
++    body.reserve(16 + m.size() + h.size() + at);
+     put64(body, m.size());
+     body += m;
+-    put64(body, 8);
+-    body += "{}      ";   /* no tensors; the header is padded to 8 bytes */
++    put64(body, h.size());
++    body += h;
++    for (const RemoteImage& im : images)
++        body.append((const char*)im.rgb.data(), im.rgb.size() * 4);
+ 
+     auto res = cli.Post(url.substr(slash), body, "application/octet-stream");
+     if (!res) return fail(why, RAD_E_IO, url + " did not answer (" + httplib::to_string(res.error()) + ")");
+@@ -104,6 +124,26 @@ int remote_condition(const std::string& url, const std::string& prompt, int64_t
+                                           " rows; this model conditions on at most " +
+                                           std::to_string(max_rows));
+ 
++    /* Where each picture sat among the text rows, in prompt order. */
++    out->slots.clear();
++    if (!images.empty()) {
++        try {
++            const Json md = Json::parse(std::string_view(b.data() + 8, mn));
++            const Json& sl = md.at("positive").at("image_slots");
++            for (const Json& v : sl) {
++                const int64_t at_row = v.get<int64_t>();
++                if (at_row < (out->slots.empty() ? 0 : out->slots.back()) || at_row > (int64_t)rows)
++                    return fail(why, RAD_E_INVAL, "positive.image_slots is not ordered within the rows");
++                out->slots.push_back((int32_t)at_row);
++            }
++        } catch (const std::exception& e) {
++            return fail(why, RAD_E_INVAL, std::string("positive.image_slots: ") + e.what());
++        }
++        if (out->slots.size() != images.size())
++            return fail(why, RAD_E_INVAL, "the reply places " + std::to_string(out->slots.size()) +
++                                              " picture(s) for the " +
++                                              std::to_string(images.size()) + " sent");
++    }
+     out->rows = (int64_t)rows;
+     out->width = (int64_t)width;
+     out->bf16.resize(rows * width);
+diff --git a/core/gen/remote.h b/core/gen/remote.h
+index 6c0095d4..37b70e72 100644
+--- a/core/gen/remote.h
++++ b/core/gen/remote.h
+@@ -8,8 +8,12 @@
+  *
+  * The wire is the auxiliary tensor protocol those encoders speak: a little-endian u64 length and
+  * a JSON metadata object, a u64 length and a safetensors-style header (dtype, shape,
+- * data_offsets), then the tensors' bytes. A request carries metadata only; the reply carries
+- * `positive.cond` [1, rows, width], F32, BF16 or F16, which becomes bf16 rows here.
++ * data_offsets), then the tensors' bytes. A request carries the prompt and, for an edit, the
++ * prepared pictures (`image_<i>`, F32 [1, h, w, 3] in [0, 1]); the reply carries
++ * `positive.cond` [1, rows, width], F32, BF16 or F16, which becomes bf16 rows here. With pictures
++ * the encoder reads them but returns the text rows only (`keep_vision` false) and says where each
++ * picture sat among them (`positive.image_slots`): the generator puts the picture's own latent
++ * rows there.
+  */
+ #pragma once
+ #include <cstdint>
+@@ -22,13 +26,21 @@ namespace gen {
+ struct RemoteRows {
+     int64_t               rows = 0, width = 0;
+     std::vector<uint16_t> bf16;    /* [rows, width] */
++    std::vector<int32_t>  slots;   /* per picture, the text row it precedes (rows: after all) */
++};
++
++/* A prepared picture for the encoder: RGB, row-major, each channel u / 255. */
++struct RemoteImage {
++    int32_t            w = 0, h = 0;
++    std::vector<float> rgb;        /* [h, w, 3] */
+ };
+ 
+ /* POST `prompt` to `url` (http://HOST:PORT/PATH) and read its conditioning. RAD_E_IO with `why`
+  * when the encoder cannot be reached or refuses, RAD_E_INVAL when its reply is malformed, longer
+  * than `max_rows`, or holds a value bf16 cannot (not finite). */
+ int remote_condition(const std::string& url, const std::string& prompt, int64_t max_rows,
+-                     RemoteRows* out, std::string* why);
++                     RemoteRows* out, std::string* why,
++                     const std::vector<RemoteImage>& images = {});
+ 
+ }  /* namespace gen */
+ }  /* namespace rad */
+diff --git a/core/server/images.cpp b/core/server/images.cpp
+index 6124fef0..69f514a6 100644
+--- a/core/server/images.cpp
++++ b/core/server/images.cpp
+@@ -583,6 +583,8 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
+     g->ticket = std::make_shared<gen::Ticket>();
+ 
+     std::vector<std::shared_ptr<mm::Item>> items;
++    /* With a remote encoder the conditioning's pictures go to it instead (core/gen/remote.h). */
++    std::vector<gen::RemoteImage> remote_pics;
+     const int pch = (int)info.pixel_channels;
+     mm::Frame outfill_source;
+     if (body.contains("outfill")) {
+@@ -684,6 +686,15 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
+         } else {
+             mm::composite_white(info.refs_fit_output ? f : rs, &rgb);
+         }
++        if (!info.encoder_url.empty()) {
++            gen::RemoteImage ri;
++            ri.w = rgb.w;
++            ri.h = rgb.h;
++            ri.rgb.resize(rgb.rgb.size());
++            for (size_t k = 0; k < rgb.rgb.size(); ++k) ri.rgb[k] = (float)rgb.rgb[k] / 255.0f;
++            remote_pics.push_back(std::move(ri));
++            continue;
++        }
+         std::shared_ptr<mm::Item> it;
+         std::string why;
+         if (deps_.images->picture(rgb, &it, &why) < 0 || !it)
+@@ -828,7 +839,7 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
+         gen::RemoteRows rows;
+         std::string why;
+         const int s = gen::remote_condition(info.encoder_url, prompt, info.max_cond_tokens, &rows,
+-                                            &why);
++                                            &why, remote_pics);
+         if (s < 0) {
+             *err = s == RAD_E_IO ? err_overloaded(why) : err_bad(field, why);
+             return s;
+@@ -836,11 +847,9 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
+         out->ext = std::move(rows.bf16);
+         out->tokens.assign((size_t)rows.rows, 0);
+         out->n_drop = 0;
++        out->ext_slots = std::move(rows.slots);
+         return RAD_OK;
+     };
+-    if (!info.encoder_url.empty() && (edit || !items.empty()))
+-        return error_response(err_unsupported("image", "edits are not served with a remote "
+-                                                       "encoder (image-encoder-url)"), req.peer);
+     {
+         ApiError err;
+         auto encode = info.encoder_url.empty() ? std::function<int(const std::string&, const char*,
+diff --git a/tests/gen_test.cpp b/tests/gen_test.cpp
+index 263f507d..41841fa9 100644
+--- a/tests/gen_test.cpp
++++ b/tests/gen_test.cpp
+@@ -355,6 +355,26 @@ TEST(the_generators_sequence_lays_out_text_and_pictures) {
+     CHECK(has(why, "no longer than its fixed prefix"));
+ }
+ 
++/* A remote encoder's rows hold no picture rows: each picture's latent rows go in before the row
++ * the encoder placed it at, a picture at the end after every text row. */
++TEST(remote_rows_place_pictures_at_their_slots) {
++    gen::Branch b;
++    b.tokens = { 0, 0, 0 };
++    b.ext.assign(3 * 4, 0);
++    b.ext_slots = { 1, 3 };
++    gen::Layout L;
++    std::string why;
++    REQUIRE_EQ(gen::build_layout(b, 4, { { 2, 2 }, { 1, 2 } }, &L, &why), (int)RAD_OK);
++    CHECK_EQ(L.rows, (int64_t)9);
++    const std::vector<int32_t> seg = { 0, 1, 5, 7, 9 }, bidi = { 0, 1, 0, 1 };
++    CHECK(L.seg == seg);
++    CHECK(L.bidi == bidi);
++    const std::vector<int32_t> src = { 0, -1, -2, -3, -4, 1, 2, -5, -6 };
++    CHECK(L.src == src);
++    b.ext_slots = { 2, 1 };
++    CHECK_EQ(gen::build_layout(b, 4, { { 2, 2 }, { 1, 2 } }, &L, &why), (int)RAD_E_STATE);
++}
++
+ /* ================================================================== the ticket */
+ /* Images pushed before the end are all delivered, the first finish wins, and an empty ticket
+  * that has not ended times out rather than reporting the end. */
+diff --git a/vendor/CMakeLists.txt b/vendor/CMakeLists.txt
+index 9a58a7a8..2cbc986d 100644
+--- a/vendor/CMakeLists.txt
++++ b/vendor/CMakeLists.txt
+@@ -65,6 +65,9 @@ target_compile_definitions(rad_vendor_httplib PUBLIC
+   # The largest WebSocket message, its fragments together. A realtime client sends audio a few
+   # hundred milliseconds a message; a larger message closes the connection.
+   CPPHTTPLIB_WEBSOCKET_MAX_PAYLOAD_LENGTH=2097152)
++# The remote image encoders and VAEs (core/gen/remote.h) refuse an Expect header: the client sends
++# a large request body directly. Only httplib.cpp's client reads this, not its public ABI.
++target_compile_definitions(rad_vendor_httplib PRIVATE CPPHTTPLIB_EXPECT_100_THRESHOLD=0)
+ 
+ # rapidyaml 0.16.0 ships as one amalgamated header; shim/ryml_impl.cpp compiles its implementation
+ # once. The include directory is SYSTEM so the header does not warn in our translation units. The
+-- 
+2.53.0
+
