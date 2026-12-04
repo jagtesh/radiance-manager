@@ -1,1 +1,7 @@
+# Applied in this order by scripts/build-engine. One line a patch; '#' comments.
+# arch/common and krea2: Quark MXFP4 image containers on upstream's own MXFP4 kernels
 0001-arch-common-LinearQ-serves-OCP-MXFP4-where-a-model-o.patch
+0020-arch-common-LinearQ-issues-the-MXFP4-GEMM-s-referenc.patch
+# an image generator's conditioning from a remote encoder
+0021-gen-an-image-generator-s-conditioning-from-a-remote-.patch
+0022-krea2-serve-the-Quark-MXFP4-container-with-remote-co.patch
