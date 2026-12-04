@@ -42,3 +42,19 @@ LAUNCH="-DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache 
 cmake -S "$SRC" -B "$OUT" -G Ninja -DRAD_WITH_HIP=ON -DCMAKE_PREFIX_PATH="$ROCM_PATH" $LAUNCH ${CMAKE_ARGS:-} >/dev/null
 "$ROOT/scripts/build-tree" "$OUT"
 echo "build-engine: $(git -C "$SRC" describe --tags --always) + $(grep -cvE '^[[:space:]]*(#|$)' "$ROOT/patches/series" 2>/dev/null || echo 0) patches -> $OUT"
+
+# The out-of-tree plugins (plugins/*/CMakeLists.txt), built against this engine tree through a
+# package prefix (no install of the engine), then put in the engine's home beside its own.
+for PL in "$ROOT"/plugins/*/; do
+    [ -f "$PL/CMakeLists.txt" ] || continue
+    N=$(basename "$PL")
+    "$ROOT/plugins/libradium/sdk.sh" "$OUT" "$SRC" "$ROOT/build/radiance-sdk"
+    cmake -S "$PL" -B "$ROOT/build/$N" -G Ninja \
+        -Dradiance_DIR="$ROOT/build/radiance-sdk/lib/cmake/radiance" \
+        -DCMAKE_HIP_COMPILER="$ROCM_PATH/lib/llvm/bin/clang++" >/dev/null
+    "$ROOT/scripts/build-tree" "$ROOT/build/$N"
+    for D in kernels architectures quantizers; do
+        [ -d "$ROOT/build/$N/radiance_home/$D" ] && cp -p "$ROOT/build/$N/radiance_home/$D"/*.so "$OUT/radiance_home/$D/"
+    done
+    echo "build-engine: plugin $N"
+done
