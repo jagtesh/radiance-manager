@@ -1,0 +1,35 @@
+From 77319a07726d57319642572c8c4208d79cb5a3c3 Mon Sep 17 00:00:00 2001
+From: Jagtesh Chadha <radman@localhost>
+Date: Fri, 4 Dec 2026 02:10:34 +0000
+Subject: [PATCH 20/22] arch/common: LinearQ issues the MXFP4 GEMM's reference
+ operand
+
+Patch 0001 declares an MXFP4 linear as gemm_nt_q at mxfp4a8 over three weights (codes, the
+E8M0 plane as b_scale, the same plane as b_ref), and LinearQ::step issued the trailing b_ref as
+RAD_NONE, the fp8 path's. The exponent plane is now passed there for an MXFP4 weight.
+
+Radman: carry
+---
+ arch/common/rad_linear.h | 4 +++-
+ 1 file changed, 3 insertions(+), 1 deletion(-)
+
+diff --git a/arch/common/rad_linear.h b/arch/common/rad_linear.h
+index a61ad0a6..7037d78a 100644
+--- a/arch/common/rad_linear.h
++++ b/arch/common/rad_linear.h
+@@ -1905,9 +1905,11 @@ inline void LinearQ::step(RadCtx* c, const ActQ& a, rad_buf y, int64_t T, int64_
+                     brow_slice(y, yr, rows, N), RAD_NONE, RAD_NONE);
+         return;
+     }
++    /* MXFP4 reads its exponent plane again as the trailing `b_ref` (docs/OPS.md gemm_nt_q). */
+     RAD_ISSUE_N(c, op, rows, brow_slice(a.q, r0, rows, K),
+                 brow_slice(a.s, r0, rows, K / RAD_SCALE_GROUP),
+-                RAD_W(w), RAD_W(ws), brow_slice(y, yr, rows, N), RAD_NONE, RAD_NONE);
++                RAD_W(w), RAD_W(ws), brow_slice(y, yr, rows, N), RAD_NONE,
++                mx ? RAD_W(wref) : RAD_NONE);
+ }
+ 
+ /* ================================================== an fp8 weight with no op of its own
+-- 
+2.53.0
+

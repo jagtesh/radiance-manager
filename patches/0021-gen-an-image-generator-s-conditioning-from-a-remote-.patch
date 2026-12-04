@@ -1,0 +1,536 @@
+From 06df7be9ee12a89998e90c4ee452a916fc44dce4 Mon Sep 17 00:00:00 2001
+From: Jagtesh Chadha <radman@localhost>
+Date: Fri, 4 Dec 2026 02:10:34 +0000
+Subject: [PATCH 21/22] gen: an image generator's conditioning from a remote
+ text encoder (--image-encoder-url)
+
+A container may hold the generator without its conditioning network (Krea 2, MOSS-Image and
+Qwen-Image served with the encoder on another machine). With image-encoder-url (a per-model YAML
+key) the server POSTs each prompt there in the auxiliary tensor protocol (core/gen/remote.h) and
+the reply's positive.cond [1, rows, width] rides in the request as bf16 rows (Branch::ext), one
+placeholder token a row. The image driver writes them into the plugin buffer named ext_cond ahead
+of the branch's COND pass, through a new IPassDriver::uploads() list that the generator loop
+copies to every rank (the twin of readbacks()). A plugin opts in by declaring ext_cond; startup
+refuses the key for a plugin that does not, and a plugin that does without the key. No ABI
+change. Edits with a remote encoder are refused for now.
+
+Radman: candidate
+---
+ core/config.cpp        |  11 ++++
+ core/engine.cpp        |  10 ++++
+ core/engine_gen.cpp    |  14 +++++
+ core/gen/driver.cpp    |  21 +++++++
+ core/gen/driver.h      |   7 +++
+ core/gen/gen.h         |   5 ++
+ core/gen/pass.h        |  13 +++++
+ core/gen/remote.cpp    | 129 +++++++++++++++++++++++++++++++++++++++++
+ core/gen/remote.h      |  34 +++++++++++
+ core/rad_core.h        |   3 +
+ core/server/iface.h    |   2 +
+ core/server/images.cpp |  36 +++++++++++-
+ tests/config_test.cpp  |   1 +
+ 13 files changed, 284 insertions(+), 2 deletions(-)
+ create mode 100644 core/gen/remote.cpp
+ create mode 100644 core/gen/remote.h
+
+diff --git a/core/config.cpp b/core/config.cpp
+index 829b100a..432f132a 100644
+--- a/core/config.cpp
++++ b/core/config.cpp
+@@ -382,6 +382,8 @@ static const Flag g_flags[] = {
+       "                              arena with them, are sized for it; larger requests are refused" },
+     { "--image-gen-max-refs", "N",      "the reference pictures an image generator takes a request. Default: the\n"
+       "                              model's; its conditioning buffers are sized for them" },
++    { "--image-encoder-url",  "URL",    "an image generator whose container holds no text encoder: http://HOST:PORT/PATH\n"
++      "                              of the remote encoder its prompts are sent to (core/gen/remote.h)" },
+     { "--generation-config",  "PATH",   "a generation_config.json whose sampler settings become the default\n"
+     "                                    for requests that send none. Without it a <model>.generation.json\n"
+     "                                    beside the container is used, then the container's own\n"
+@@ -1282,6 +1284,14 @@ int config_parse(int argc, char** argv, Config* c) {
+             if (!(v = need(i)) || !parse_int(a.c_str(), v, 256, INT64_MAX, &c->image_gen_max_pixels))
+                 return RAD_E_INVAL;
+         }
++        else if (S("--image-encoder-url")) {
++            if (!(v = need(i))) return RAD_E_INVAL;
++            if (std::strncmp(v, "http://", 7) != 0) {
++                RAD_ERR("--image-encoder-url takes http://HOST:PORT/PATH, got '%s'", v);
++                return RAD_E_INVAL;
++            }
++            c->image_encoder_url = v;
++        }
+         else if (S("--image-gen-max-refs")) {
+             if (!(v = need(i)) || !parse_int(a.c_str(), v, 1, INT64_MAX, &c->image_gen_max_refs))
+                 return RAD_E_INVAL;
+@@ -1994,6 +2004,7 @@ const ShowRow kShow[] = {
+     { "--mm-max-patches",     [](const Config& c) { return c.mm_max_patches < 0 ? std::string("auto") : num(c.mm_max_patches); } },
+     { "--image-gen-max-pixels", [](const Config& c) { return c.image_gen_max_pixels > 0 ? num(c.image_gen_max_pixels) : std::string("the model's"); } },
+     { "--image-gen-max-refs", [](const Config& c) { return c.image_gen_max_refs > 0 ? num(c.image_gen_max_refs) : std::string("the model's"); } },
++    { "--image-encoder-url",  [](const Config& c) { return or_none(c.image_encoder_url, "none (the container's own encoder)"); } },
+     { "--generation-config",  [](const Config& c) { return or_none(c.generation_config, "none"); } },
+     { "--override-chat-template", [](const Config& c) { return or_none(c.override_chat_template, "none (the container's)"); } },
+     { "--temp",               [](const Config& c) { return c.sample_temp < 0 ? std::string("unset") : fnum(c.sample_temp); } },
+diff --git a/core/engine.cpp b/core/engine.cpp
+index 63477bdf..2395ebad 100644
+--- a/core/engine.cpp
++++ b/core/engine.cpp
+@@ -4516,6 +4516,16 @@ int Engine::run_server() {
+         in.default_steps = gd.default_steps;
+         in.max_lanes = gd.max_lanes;
+         in.max_cond_tokens = img_gen_->max_cond_tokens();
++        /* A plugin reading its conditioning from outside (`ext_cond`) needs the remote encoder,
++         * and only such a plugin takes one. */
++        if (img_gen_->takes_external() != !cfg_.image_encoder_url.empty()) {
++            RAD_ERR("images: '%s' %s", in.name.c_str(),
++                    img_gen_->takes_external()
++                        ? "reads its conditioning from a remote text encoder; set image-encoder-url"
++                        : "encodes its own prompts; image-encoder-url does not apply");
++            return RAD_E_INVAL;
++        }
++        in.encoder_url = cfg_.image_encoder_url;
+         in.fixed_schedule = !pg.gen_str.sigmas.empty();
+         in.fixed_steps = (int64_t)pg.gen_str.sigmas.size();
+         in.default_cfg = gd.default_cfg;
+diff --git a/core/engine_gen.cpp b/core/engine_gen.cpp
+index fc0adf54..5e5ef166 100644
+--- a/core/engine_gen.cpp
++++ b/core/engine_gen.cpp
+@@ -75,6 +75,20 @@ int Engine::gen_loop() {
+         /* A hybrid model's recurrent state: the slots a newly admitted request was granted. */
+         clear_fresh_states();
+         if (const int ps = prepare_release(b); ps < 0) return stop(ps);
++        /* What the pass reads from the host in plugin buffers (an external conditioning), on each
++         * rank's stream ahead of the pass. */
++        for (const gen::IPassDriver::Upload& u : gen_->uploads()) {
++            for (auto& rk : ranks_) {
++                void* dst = rk->ctx.buf_ptr(u.buf);
++                if (!dst) {
++                    RAD_ERR("the generator's input buffer '%s' was declared but never planned",
++                            rk->program.buffers[u.buf].name.c_str());
++                    return stop(RAD_E_STATE);
++                }
++                if (const int us = rad_memcpy_async(dst, u.host, u.bytes, rk->ctx.stream()); us < 0)
++                    return stop(us);
++            }
++        }
+         for (auto& rk : ranks_) rk->ctx.set_gen_lora_slot(gen_->lora_slot());
+         issue_what_.store(kIssueModel, std::memory_order_release);
+         step_batch_.store(b, std::memory_order_release);
+diff --git a/core/gen/driver.cpp b/core/gen/driver.cpp
+index 6aaf5924..2ba56e10 100644
+--- a/core/gen/driver.cpp
++++ b/core/gen/driver.cpp
+@@ -156,6 +156,14 @@ int Driver::init(const Program& prog, IKVManager* kv, const std::vector<RankIO>&
+         kv_group_   = 1;
+         block_size_ = prog.kv_groups[1].block_size;
+     }
++    /* A plugin whose conditioning is made outside the engine names the buffer it reads it from. */
++    ext_buf_ = RAD_NULL_HANDLE;
++    ext_bytes_ = 0;
++    for (size_t i = 1; i < prog.buffers.size(); ++i)
++        if (prog.buffers[i].name == "ext_cond" && prog.buffers[i].decl.dtype == RAD_BF16) {
++            ext_buf_ = (rad_buf)i;
++            ext_bytes_ = prog.buffers[i].bytes;
++        }
+     const Sizes z = sizes_of(prog, block_size_);
+     max_tok_   = z.T;
+     max_seqs_  = z.S;
+@@ -256,6 +264,15 @@ int Driver::submit(std::unique_ptr<Request> r, std::string* why) {
+         return no("the outfill reference does not fit its destination");
+     for (const Branch* b : { &r->pos, &r->neg }) {
+         if (b == &r->neg && !r->has_neg) continue;
++        if (!b->ext.empty() && (!takes_external() || b->tokens.empty() ||
++                                (int64_t)b->ext.size() * 2 > ext_bytes_ ||
++                                b->ext.size() % b->tokens.size()))
++            return no(takes_external()
++                          ? "the external conditioning is " + std::to_string(b->ext.size() * 2) +
++                                " bytes; this model's buffer holds " + std::to_string(ext_bytes_)
++                          : std::string("this model encodes its own prompts"));
++        if (b->ext.empty() && takes_external())
++            return no("this model's conditioning comes from a remote encoder (image-encoder-url)");
+         if (d.aux_tokens && (b->aux.empty() || (int64_t)b->aux.size() > d.aux_max_tokens))
+             return no("the prompt is " + std::to_string(b->aux.size()) + " tokens to the "
+                       "model's second tokenizer, which reads 1.." +
+@@ -595,6 +612,7 @@ const RadBatch* Driver::next(int step) {
+     pass_ = Pass{};
+     dec_bytes_ = 0;
+     rb_.clear();
++    up_.clear();
+     if (closed_) return nullptr;
+     /* Retire finished, failed and cancelled jobs, returning their KV and lanes before admitting.
+      * Safe because next() runs between passes, with nothing in flight. */
+@@ -859,6 +877,8 @@ const RadBatch* Driver::build_cond(Job& j, int branch, int step) {
+         }
+     }
+     pass_.kind = RAD_GEN_PASS_COND;
++    if (!br.ext.empty())
++        up_.push_back({ ext_buf_, (int64_t)br.ext.size() * 2, br.ext.data() });
+     pass_.job = j.id;
+     pass_.lora_slot = j.req->lora_slot;
+     pass_.branch = branch;
+@@ -1194,6 +1214,7 @@ int Driver::done() {
+     pass_ = Pass{};
+     dec_bytes_ = 0;
+     rb_.clear();
++    up_.clear();
+     return RAD_OK;
+ }
+ 
+diff --git a/core/gen/driver.h b/core/gen/driver.h
+index c78deea8..84b00c8b 100644
+--- a/core/gen/driver.h
++++ b/core/gen/driver.h
+@@ -63,6 +63,10 @@ public:
+     int32_t lora_slot() const override { return pass_.lora_slot; }
+     /* A decode pass's pixels: `image_out` into the pinned image buffer. */
+     const std::vector<Readback>& readbacks() const override { return rb_; }
++    /* A COND pass's external conditioning (Branch::ext) into the plugin's `ext_cond`. */
++    const std::vector<Upload>& uploads() const override { return up_; }
++    /* The plugin declares `ext_cond`: its conditioning comes from outside (--image-encoder-url). */
++    bool takes_external() const { return ext_buf_ != RAD_NULL_HANDLE; }
+     int  done() override;
+     bool busy() const;
+ 
+@@ -171,6 +175,9 @@ private:
+     int64_t               img_bytes_ = 0;
+     int64_t               dec_bytes_ = 0;
+     std::vector<Readback> rb_;
++    std::vector<Upload>   up_;
++    rad_buf               ext_buf_ = RAD_NULL_HANDLE;
++    int64_t               ext_bytes_ = 0;
+ 
+     std::vector<RadBatch>        out_;     /* one per rank */
+     std::vector<RadGenBatch>     gout_;
+diff --git a/core/gen/gen.h b/core/gen/gen.h
+index d2a1e8d1..6b666702 100644
+--- a/core/gen/gen.h
++++ b/core/gen/gen.h
+@@ -51,6 +51,11 @@ struct Branch {
+     /* The user's prompt through the model's second tokenizer (RadGeneratorDecl::aux_tokens);
+      * empty otherwise. */
+     std::vector<int32_t>             aux;
++    /* The conditioning made outside the engine (--image-encoder-url, core/gen/remote.h): bf16
++     * rows the core writes into the plugin's `ext_cond` buffer before this branch's COND pass, in
++     * the layout that plugin reads. `tokens` then holds one placeholder a conditioning row, so the
++     * layout's rows are the remote rows; empty for a prompt the plugin encodes itself. */
++    std::vector<uint16_t>            ext;
+ };
+ 
+ /* One finished image, or a preview of one. */
+diff --git a/core/gen/pass.h b/core/gen/pass.h
+index a5c54bc5..05494a1c 100644
+--- a/core/gen/pass.h
++++ b/core/gen/pass.h
+@@ -23,6 +23,14 @@ struct IPassDriver {
+         void*   host  = nullptr;
+     };
+ 
++    /* A device buffer the staged pass reads from the host: `bytes` of `host` copied to the start
++     * of `buf` on every rank, ahead of the pass on its stream. `host` stays valid until done(). */
++    struct Upload {
++        rad_buf     buf   = RAD_NULL_HANDLE;
++        int64_t     bytes = 0;
++        const void* host  = nullptr;
++    };
++
+     virtual ~IPassDriver() = default;
+ 
+     /* The next pass, staged on every rank's stream, or null when there is nothing to run.
+@@ -33,6 +41,11 @@ struct IPassDriver {
+     virtual int32_t lora_slot() const { return -1; }
+     /* What the staged pass's results are, valid until done(). */
+     virtual const std::vector<Readback>& readbacks() const = 0;
++    /* What the staged pass needs written into plugin buffers first; none by default. */
++    virtual const std::vector<Upload>& uploads() const {
++        static const std::vector<Upload> none;
++        return none;
++    }
+     /* The pass has run on every rank, its streams are drained and the readbacks have landed. */
+     virtual int  done() = 0;
+     /* Fail every request queued or in flight, and refuse new ones. */
+diff --git a/core/gen/remote.cpp b/core/gen/remote.cpp
+new file mode 100644
+index 00000000..a68aa541
+--- /dev/null
++++ b/core/gen/remote.cpp
+@@ -0,0 +1,129 @@
++/* remote.cpp -- the remote text encoder's client (remote.h). */
++#include "remote.h"
++
++#include "rad_core.h"
++#include "rad_plugin.h"
++#include "util/json.h"
++#include "cpp-httplib/httplib.h"
++
++#include <chrono>
++#include <cmath>
++#include <cstring>
++
++namespace rad {
++namespace gen {
++
++namespace {
++
++void put64(std::string& b, uint64_t n) {
++    for (int i = 0; i < 8; ++i) b.push_back((char)(uint8_t)(n >> (8 * i)));
++}
++
++uint64_t get64(const std::string& b, size_t at) {
++    uint64_t n = 0;
++    for (int i = 0; i < 8; ++i) n |= (uint64_t)(uint8_t)b[at + i] << (8 * i);
++    return n;
++}
++
++int fail(std::string* why, int status, const std::string& w) {
++    if (why) *why = "image encoder: " + w;
++    return status;
++}
++
++}  /* namespace */
++
++int remote_condition(const std::string& url, const std::string& prompt, int64_t max_rows,
++                     RemoteRows* out, std::string* why) {
++    /* http://HOST:PORT/PATH: the origin for the client, the path for the POST. */
++    const size_t slash = url.rfind("http://", 0) == 0 ? url.find('/', 7) : std::string::npos;
++    if (slash == std::string::npos) return fail(why, RAD_E_INVAL, "'" + url + "' is not http://HOST:PORT/PATH");
++    httplib::Client cli(url.substr(0, slash));
++    cli.set_connection_timeout(std::chrono::seconds(10));
++    cli.set_read_timeout(std::chrono::seconds(300));
++    cli.set_write_timeout(std::chrono::seconds(60));
++
++    Json meta = Json::object();
++    meta["prompt"] = prompt;
++    meta["negative_prompt"] = "";
++    meta["images"] = Json::array();
++    meta["keep_vision"] = true;
++    meta["encode_negative"] = false;
++    const std::string m = meta.dump();
++    std::string body;
++    put64(body, m.size());
++    body += m;
++    put64(body, 8);
++    body += "{}      ";   /* no tensors; the header is padded to 8 bytes */
++
++    auto res = cli.Post(url.substr(slash), body, "application/octet-stream");
++    if (!res) return fail(why, RAD_E_IO, url + " did not answer (" + httplib::to_string(res.error()) + ")");
++    const std::string& b = res->body;
++    if (res->status != 200)
++        return fail(why, RAD_E_IO, url + " answered HTTP " + std::to_string(res->status) + ": " +
++                                       b.substr(0, 300));
++
++    /* The reply: metadata, the tensor header, then the data the header's offsets index. */
++    if (b.size() < 16) return fail(why, RAD_E_INVAL, "a reply shorter than its framing");
++    const uint64_t mn = get64(b, 0);
++    if (mn > b.size() - 16) return fail(why, RAD_E_INVAL, "the reply's metadata overruns it");
++    const uint64_t hn = get64(b, 8 + mn);
++    if (hn > b.size() - 16 - mn) return fail(why, RAD_E_INVAL, "the reply's tensor header overruns it");
++    const size_t base = 16 + mn + hn;
++    Json hdr;
++    try {
++        hdr = Json::parse(std::string_view(b.data() + 16 + mn, hn));
++    } catch (const std::exception& e) {
++        return fail(why, RAD_E_INVAL, std::string("the reply's tensor header: ") + e.what());
++    }
++    if (!hdr.is_object() || !hdr.contains("positive.cond"))
++        return fail(why, RAD_E_INVAL, "the reply carries no positive.cond");
++    std::string dtype;
++    uint64_t rows = 0, width = 0, a = 0, z = 0;
++    try {
++        const Json& t = hdr["positive.cond"];
++        dtype = t["dtype"].get<std::string>();
++        const Json& sh = t["shape"];
++        const Json& off = t["data_offsets"];
++        if (!sh.is_array() || sh.size() != 3 || sh[0].get<uint64_t>() != 1 || !off.is_array() ||
++            off.size() != 2)
++            return fail(why, RAD_E_INVAL, "positive.cond is not [1, rows, width]");
++        rows = sh[1].get<uint64_t>();
++        width = sh[2].get<uint64_t>();
++        a = off[0].get<uint64_t>();
++        z = off[1].get<uint64_t>();
++    } catch (const std::exception& e) {
++        return fail(why, RAD_E_INVAL, std::string("positive.cond: ") + e.what());
++    }
++    const size_t el = dtype == "F32" ? 4 : dtype == "BF16" || dtype == "F16" ? 2 : 0;
++    if (!el) return fail(why, RAD_E_INVAL, "positive.cond is " + dtype + ", not F32, BF16 or F16");
++    if (rows < 1 || width < 1 || width > (1u << 20) || rows > (uint64_t)INT32_MAX / width ||
++        z < a || z - a != rows * width * el || z > b.size() - base)
++        return fail(why, RAD_E_INVAL, "positive.cond's shape and bytes disagree");
++    if (max_rows > 0 && (int64_t)rows > max_rows)
++        return fail(why, RAD_E_INVAL, "the prompt encodes to " + std::to_string(rows) +
++                                          " rows; this model conditions on at most " +
++                                          std::to_string(max_rows));
++
++    out->rows = (int64_t)rows;
++    out->width = (int64_t)width;
++    out->bf16.resize(rows * width);
++    const char* src = b.data() + base + a;
++    for (size_t i = 0; i < rows * width; ++i) {
++        float v;
++        if (el == 4) {
++            std::memcpy(&v, src + 4 * i, 4);
++        } else {
++            uint16_t h;
++            std::memcpy(&h, src + 2 * i, 2);
++            v = dtype == "BF16" ? rad_bf16_to_f32(h) : rad_f16_to_f32(h);
++        }
++        const uint16_t o = rad_f32_to_bf16(v);
++        if (!std::isfinite(rad_bf16_to_f32(o)))
++            return fail(why, RAD_E_INVAL, "positive.cond holds a value bf16 cannot carry");
++        out->bf16[i] = o;
++    }
++    return RAD_OK;
++}
++
++}  /* namespace gen */
++}  /* namespace rad */
+diff --git a/core/gen/remote.h b/core/gen/remote.h
+new file mode 100644
+index 00000000..6c0095d4
+--- /dev/null
++++ b/core/gen/remote.h
+@@ -0,0 +1,34 @@
++/* remote.h -- an image generator's conditioning made by a remote text encoder.
++ *
++ * A container may carry the generator without its conditioning network (radium's Mac-side
++ * encoders: Krea 2's Qwen3-VL taps, MOSS-Image's and Qwen-Image's language models). With
++ * --image-encoder-url the server sends each prompt there and the rows that come back ride in the
++ * request (Branch::ext) to the plugin's `ext_cond` buffer, written before the branch's COND pass;
++ * the plugin then skips its own encoder (it says so by declaring that buffer).
++ *
++ * The wire is the auxiliary tensor protocol those encoders speak: a little-endian u64 length and
++ * a JSON metadata object, a u64 length and a safetensors-style header (dtype, shape,
++ * data_offsets), then the tensors' bytes. A request carries metadata only; the reply carries
++ * `positive.cond` [1, rows, width], F32, BF16 or F16, which becomes bf16 rows here.
++ */
++#pragma once
++#include <cstdint>
++#include <string>
++#include <vector>
++
++namespace rad {
++namespace gen {
++
++struct RemoteRows {
++    int64_t               rows = 0, width = 0;
++    std::vector<uint16_t> bf16;    /* [rows, width] */
++};
++
++/* POST `prompt` to `url` (http://HOST:PORT/PATH) and read its conditioning. RAD_E_IO with `why`
++ * when the encoder cannot be reached or refuses, RAD_E_INVAL when its reply is malformed, longer
++ * than `max_rows`, or holds a value bf16 cannot (not finite). */
++int remote_condition(const std::string& url, const std::string& prompt, int64_t max_rows,
++                     RemoteRows* out, std::string* why);
++
++}  /* namespace gen */
++}  /* namespace rad */
+diff --git a/core/rad_core.h b/core/rad_core.h
+index 1e0882da..21b8e202 100644
+--- a/core/rad_core.h
++++ b/core/rad_core.h
+@@ -1330,6 +1330,9 @@ struct Config {
+      * shrinks the buffers the generator sizes for it, the activation arena with them. */
+     int64_t image_gen_max_pixels = 0;
+     int64_t image_gen_max_refs = 0;
++    /* --image-encoder-url: an image generator's conditioning from a remote text encoder (POST,
++     * core/gen/remote.h) in place of a conditioning network on the card. Empty: none. */
++    std::string image_encoder_url;
+     /* The audio encoder's pass in frames, resolved at bring-up from the plugin's probe when the
+      * container carries an audio encoder; --mm-max-patches 0 (text only) turns it off too. */
+     int64_t mm_audio_frames = -1;
+diff --git a/core/server/iface.h b/core/server/iface.h
+index 04a9df2e..076e44d1 100644
+--- a/core/server/iface.h
++++ b/core/server/iface.h
+@@ -772,6 +772,8 @@ struct ImageGenInfo {
+     int32_t  chunk_tokens = 0, chunk_bos = 0, chunk_eos = 0, chunk_pad = 0;
+     /* The conditioning options a request may ask for (RadGeneratorDecl::cond_opts, RAD_GEN_COND_*). */
+     uint32_t cond_opts = 0;
++    /* --image-encoder-url: prompts are encoded there (core/gen/remote.h), not tokenised here. */
++    std::string encoder_url;
+ };
+ 
+ class IImageGen {
+diff --git a/core/server/images.cpp b/core/server/images.cpp
+index def3354f..6124fef0 100644
+--- a/core/server/images.cpp
++++ b/core/server/images.cpp
+@@ -25,6 +25,7 @@
+ #include "oai.h"
+ 
+ #include "gen/gen.h"
++#include "gen/remote.h"
+ #include "mm/imaging.h"
+ #include "mm/media.h"
+ #include "mm/processor.h"
+@@ -38,6 +39,7 @@
+ #include <cmath>
+ #include <cstring>
+ #include <ctime>
++#include <functional>
+ #include <random>
+ 
+ namespace rad {
+@@ -819,10 +821,33 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
+         }
+         return RAD_OK;
+     };
++    /* A remote encoder's conditioning (core/gen/remote.h): its rows ride in the branch, one
++     * placeholder token a row, for the plugin's `ext_cond`. */
++    auto remote = [&](const std::string& prompt, const char* field, gen::Branch* out,
++                      ApiError* err) -> int {
++        gen::RemoteRows rows;
++        std::string why;
++        const int s = gen::remote_condition(info.encoder_url, prompt, info.max_cond_tokens, &rows,
++                                            &why);
++        if (s < 0) {
++            *err = s == RAD_E_IO ? err_overloaded(why) : err_bad(field, why);
++            return s;
++        }
++        out->ext = std::move(rows.bf16);
++        out->tokens.assign((size_t)rows.rows, 0);
++        out->n_drop = 0;
++        return RAD_OK;
++    };
++    if (!info.encoder_url.empty() && (edit || !items.empty()))
++        return error_response(err_unsupported("image", "edits are not served with a remote "
++                                                       "encoder (image-encoder-url)"), req.peer);
+     {
+         ApiError err;
+-        if (render(r.prompt, "prompt", &g->pos, &err) < 0) return error_response(err, req.peer);
+-        if (r.has_neg && render(r.negative, "negative_prompt", &g->neg, &err) < 0)
++        auto encode = info.encoder_url.empty() ? std::function<int(const std::string&, const char*,
++                                                                   gen::Branch*, ApiError*)>(render)
++                                               : remote;
++        if (encode(r.prompt, "prompt", &g->pos, &err) < 0) return error_response(err, req.peer);
++        if (r.has_neg && encode(r.negative, "negative_prompt", &g->neg, &err) < 0)
+             return error_response(err, req.peer);
+     }
+ 
+@@ -973,6 +998,13 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
+             e.message = ticket->why().empty() ? "the image generator failed" : ticket->why();
+             return error_response(e, req.peer);
+         }
++        if (ticket->t_submit_ns > 0 && ticket->t_cond_ns >= ticket->t_submit_ns &&
++            ticket->t_denoised_ns >= ticket->t_cond_ns && ticket->t_done_ns >= ticket->t_denoised_ns)
++            RAD_INFO("images: done %dx%d, %d steps: queue and conditioning %.1f ms, denoise %.1f ms, "
++                     "decode %.1f ms", r.w, r.h, ticket->steps,
++                     (ticket->t_cond_ns - ticket->t_submit_ns) / 1e6,
++                     (ticket->t_denoised_ns - ticket->t_cond_ns) / 1e6,
++                     (ticket->t_done_ns - ticket->t_denoised_ns) / 1e6);
+         std::sort(done.begin(), done.end(),
+                   [](const gen::Image& a, const gen::Image& b) { return a.index < b.index; });
+         json out;
+diff --git a/tests/config_test.cpp b/tests/config_test.cpp
+index 35234880..3922651a 100644
+--- a/tests/config_test.cpp
++++ b/tests/config_test.cpp
+@@ -737,6 +737,7 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
+         { "--calib-layers", { "0:32", "--calib-corpus", "/c.jsonl", "--calib-dir", "/d" } },
+         { "--image-gen-max-pixels", { "1048576" } },
+         { "--image-gen-max-refs", { "2" } },
++        { "--image-encoder-url", { "http://127.0.0.1:8201/encode" } },
+         { "--lora", { "a=/adapters/a" } },
+         { "--lora-dir", { "/" } },
+         { "--max-loras", { "2", "--lora-target-modules", "q_proj" } },
+-- 
+2.53.0
+
