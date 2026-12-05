@@ -1,8 +1,8 @@
-From 06df7be9ee12a89998e90c4ee452a916fc44dce4 Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Jagtesh Chadha <radman@localhost>
 Date: Fri, 4 Dec 2026 02:10:34 +0000
-Subject: [PATCH 21/22] gen: an image generator's conditioning from a remote
- text encoder (--image-encoder-url)
+Subject: [PATCH] gen: an image generator's conditioning from a remote text
+ encoder (--image-encoder-url)
 
 A container may hold the generator without its conditioning network (Krea 2, MOSS-Image and
 Qwen-Image served with the encoder on another machine). With image-encoder-url (a per-model YAML
@@ -16,11 +16,11 @@ change. Edits with a remote encoder are refused for now.
 
 Radman: candidate
 ---
- core/config.cpp        |  11 ++++
+ core/config.cpp        |  12 ++++
  core/engine.cpp        |  10 ++++
  core/engine_gen.cpp    |  14 +++++
- core/gen/driver.cpp    |  21 +++++++
- core/gen/driver.h      |   7 +++
+ core/gen/driver.cpp    |  19 ++++++
+ core/gen/driver.h      |   9 ++-
  core/gen/gen.h         |   5 ++
  core/gen/pass.h        |  13 +++++
  core/gen/remote.cpp    | 129 +++++++++++++++++++++++++++++++++++++++++
@@ -29,51 +29,38 @@ Radman: candidate
  core/server/iface.h    |   2 +
  core/server/images.cpp |  36 +++++++++++-
  tests/config_test.cpp  |   1 +
- 13 files changed, 284 insertions(+), 2 deletions(-)
+ 13 files changed, 284 insertions(+), 3 deletions(-)
  create mode 100644 core/gen/remote.cpp
  create mode 100644 core/gen/remote.h
 
 diff --git a/core/config.cpp b/core/config.cpp
-index 829b100a..432f132a 100644
+index a0f367b8..9c34f010 100644
 --- a/core/config.cpp
 +++ b/core/config.cpp
-@@ -382,6 +382,8 @@ static const Flag g_flags[] = {
-       "                              arena with them, are sized for it; larger requests are refused" },
-     { "--image-gen-max-refs", "N",      "the reference pictures an image generator takes a request. Default: the\n"
-       "                              model's; its conditioning buffers are sized for them" },
-+    { "--image-encoder-url",  "URL",    "an image generator whose container holds no text encoder: http://HOST:PORT/PATH\n"
-+      "                              of the remote encoder its prompts are sent to (core/gen/remote.h)" },
-     { "--generation-config",  "PATH",   "a generation_config.json whose sampler settings become the default\n"
-     "                                    for requests that send none. Without it a <model>.generation.json\n"
-     "                                    beside the container is used, then the container's own\n"
-@@ -1282,6 +1284,14 @@ int config_parse(int argc, char** argv, Config* c) {
-             if (!(v = need(i)) || !parse_int(a.c_str(), v, 256, INT64_MAX, &c->image_gen_max_pixels))
-                 return RAD_E_INVAL;
-         }
-+        else if (S("--image-encoder-url")) {
-+            if (!(v = need(i))) return RAD_E_INVAL;
-+            if (std::strncmp(v, "http://", 7) != 0) {
-+                RAD_ERR("--image-encoder-url takes http://HOST:PORT/PATH, got '%s'", v);
-+                return RAD_E_INVAL;
-+            }
-+            c->image_encoder_url = v;
-+        }
-         else if (S("--image-gen-max-refs")) {
-             if (!(v = need(i)) || !parse_int(a.c_str(), v, 1, INT64_MAX, &c->image_gen_max_refs))
-                 return RAD_E_INVAL;
-@@ -1994,6 +2004,7 @@ const ShowRow kShow[] = {
-     { "--mm-max-patches",     [](const Config& c) { return c.mm_max_patches < 0 ? std::string("auto") : num(c.mm_max_patches); } },
-     { "--image-gen-max-pixels", [](const Config& c) { return c.image_gen_max_pixels > 0 ? num(c.image_gen_max_pixels) : std::string("the model's"); } },
-     { "--image-gen-max-refs", [](const Config& c) { return c.image_gen_max_refs > 0 ? num(c.image_gen_max_refs) : std::string("the model's"); } },
-+    { "--image-encoder-url",  [](const Config& c) { return or_none(c.image_encoder_url, "none (the container's own encoder)"); } },
-     { "--generation-config",  [](const Config& c) { return or_none(c.generation_config, "none"); } },
-     { "--override-chat-template", [](const Config& c) { return or_none(c.override_chat_template, "none (the container's)"); } },
-     { "--temp",               [](const Config& c) { return c.sample_temp < 0 ? std::string("unset") : fnum(c.sample_temp); } },
+@@ -1192,6 +1192,18 @@ const std::vector<ConfigOpt>& config_opts() {
+                 "the reference pictures an image generator takes a request. Default: the\n"
+                 "                              model's; its conditioning buffers are sized for them",
+                 &Config::image_gen_max_refs, 1, INT64_MAX, "the model's"),
++        opt_custom("--image-encoder-url", "URL",
++                "an image generator whose container holds no text encoder: http://HOST:PORT/PATH\n"
++                "                              of the remote encoder its prompts are sent to (core/gen/remote.h)",
++                [](const char*, const char* v, Config* c, ParseCtx*) {
++                    if (std::strncmp(v, "http://", 7) != 0) {
++                        RAD_ERR("--image-encoder-url takes http://HOST:PORT/PATH, got '%s'", v);
++                        return false;
++                    }
++                    c->image_encoder_url = v;
++                    return true;
++                },
++                [](const Config& c) { return or_none(c.image_encoder_url, "none (the container's own encoder)"); }),
+         opt_str("--generation-config", "PATH",
+                 "a generation_config.json whose sampler settings become the default\n"
+                 "                                    for requests that send none. Without it a <model>.generation.json\n"
 diff --git a/core/engine.cpp b/core/engine.cpp
-index 63477bdf..2395ebad 100644
+index 44a30b32..a7cf3215 100644
 --- a/core/engine.cpp
 +++ b/core/engine.cpp
-@@ -4516,6 +4516,16 @@ int Engine::run_server() {
+@@ -4291,6 +4291,16 @@ int Engine::run_server() {
          in.default_steps = gd.default_steps;
          in.max_lanes = gd.max_lanes;
          in.max_cond_tokens = img_gen_->max_cond_tokens();
@@ -116,10 +103,10 @@ index fc0adf54..5e5ef166 100644
          issue_what_.store(kIssueModel, std::memory_order_release);
          step_batch_.store(b, std::memory_order_release);
 diff --git a/core/gen/driver.cpp b/core/gen/driver.cpp
-index 6aaf5924..2ba56e10 100644
+index 98938d4c..6e6e818d 100644
 --- a/core/gen/driver.cpp
 +++ b/core/gen/driver.cpp
-@@ -156,6 +156,14 @@ int Driver::init(const Program& prog, IKVManager* kv, const std::vector<RankIO>&
+@@ -147,6 +147,14 @@ int Driver::init(const Program& prog, IKVManager* kv, const std::vector<RankIO>&
          kv_group_   = 1;
          block_size_ = prog.kv_groups[1].block_size;
      }
@@ -134,7 +121,7 @@ index 6aaf5924..2ba56e10 100644
      const Sizes z = sizes_of(prog, block_size_);
      max_tok_   = z.T;
      max_seqs_  = z.S;
-@@ -256,6 +264,15 @@ int Driver::submit(std::unique_ptr<Request> r, std::string* why) {
+@@ -222,6 +230,15 @@ int Driver::submit(std::unique_ptr<Request> r, std::string* why) {
          return no("the outfill reference does not fit its destination");
      for (const Branch* b : { &r->pos, &r->neg }) {
          if (b == &r->neg && !r->has_neg) continue;
@@ -150,15 +137,7 @@ index 6aaf5924..2ba56e10 100644
          if (d.aux_tokens && (b->aux.empty() || (int64_t)b->aux.size() > d.aux_max_tokens))
              return no("the prompt is " + std::to_string(b->aux.size()) + " tokens to the "
                        "model's second tokenizer, which reads 1.." +
-@@ -595,6 +612,7 @@ const RadBatch* Driver::next(int step) {
-     pass_ = Pass{};
-     dec_bytes_ = 0;
-     rb_.clear();
-+    up_.clear();
-     if (closed_) return nullptr;
-     /* Retire finished, failed and cancelled jobs, returning their KV and lanes before admitting.
-      * Safe because next() runs between passes, with nothing in flight. */
-@@ -859,6 +877,8 @@ const RadBatch* Driver::build_cond(Job& j, int branch, int step) {
+@@ -745,6 +762,8 @@ const RadBatch* Driver::build_cond(Job& j, int branch, int step) {
          }
      }
      pass_.kind = RAD_GEN_PASS_COND;
@@ -167,44 +146,45 @@ index 6aaf5924..2ba56e10 100644
      pass_.job = j.id;
      pass_.lora_slot = j.req->lora_slot;
      pass_.branch = branch;
-@@ -1194,6 +1214,7 @@ int Driver::done() {
-     pass_ = Pass{};
-     dec_bytes_ = 0;
-     rb_.clear();
-+    up_.clear();
-     return RAD_OK;
- }
- 
 diff --git a/core/gen/driver.h b/core/gen/driver.h
-index c78deea8..84b00c8b 100644
+index f0c52a41..f672e328 100644
 --- a/core/gen/driver.h
 +++ b/core/gen/driver.h
-@@ -63,6 +63,10 @@ public:
+@@ -95,6 +95,10 @@ public:
+     const RadGeneratorDecl&    decl() const { return decl_; }
+     int64_t max_cond_tokens() const { return max_tok_; }
      int32_t lora_slot() const override { return pass_.lora_slot; }
-     /* A decode pass's pixels: `image_out` into the pinned image buffer. */
-     const std::vector<Readback>& readbacks() const override { return rb_; }
 +    /* A COND pass's external conditioning (Branch::ext) into the plugin's `ext_cond`. */
 +    const std::vector<Upload>& uploads() const override { return up_; }
 +    /* The plugin declares `ext_cond`: its conditioning comes from outside (--image-encoder-url). */
 +    bool takes_external() const { return ext_buf_ != RAD_NULL_HANDLE; }
-     int  done() override;
-     bool busy() const;
  
-@@ -171,6 +175,9 @@ private:
+ private:
+     using Cond = detail::ImageCond;
+@@ -128,7 +132,7 @@ private:
+            R_MODE_SIGMA = detail::I_MODE_SIGMA, R_N = detail::I_REG_N };
+ 
+     void fini_extra();
+-    void on_next_reset() { dec_bytes_ = 0; }
++    void on_next_reset() { dec_bytes_ = 0; up_.clear(); }
+     bool job_finished(const Job& j) const { return j.admitted && j.images_done >= j.req->n; }
+     int  admit_locked();
+     void release_kv_locked(Job& j);
+@@ -165,6 +169,9 @@ private:
+     void*                 img_host_ = nullptr;
      int64_t               img_bytes_ = 0;
      int64_t               dec_bytes_ = 0;
-     std::vector<Readback> rb_;
 +    std::vector<Upload>   up_;
 +    rad_buf               ext_buf_ = RAD_NULL_HANDLE;
 +    int64_t               ext_bytes_ = 0;
  
-     std::vector<RadBatch>        out_;     /* one per rank */
      std::vector<RadGenBatch>     gout_;
+     std::vector<RadKVGroupBatch> kout_;
 diff --git a/core/gen/gen.h b/core/gen/gen.h
-index d2a1e8d1..6b666702 100644
+index eaac09a0..84d310a5 100644
 --- a/core/gen/gen.h
 +++ b/core/gen/gen.h
-@@ -51,6 +51,11 @@ struct Branch {
+@@ -52,6 +52,11 @@ struct Branch {
      /* The user's prompt through the model's second tokenizer (RadGeneratorDecl::aux_tokens);
       * empty otherwise. */
      std::vector<int32_t>             aux;
@@ -437,10 +417,10 @@ index 1e0882da..21b8e202 100644
       * container carries an audio encoder; --mm-max-patches 0 (text only) turns it off too. */
      int64_t mm_audio_frames = -1;
 diff --git a/core/server/iface.h b/core/server/iface.h
-index 04a9df2e..076e44d1 100644
+index 8d2829e5..f346f015 100644
 --- a/core/server/iface.h
 +++ b/core/server/iface.h
-@@ -772,6 +772,8 @@ struct ImageGenInfo {
+@@ -657,6 +657,8 @@ struct ImageGenInfo {
      int32_t  chunk_tokens = 0, chunk_bos = 0, chunk_eos = 0, chunk_pad = 0;
      /* The conditioning options a request may ask for (RadGeneratorDecl::cond_opts, RAD_GEN_COND_*). */
      uint32_t cond_opts = 0;
@@ -450,10 +430,10 @@ index 04a9df2e..076e44d1 100644
  
  class IImageGen {
 diff --git a/core/server/images.cpp b/core/server/images.cpp
-index def3354f..6124fef0 100644
+index 5ebdfe39..844505f5 100644
 --- a/core/server/images.cpp
 +++ b/core/server/images.cpp
-@@ -25,6 +25,7 @@
+@@ -26,6 +26,7 @@
  #include "oai.h"
  
  #include "gen/gen.h"
@@ -461,7 +441,7 @@ index def3354f..6124fef0 100644
  #include "mm/imaging.h"
  #include "mm/media.h"
  #include "mm/processor.h"
-@@ -38,6 +39,7 @@
+@@ -39,6 +40,7 @@
  #include <cmath>
  #include <cstring>
  #include <ctime>
@@ -469,7 +449,7 @@ index def3354f..6124fef0 100644
  #include <random>
  
  namespace rad {
-@@ -819,10 +821,33 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
+@@ -778,10 +780,33 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
          }
          return RAD_OK;
      };
@@ -505,7 +485,7 @@ index def3354f..6124fef0 100644
              return error_response(err, req.peer);
      }
  
-@@ -973,6 +998,13 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
+@@ -931,6 +956,13 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
              e.message = ticket->why().empty() ? "the image generator failed" : ticket->why();
              return error_response(e, req.peer);
          }

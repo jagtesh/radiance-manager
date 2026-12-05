@@ -1,8 +1,8 @@
-From f71f9f368fd63c03d1a6f113f55e74f29da108b5 Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Jagtesh Chadha <27375+jagtesh@users.noreply.github.com>
 Date: Fri, 4 Dec 2026 00:40:13 +0000
-Subject: [PATCH 32/33] chat: strict tool grammars that hold calls to their
- parameter schemas
+Subject: [PATCH] chat: strict tool grammars that hold calls to their parameter
+ schemas
 
 --tool-strict-level off|function|parameter (YAML key tool-strict-level;
 default off). The call grammar built from a reply format holds a call to
@@ -30,72 +30,54 @@ formats; a non-JSON object dialect refuses strict schemas.
 
 Radman: candidate
 ---
- core/config.cpp            |  14 +++
- core/engine.cpp            |   1 +
- core/rad_core.h            |   5 +
- core/server/adapters.h     |   3 +
- core/server/admin.cpp      |   1 +
- core/server/iface.h        |   1 +
- core/server/oai.cpp        |  30 +++++
- core/server/oai.h          |   4 +
- core/server/server.cpp     |   1 +
- core/server/server.h       |   2 +
- core/text/chatfmt.cpp      | 102 ++++++++++++++--
- core/text/chatfmt.h        |   5 +
- core/text/tool_schema.cpp  | 193 +++++++++++++++++++++++++++++
- core/text/tool_schema.h    |  23 ++++
- tests/config_test.cpp      |  12 +-
- tests/server_test.cpp      |  56 +++++++++
- tests/tool_schema_test.cpp | 240 +++++++++++++++++++++++++++++++++++++
- 17 files changed, 683 insertions(+), 10 deletions(-)
+ core/config.cpp               |   8 ++
+ core/engine.cpp               |   1 +
+ core/rad_core.h               |   5 +
+ core/server/adapters.h        |   3 +
+ core/server/admin.cpp         |   1 +
+ core/server/iface.h           |   1 +
+ core/server/oai.cpp           |  28 ++++
+ core/server/oai.h             |   4 +
+ core/server/oai_anthropic.cpp |   1 +
+ core/server/oai_responses.cpp |   1 +
+ core/server/server.cpp        |   1 +
+ core/server/server.h          |   2 +
+ core/text/chatfmt.cpp         | 102 +++++++++++++--
+ core/text/chatfmt.h           |   5 +
+ core/text/tool_schema.cpp     | 193 +++++++++++++++++++++++++++
+ core/text/tool_schema.h       |  23 ++++
+ tests/config_test.cpp         |  12 +-
+ tests/server_test.cpp         |  56 ++++++++
+ tests/tool_schema_test.cpp    | 240 ++++++++++++++++++++++++++++++++++
+ 19 files changed, 677 insertions(+), 10 deletions(-)
  create mode 100644 core/text/tool_schema.cpp
  create mode 100644 core/text/tool_schema.h
  create mode 100644 tests/tool_schema_test.cpp
 
 diff --git a/core/config.cpp b/core/config.cpp
-index ffec814a..5b76bab8 100644
+index d59d7750..9edd5f04 100644
 --- a/core/config.cpp
 +++ b/core/config.cpp
-@@ -451,6 +451,11 @@ static const Flag g_flags[] = {
-     { "--reasoning-format",   "MODE",   "auto (default): a reasoning block comes back as reasoning_content.\n"
-     "                                    none: it stays inline in content" },
+@@ -1391,6 +1391,14 @@ const std::vector<ConfigOpt>& config_opts() {
+                 "                                    none: it stays inline in content",
+                 &Config::reasoning_format, { "auto", "none" }, "auto or none"),
  
-+    { "--tool-strict-level",  "LEVEL",  "off (default) | function | parameter -- tool-call grammars: off holds a\n"
-+    "                                    call to its format only; function also enforces the parameter schema\n"
-+    "                                    of a tool that sends \"strict\": true (every required argument, no\n"
-+    "                                    undeclared one, typed values; an unsupported schema keyword is a 400);\n"
-+    "                                    parameter enforces every tool's" },
-     { "--http-threads",       "N",      "HTTP workers kept while idle (default: one per core, at least 4)" },
-     { "--read-timeout",       "S",      "seconds a client may go silent while sending a request (default 30)" },
-     { "--write-timeout",      "S",      "seconds one write to a client may block (default 600)" },
-@@ -1437,6 +1442,14 @@ int config_parse(int argc, char** argv, Config* c) {
-             }
-             c->reasoning_format = v;
-         }
-+        else if (S("--tool-strict-level")) {
-+            if (!(v = need(i))) return RAD_E_INVAL;
-+            if (std::strcmp(v, "off") && std::strcmp(v, "function") && std::strcmp(v, "parameter")) {
-+                RAD_ERR("--tool-strict-level takes off, function or parameter, not '%s'", v);
-+                return RAD_E_INVAL;
-+            }
-+            c->tool_strict_level = v;
-+        }
-         else if (S("--http-threads") || S("--read-timeout") || S("--write-timeout") ||
-                  S("--keep-alive-timeout") || S("--retry-after")) {
-             if (!(v = need(i))) return RAD_E_INVAL;
-@@ -2068,6 +2081,7 @@ const ShowRow kShow[] = {
-     { "--max-stop-bytes",     [](const Config& c) { return num(c.max_stop_bytes); } },
-     { "--chat-template-kwargs", [](const Config& c) { return joined(c.chat_template_kwargs, "="); } },
-     { "--reasoning-format",   [](const Config& c) { return c.reasoning_format; } },
-+    { "--tool-strict-level",  [](const Config& c) { return c.tool_strict_level; } },
-     { "--http-threads",       [](const Config& c) {
-           return c.http_threads > 0 ? num(c.http_threads)
-                                     : std::string("auto (one a hardware thread, at least 4)"); } },
++        opt_str_enum("--tool-strict-level", "LEVEL",
++                "off (default) | function | parameter -- tool-call grammars: off holds a\n"
++                "                                    call to its format only; function also enforces the parameter schema\n"
++                "                                    of a tool that sends \"strict\": true (every required argument, no\n"
++                "                                    undeclared one, typed values; an unsupported schema keyword is a 400);\n"
++                "                                    parameter enforces every tool's",
++                &Config::tool_strict_level, { "off", "function", "parameter" },
++                "off, function or parameter"),
+         opt_int_z("--http-threads", "N", "HTTP workers kept while idle (default: one per core, at least 4)",
+                 &Config::http_threads, 4, INT32_MAX, "auto (one a hardware thread, at least 4)"),
+         opt_int_s("--read-timeout", "S", "seconds a client may go silent while sending a request (default 30)",
 diff --git a/core/engine.cpp b/core/engine.cpp
-index 6c389e97..7699cbed 100644
+index ef2f7dd9..7ed8f1af 100644
 --- a/core/engine.cpp
 +++ b/core/engine.cpp
-@@ -4041,6 +4041,7 @@ int Engine::run_server() {
+@@ -3816,6 +3816,7 @@ int Engine::run_server() {
      }
      o.model_path = cfg_.model;
      o.default_reasoning_effort = cfg_.reasoning_effort;
@@ -104,10 +86,10 @@ index 6c389e97..7699cbed 100644
      o.default_thinking_budget = cfg_.thinking_token_budget;
      o.thinking_wrapup = cfg_.thinking_wrapup;
 diff --git a/core/rad_core.h b/core/rad_core.h
-index f6acd570..93775c36 100644
+index 1c19fbac..f30e487a 100644
 --- a/core/rad_core.h
 +++ b/core/rad_core.h
-@@ -1347,6 +1347,11 @@ struct Config {
+@@ -1405,6 +1405,11 @@ struct Config {
      /* The chat endpoint's default `reasoning_effort`, empty for the template's own default.
       * Passed through verbatim: the legal set belongs to the template. */
      std::string reasoning_effort;
@@ -120,10 +102,10 @@ index f6acd570..93775c36 100644
       * sees it. */
      std::map<std::string, std::string> reasoning_effort_map;
 diff --git a/core/server/adapters.h b/core/server/adapters.h
-index cb54421c..817ba75f 100644
+index 3c23f1c6..1f5e1b4b 100644
 --- a/core/server/adapters.h
 +++ b/core/server/adapters.h
-@@ -722,6 +722,7 @@ public:
+@@ -672,6 +672,7 @@ public:
              field(opt.tool_choice);
              field(opt.tool_name);
              field(opt.reasoning_format);
@@ -131,7 +113,7 @@ index cb54421c..817ba75f 100644
              built_key += opt.parallel_tool_calls ? '\x01' : '\x00';
              std::lock_guard<std::mutex> lk(built_mu_);
              const auto it = built_.find(built_key);
-@@ -751,6 +752,8 @@ public:
+@@ -701,6 +702,8 @@ public:
              gq.extract_reasoning   = opt.reasoning_format != "none";
              gq.require_call        = calls && opt.tool_choice == "required";
              gq.only_tool           = opt.tool_name;
@@ -153,10 +135,10 @@ index 8e2e4b02..e2baacf6 100644
      caps["embedding"] = deps_.embed != nullptr && !rerank && opt_.decision_type != "laya";
      if (rerank) caps["rerank"] = true;
 diff --git a/core/server/iface.h b/core/server/iface.h
-index 04a9df2e..97d4ebc8 100644
+index 815925c7..6500840e 100644
 --- a/core/server/iface.h
 +++ b/core/server/iface.h
-@@ -437,6 +437,7 @@ struct ChatRenderOptions {
+@@ -322,6 +322,7 @@ struct ChatRenderOptions {
      bool        parallel_tool_calls = true;
      std::string tool_choice = "auto";        /* auto | none | required */
      std::string tool_name;                   /* a named tool_choice's function, or "" */
@@ -165,10 +147,10 @@ index 04a9df2e..97d4ebc8 100644
      std::string json_schema;                 /* a response_format schema, as JSON text, or "" */
      std::string reasoning_format = "auto";
 diff --git a/core/server/oai.cpp b/core/server/oai.cpp
-index b4371b71..949ebdc3 100644
+index 31f353ba..ca82006d 100644
 --- a/core/server/oai.cpp
 +++ b/core/server/oai.cpp
-@@ -2324,6 +2324,13 @@ int parse_chat_request(const std::string& body, const OaiDeps& d, const OaiLimit
+@@ -2238,6 +2238,13 @@ int parse_chat_request(const std::string& body, const OaiDeps& d, const OaiLimit
                                 "expected {\"type\":\"function\",\"function\":{\"name\":...}}");
                  return RAD_E_INVAL;
              }
@@ -182,7 +164,7 @@ index b4371b71..949ebdc3 100644
              tools.push_back(std::move(tool));
          }
          out->n_tools = (int)tools.size();
-@@ -2406,10 +2413,26 @@ int parse_chat_request(const std::string& body, const OaiDeps& d, const OaiLimit
+@@ -2320,10 +2327,26 @@ int parse_chat_request(const std::string& body, const OaiDeps& d, const OaiLimit
          }
      }
      out->tools_present = !tools.empty();
@@ -209,7 +191,7 @@ index b4371b71..949ebdc3 100644
      opt.tool_name = named;
      opt.parallel_tool_calls = parallel;
      const bool agp_named = b.contains("add_generation_prompt") && !b.at("add_generation_prompt").is_null();
-@@ -2508,6 +2531,11 @@ int parse_chat_request(const std::string& body, const OaiDeps& d, const OaiLimit
+@@ -2422,6 +2445,11 @@ int parse_chat_request(const std::string& body, const OaiDeps& d, const OaiLimit
          return RAD_E_INVAL;
      }
  
@@ -221,27 +203,11 @@ index b4371b71..949ebdc3 100644
      /* A requested constraint that came back without a grammar is refused, not served
       * unconstrained. */
      if (render.grammar.empty() && !(opt.grammar.empty() && opt.json_schema.empty())) {
-@@ -4358,6 +4386,7 @@ int anthropic_to_chat(const std::string& body, const OaiLimits& lim, std::string
-             json fn = { { "name", name },
-                         { "parameters", t.contains("input_schema") ? t.at("input_schema") : json::object() } };
-             if (t.contains("description")) fn["description"] = t.at("description");
-+            if (t.contains("strict")) fn["strict"] = t.at("strict");
-             tools.push_back(json{ { "type", "function" }, { "function", fn } });
-         }
-         o["tools"] = std::move(tools);
-@@ -4947,6 +4976,7 @@ int responses_to_chat(const std::string& body, const OaiLimits& lim, std::string
-             json fn = { { "name", flat },
-                         { "parameters", t.contains("parameters") ? t.at("parameters") : json::object() } };
-             if (t.contains("description")) fn["description"] = t.at("description");
-+            if (t.contains("strict")) fn["strict"] = t.at("strict");
-             tools.push_back(json{ { "type", "function" }, { "function", fn } });
-             if (!space.empty() && ns) (*ns)[flat] = { space, name };
-             return RAD_OK;
 diff --git a/core/server/oai.h b/core/server/oai.h
-index 428c59f3..7f0360ff 100644
+index 957da7c1..1c0965e2 100644
 --- a/core/server/oai.h
 +++ b/core/server/oai.h
-@@ -219,6 +219,10 @@ struct OaiLimits {
+@@ -220,6 +220,10 @@ struct OaiLimits {
       * finish_reason "length". Most OpenAI clients never send the field. Applied only when the
       * request says nothing, so a caller always wins. */
      std::string default_reasoning_effort;
@@ -252,8 +218,32 @@ index 428c59f3..7f0360ff 100644
  
      /* The words the chat template accepts as `reasoning_effort`, found at startup by rendering
       * each known word (Server::probe_reasoning_efforts). Empty when the template takes any word
+diff --git a/core/server/oai_anthropic.cpp b/core/server/oai_anthropic.cpp
+index 9e4fc7e5..4a902422 100644
+--- a/core/server/oai_anthropic.cpp
++++ b/core/server/oai_anthropic.cpp
+@@ -569,6 +569,7 @@ int anthropic_to_chat(const std::string& body, const OaiLimits& lim, std::string
+             json fn = { { "name", name },
+                         { "parameters", t.contains("input_schema") ? t.at("input_schema") : json::object() } };
+             if (t.contains("description")) fn["description"] = t.at("description");
++            if (t.contains("strict")) fn["strict"] = t.at("strict");
+             tools.push_back(json{ { "type", "function" }, { "function", fn } });
+         }
+         o["tools"] = std::move(tools);
+diff --git a/core/server/oai_responses.cpp b/core/server/oai_responses.cpp
+index 903c0839..a7d3abe7 100644
+--- a/core/server/oai_responses.cpp
++++ b/core/server/oai_responses.cpp
+@@ -292,6 +292,7 @@ int responses_to_chat(const std::string& body, const OaiLimits& lim, std::string
+             json fn = { { "name", flat },
+                         { "parameters", t.contains("parameters") ? t.at("parameters") : json::object() } };
+             if (t.contains("description")) fn["description"] = t.at("description");
++            if (t.contains("strict")) fn["strict"] = t.at("strict");
+             tools.push_back(json{ { "type", "function" }, { "function", fn } });
+             if (!space.empty() && ns) (*ns)[flat] = { space, name };
+             return RAD_OK;
 diff --git a/core/server/server.cpp b/core/server/server.cpp
-index 239305b2..c47bb8bc 100644
+index aa4d8af1..e919c181 100644
 --- a/core/server/server.cpp
 +++ b/core/server/server.cpp
 @@ -44,6 +44,7 @@ Server::Server(const Deps& d, const ServerOptions& o)
@@ -265,7 +255,7 @@ index 239305b2..c47bb8bc 100644
      lim_.thinking_wrapup = opt_.thinking_wrapup;
      lim_.thinking_wrapup_start = opt_.thinking_wrapup_start;
 diff --git a/core/server/server.h b/core/server/server.h
-index bdeace27..56c9dc8b 100644
+index 7b67e254..8f9ba22d 100644
 --- a/core/server/server.h
 +++ b/core/server/server.h
 @@ -165,6 +165,8 @@ struct ServerOptions {
@@ -719,7 +709,7 @@ index 00000000..5bc7b986
 +
 +}  /* namespace rad */
 diff --git a/tests/config_test.cpp b/tests/config_test.cpp
-index 65683cbd..2e2141bd 100644
+index 13abd662..86b07fca 100644
 --- a/tests/config_test.cpp
 +++ b/tests/config_test.cpp
 @@ -122,6 +122,16 @@ TEST(thinking_reminder_cadence_rejects_nonpositive_or_noninteger_cli_values) {
@@ -749,10 +739,10 @@ index 65683cbd..2e2141bd 100644
          { "--keep-alive-timeout", { "2" } }, { "--max-body-mib", { "64" } },
          { "--retry-after", { "2" } }, { "--image-min-pixels", { "1024" } },
 diff --git a/tests/server_test.cpp b/tests/server_test.cpp
-index 0774a2b7..519c0dd6 100644
+index b1c62202..026a9d69 100644
 --- a/tests/server_test.cpp
 +++ b/tests/server_test.cpp
-@@ -1423,6 +1423,62 @@ TEST(preserve_thinking_at_the_top_level_reaches_the_template) {
+@@ -1460,6 +1460,62 @@ TEST(preserve_thinking_at_the_top_level_reaches_the_template) {
  
  /* parallel_tool_calls reaches the template because it is the one tool-choice knob the generated
   * grammar honours: it narrows the repetition rule rather than being advice. */

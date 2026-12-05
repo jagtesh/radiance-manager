@@ -1,4 +1,4 @@
-From bc173481e69190bbdaf7843019ee69ad82f88691 Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Jagtesh Chadha <27375+jagtesh@users.noreply.github.com>
 Date: Fri, 4 Dec 2026 04:53:16 +0000
 Subject: [PATCH] gen: image to image (`strength`) through the repaint
@@ -25,14 +25,14 @@ Radman: candidate
  core/gen/driver.cpp    | 25 +++++++++--
  core/gen/driver.h      |  1 +
  core/gen/gen.h         |  6 +++
- core/server/images.cpp | 98 ++++++++++++++++++++++++++++++------------
- 4 files changed, 100 insertions(+), 30 deletions(-)
+ core/server/images.cpp | 99 ++++++++++++++++++++++++++++++------------
+ 4 files changed, 101 insertions(+), 30 deletions(-)
 
 diff --git a/core/gen/driver.cpp b/core/gen/driver.cpp
-index 7ad6df7f..d2606d29 100644
+index 6fadd7f3..27667b7a 100644
 --- a/core/gen/driver.cpp
 +++ b/core/gen/driver.cpp
-@@ -164,6 +164,10 @@ int Driver::init(const Program& prog, IKVManager* kv, const std::vector<RankIO>&
+@@ -155,6 +155,10 @@ int Driver::init(const Program& prog, IKVManager* kv, const std::vector<RankIO>&
              ext_buf_ = (rad_buf)i;
              ext_bytes_ = prog.buffers[i].bytes;
          }
@@ -43,7 +43,7 @@ index 7ad6df7f..d2606d29 100644
      /* ... and the one it reads its references' latents from, when a remote VAE encodes them. */
      ref_buf_ = RAD_NULL_HANDLE;
      ref_bytes_ = 0;
-@@ -273,13 +277,14 @@ int Driver::submit(std::unique_ptr<Request> r, std::string* why) {
+@@ -239,13 +243,14 @@ int Driver::submit(std::unique_ptr<Request> r, std::string* why) {
                          (int64_t)r->outfill.y + r->outfill.h > r->height))
          return no("the outfill reference does not fit its destination");
      if (!r->ext_ref_lat.empty() &&
@@ -60,7 +60,7 @@ index 7ad6df7f..d2606d29 100644
          return no("this model's references are encoded by a remote VAE (image-vae-url)");
      for (const Branch* b : { &r->pos, &r->neg }) {
          if (b == &r->neg && !r->has_neg) continue;
-@@ -323,6 +328,11 @@ int Driver::submit(std::unique_ptr<Request> r, std::string* why) {
+@@ -289,6 +294,11 @@ int Driver::submit(std::unique_ptr<Request> r, std::string* why) {
      if (r->inpaint && ((int64_t)r->inp_mask.size() != tokens || r->inp_src.w != r->width ||
                         r->inp_src.h != r->height))
          return no("the mask's picture is not at the size being made");
@@ -72,7 +72,7 @@ index 7ad6df7f..d2606d29 100644
      if (r->previews < 0 || r->previews > 3) return no("partial_images must be 0..3");
      if (discrete() && (r->sampler < 0 || r->sampler >= RAD_GEN_SAMPLER_COUNT ||
                         !(decl_.samplers & (1u << r->sampler)) || r->scheduler < 0 ||
-@@ -493,6 +503,15 @@ int Driver::admit_locked() {
+@@ -414,6 +424,15 @@ int Driver::admit_locked() {
          } else {
              j.sigmas = schedule(decl_, fixed_, r.steps, j.tokens);
          }
@@ -88,7 +88,7 @@ index 7ad6df7f..d2606d29 100644
          const int32_t n_steps = (int32_t)j.sigmas.size() - 1;
          for (int b = 0; b < j.n_branch; ++b) {
              Cond& c = j.cond[b];
-@@ -1028,7 +1047,7 @@ const RadBatch* Driver::build_denoise(const std::vector<int32_t>& take, int step
+@@ -913,7 +932,7 @@ const RadBatch* Driver::build_denoise(const std::vector<int32_t>& take, int step
          bool mark = false;
          if (!neg) {
              if (ln.step == 0) f |= RAD_GEN_F_FIRST;
@@ -98,10 +98,10 @@ index 7ad6df7f..d2606d29 100644
                  ln.step + 1 == ln.preview_at[(size_t)ln.previews_done]) {
                  f |= RAD_GEN_F_PREVIEW;
 diff --git a/core/gen/driver.h b/core/gen/driver.h
-index 61c592f3..145f143b 100644
+index 7f79fb88..4e36beed 100644
 --- a/core/gen/driver.h
 +++ b/core/gen/driver.h
-@@ -180,6 +180,7 @@ private:
+@@ -174,6 +174,7 @@ private:
      std::vector<Upload>   up_;
      rad_buf               ext_buf_ = RAD_NULL_HANDLE;
      int64_t               ext_bytes_ = 0;
@@ -110,10 +110,10 @@ index 61c592f3..145f143b 100644
      int64_t               ref_bytes_ = 0;
  
 diff --git a/core/gen/gen.h b/core/gen/gen.h
-index de6c5307..b7abba2d 100644
+index ba6c3ece..b741705f 100644
 --- a/core/gen/gen.h
 +++ b/core/gen/gen.h
-@@ -126,6 +126,12 @@ struct Request {
+@@ -104,6 +104,12 @@ struct Request {
       * order. Empty when the plugin encodes them itself. */
      std::vector<uint16_t> ext_ref_lat;
      float ref_log_bias = 0.0f;
@@ -127,28 +127,29 @@ index de6c5307..b7abba2d 100644
       * rather than centred on it ("aligned"). */
      bool ref_beside = false;
 diff --git a/core/server/images.cpp b/core/server/images.cpp
-index f18e1179..3535d580 100644
+index 92da1dff..b6684b96 100644
 --- a/core/server/images.cpp
 +++ b/core/server/images.cpp
-@@ -84,7 +84,7 @@ json form_value(const std::string& key, const std::string& v) {
-             if (e && *e == 0 && !v.empty()) return json(x);
-             return json(v);
-         }
--    if (key == "true_cfg_scale" || key == "guidance_scale" || key == "ref_boost") {
-+    if (key == "true_cfg_scale" || key == "guidance_scale" || key == "ref_boost" || key == "strength") {
-         char* e = nullptr;
-         const double x = std::strtod(v.c_str(), &e);
-         if (e && *e == 0 && !v.empty()) return json(x);
-@@ -243,7 +243,7 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
-         "style", "user", "input_fidelity", "seed", "negative_prompt", "true_cfg_scale",
-         "guidance_scale",
-         "num_inference_steps", "width", "height", "loras", "lora", "sampler", "scheduler",
--        "rebalance", "ref_boost", "outfill", "reference_position",
-+        "rebalance", "ref_boost", "outfill", "reference_position", "strength",
-     };
-     for (auto it = body.begin(); it != body.end(); ++it) {
-         bool known = false;
-@@ -576,6 +576,20 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
+@@ -79,7 +79,8 @@ json form_value(const std::string& key, const std::string& v) {
+     static const char* ints[] = { "n", "seed", "num_inference_steps", "partial_images",
+                                   "output_compression", "width", "height" };
+     for (const char* k : ints) if (key == k) return form_to_int(v);
+-    if (key == "true_cfg_scale" || key == "guidance_scale" || key == "ref_boost")
++    if (key == "true_cfg_scale" || key == "guidance_scale" || key == "ref_boost" ||
++        key == "strength")
+         return form_to_double(v);
+     if (key == "stream" || key == "rebalance") return form_to_bool(v);
+     if ((key == "loras" || key == "lora" || key == "outfill") && !v.empty() &&
+@@ -215,7 +216,7 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
+             "style", "user", "input_fidelity", "seed", "negative_prompt", "true_cfg_scale",
+             "guidance_scale", "num_inference_steps", "width", "height", "loras", "lora",
+             "sampler", "scheduler", "rebalance", "ref_boost", "outfill",
+-            "reference_position" }, ep, &verr))
++            "reference_position", "strength" }, ep, &verr))
+         return error_response(verr, req.peer);
+     auto str = [&](const char* k, std::string* out) -> int { return opt_media_str(body, k, out); };
+     auto num = [&](const char* k, int64_t lo, int64_t hi, int64_t* out) -> int {
+@@ -536,6 +537,20 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
              return error_response(err_bad("ref_boost", "expected a number in 0.0001..16"), req.peer);
          g->ref_log_bias = (float)std::log(boost);
      }
@@ -169,7 +170,7 @@ index f18e1179..3535d580 100644
      if (body.contains("reference_position") && !body["reference_position"].is_null()) {
          const json& p = body["reference_position"];
          if (!edit || !info.refs_fit_output)
-@@ -638,7 +652,39 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
+@@ -598,7 +613,39 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
          mm::resize_lanczos_rgb(source, box.w, box.h, &outfill_source);
      }
      const auto outfill = g->outfill;
@@ -209,7 +210,7 @@ index f18e1179..3535d580 100644
          int32_t rw = 0, rh = 0;
          mm::FrameRGBA rs;
          if (outfill.w) {
-@@ -688,29 +734,8 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
+@@ -648,29 +695,8 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
          g->refs.push_back(to_pixels(rs, pch));
          /* A remote VAE encodes the reference the generator reads (core/gen/remote.h). */
          if (!info.vae_url.empty()) {
@@ -241,7 +242,7 @@ index f18e1179..3535d580 100644
          }
          if (info.refs_encoder_only || outfill.w) continue;
          mm::Frame rgb;
-@@ -758,7 +783,26 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
+@@ -718,7 +744,26 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
                  if (edit_px) g->inp_mask[(size_t)(y / ls) * lw + x / ls] += 1.0f;
              }
          for (float& m : g->inp_mask) m /= (float)(ls * ls);
@@ -268,7 +269,7 @@ index f18e1179..3535d580 100644
      }
  
      auto render = [&](const std::string& prompt, const char* field, gen::Branch* out,
-@@ -774,8 +818,8 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
+@@ -734,8 +779,8 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
          std::string text = r.background == "transparent" && !info.tmpl_transparent.empty()
                                 ? replace_all(info.tmpl_transparent, "{prompt}", prompt)
                                 : prompt;

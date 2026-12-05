@@ -1,4 +1,4 @@
-From 8d20e772e047607ddcdd7a43e1dd058f010184ae Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Jagtesh Chadha <27375+jagtesh@users.noreply.github.com>
 Date: Fri, 4 Dec 2026 04:27:48 +0000
 Subject: [PATCH] fleet: a park keeps the prefix cache's conversations in its
@@ -33,7 +33,7 @@ default, on/true, refused without the host tier).
 Radman: candidate
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
- core/config.cpp       | 19 ++++++++++++++
+ core/config.cpp       | 20 +++++++++++++++
  core/engine.cpp       | 45 +++++++++++++++++++++++++++++++-
  core/engine.h         |  9 +++++++
  core/fleet/fleet.cpp  |  5 ++++
@@ -43,40 +43,35 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  docs/MULTIMODEL.md    |  1 +
  tests/config_test.cpp | 26 +++++++++++++++++++
  tests/mem_test.cpp    | 60 +++++++++++++++++++++++++++++++++++++++++++
- 10 files changed, 195 insertions(+), 1 deletion(-)
+ 10 files changed, 196 insertions(+), 1 deletion(-)
 
 diff --git a/core/config.cpp b/core/config.cpp
-index 8b2c23e2..95e4b084 100644
+index 1dd03de7..00595b15 100644
 --- a/core/config.cpp
 +++ b/core/config.cpp
-@@ -151,6 +151,12 @@ static const Flag g_flags[] = {
-     { "--prefix-cache-ttl",   "S",      "seconds a cached conversation no request uses is kept, in VRAM\n"
-     "                                    or host memory (default 3600). 0 keeps it until the memory\n"
-     "                                    is wanted" },
-+    { "--park-keep-kv",       "MODE",   "off (default) | on -- a park keeps the prefix cache's\n"
-+    "                                    conversations in its host tier (needs\n"
-+    "                                    --prefix-cache-mib) instead of dropping them, so the next\n"
-+    "                                    turn after the model returns restores its KV instead of\n"
-+    "                                    prefilling it again. Dropped if the fleet needs the host\n"
-+    "                                    memory they hold" },
+@@ -784,6 +784,21 @@ const std::vector<ConfigOpt>& config_opts() {
+                 "                                    or host memory (default 3600). 0 keeps it until the memory\n"
+                 "                                    is wanted",
+                 &Config::prefix_cache_ttl, 0, INT32_MAX, "0 (never)"),
++        opt_custom("--park-keep-kv", "MODE",
++                "off (default) | on -- a park keeps the prefix cache's\n"
++                "                                    conversations in its host tier (needs\n"
++                "                                    --prefix-cache-mib) instead of dropping them, so the next\n"
++                "                                    turn after the model returns restores its KV instead of\n"
++                "                                    prefilling it again. Dropped if the fleet needs the host\n"
++                "                                    memory they hold",
++                [](const char* f, const char* v, Config* c, ParseCtx*) {
++                    /* YAML writes `park-keep-kv: true` as the word true. */
++                    if      (!std::strcmp(v, "on")  || !std::strcmp(v, "true"))  c->park_keep_kv = true;
++                    else if (!std::strcmp(v, "off") || !std::strcmp(v, "false")) c->park_keep_kv = false;
++                    else { RAD_ERR("%s takes on or off, not '%s'", f, v); return false; }
++                    return true;
++                },
++                [](const Config& c) { return onoff(c.park_keep_kv); }),
  
-     { "--lora",               "ADAPTER", "NAME=PATH: serve a LoRA adapter beside the base model\n"
-     "                                    (repeatable). A text model takes a PEFT directory and\n"
-@@ -928,6 +934,13 @@ int config_parse(int argc, char** argv, Config* c) {
-         else if (S("--weights-disk-tier"))     { c->weights_disk_tier = true; }
-         else if (S("--prefix-cache-mib"))      { if (!num(0, INT32_MAX, &c->prefix_cache_mib)) return RAD_E_INVAL; }
-         else if (S("--prefix-cache-ttl"))      { if (!num(0, INT32_MAX, &c->prefix_cache_ttl)) return RAD_E_INVAL; }
-+        else if (S("--park-keep-kv")) {
-+            /* YAML writes `park-keep-kv: true` as the word true. */
-+            if (!(v = need(i))) return RAD_E_INVAL;
-+            if      (!std::strcmp(v, "on")  || !std::strcmp(v, "true"))  c->park_keep_kv = true;
-+            else if (!std::strcmp(v, "off") || !std::strcmp(v, "false")) c->park_keep_kv = false;
-+            else { RAD_ERR("--park-keep-kv takes on or off, not '%s'", v); return RAD_E_INVAL; }
-+        }
-         else if (S("--lora")) {
-             if (!(v = need(i))) return RAD_E_INVAL;
-             const char* eq = std::strchr(v, '=');
-@@ -1877,6 +1890,11 @@ int config_parse(int argc, char** argv, Config* c) {
+         opt_custom("--lora", "ADAPTER",
+                 "NAME=PATH: serve a LoRA adapter beside the base model\n"
+@@ -1955,6 +1970,11 @@ int config_parse(int argc, char** argv, Config* c) {
                  "law Q, which only a coupled draft carries");
          return RAD_E_INVAL;
      }
@@ -87,20 +82,12 @@ index 8b2c23e2..95e4b084 100644
 +    }
      /* --host-pool-mib is what the model pins for its weights in all; Config::host_pool_mib is a
       * rank's share of it, whichever of the two options came first. */
-     if (pool_all) c->host_pool_mib /= std::max(c->tp, 1);
-@@ -1970,6 +1988,7 @@ const ShowRow kShow[] = {
-     { "--weights-disk-tier",  [](const Config& c) { return onoff(c.weights_disk_tier); } },
-     { "--prefix-cache-mib",   [](const Config& c) {
-           return c.prefix_cache_mib ? num(c.prefix_cache_mib) : std::string("0 (off)"); } },
-+    { "--park-keep-kv",       [](const Config& c) { return onoff(c.park_keep_kv); } },
-     { "--prefix-cache-ttl",   [](const Config& c) {
-           return c.prefix_cache_ttl ? num(c.prefix_cache_ttl) + " s" : std::string("0 (never)"); } },
-     { "--lora",               [](const Config& c) {
+     if (ctx.pool_all) c->host_pool_mib /= std::max(c->tp, 1);
 diff --git a/core/engine.cpp b/core/engine.cpp
-index 43747c27..5d9d4aff 100644
+index c8c5b377..347e6b73 100644
 --- a/core/engine.cpp
 +++ b/core/engine.cpp
-@@ -499,7 +499,10 @@ int Engine::park(int64_t drain_ms, const PageOut& req, PageResult* got, std::str
+@@ -290,7 +290,10 @@ int Engine::park(int64_t drain_ms, const PageOut& req, PageResult* got, std::str
      if (!spare.empty()) dev_page_discard(owner_, spare);
      xflex_restore_.clear();
      (void)xflex_settle();
@@ -112,7 +99,7 @@ index 43747c27..5d9d4aff 100644
      const auto t2 = clk::now();
      const int rc = page_out();
      got->quiet_s = secs(t0, t1);
-@@ -519,6 +522,46 @@ int Engine::park(int64_t drain_ms, const PageOut& req, PageResult* got, std::str
+@@ -310,6 +313,46 @@ int Engine::park(int64_t drain_ms, const PageOut& req, PageResult* got, std::str
      return RAD_OK;
  }
  
@@ -203,10 +190,10 @@ index 1fa843f5..b8105210 100644
       * room writes straight to disk instead. Not for a park's own copy (`evict` false): the model
       * being parked unloads when its copy has no room, which costs one model its place where this
 diff --git a/core/mem/prefix.cpp b/core/mem/prefix.cpp
-index d9ab3285..df6c9795 100644
+index cbc7a99e..f63aec81 100644
 --- a/core/mem/prefix.cpp
 +++ b/core/mem/prefix.cpp
-@@ -1028,6 +1028,21 @@ void PrefixCache::clear() {
+@@ -1021,6 +1021,21 @@ void PrefixCache::clear() {
      }
  }
  
@@ -248,7 +235,7 @@ index 464831b5..13152195 100644
      std::vector<BlockHash> lru_order() const;
      /* Diagnostic: clean entries drop_clean() is waiting to recheck, each listed once. */
 diff --git a/core/rad_core.h b/core/rad_core.h
-index 21eff7da..be22cd88 100644
+index 8d04e4eb..445ca71f 100644
 --- a/core/rad_core.h
 +++ b/core/rad_core.h
 @@ -1207,6 +1207,14 @@ struct Config {
@@ -267,11 +254,11 @@ index 21eff7da..be22cd88 100644
      /* The cache always lends; there is no flag. It keeps the blocks in use plus a derived buffer
       * and lends the rest to the expert plane at addresses it already owns (core/mem/kv.h). The
 diff --git a/docs/MULTIMODEL.md b/docs/MULTIMODEL.md
-index ed430829..1f9356c2 100644
+index 835251ff..3795b847 100644
 --- a/docs/MULTIMODEL.md
 +++ b/docs/MULTIMODEL.md
-@@ -76,6 +76,7 @@ groups:
- - **Virtual Pool IDs (`pool:`):** Tag multiple models with the same `pool: <name>`. A client requesting `"model": "pool:<name>"` is routed to whichever pool member is currently resident (avoiding unnecessary swaps), or loads the highest-priority member if none is loaded.
+@@ -78,6 +78,7 @@ groups:
+ - **Virtual Pool IDs (`pool:`):** A `models:` entry that lists `pool: [id, id]` and names no `model:` file is a virtual id: a request naming it rides whichever member is resident — joining a load in flight, or loading the list's first member when none is — so a consumer that does not care which member answers never starts a swap. Members keep their own names; the scheduler never loads or parks the virtual id.
  - **Swap Hold (`scheduler.swap-hold`):** Prevents thrashing under mixed traffic by holding a model resident for at least `swap-hold` after serving a request before evicting it for another model.
  - **Live Concurrency Caps (`max-in-flight`):** Set globally under `scheduler.max-in-flight`, per model under `models.<id>.max-in-flight`, or updated live at runtime via `POST /admin/max-in-flight` and `POST /admin/models/:name/max-in-flight`.
 +- **Conversations Through a Park (`park-keep-kv: true`, with `prefix-cache-mib`):** A park normally resets the model's prefix cache, so the first turn after it comes back prefills its whole prompt again. With `park-keep-kv` the cache's entries leave VRAM for its host tier instead (a finished turn is copied there anyway once `prefix-cache-mib` is set), linear-state snapshots stay in their store, and the next turn restores its KV over the link. The tier is pinned host memory on the fleet's host ledger; when the fleet needs host memory, a parked model's kept conversations are dropped before any parked model is unloaded.
@@ -279,7 +266,7 @@ index ed430829..1f9356c2 100644
  
  ---
 diff --git a/tests/config_test.cpp b/tests/config_test.cpp
-index 01a77612..c3a94006 100644
+index 868f1300..ee6149ee 100644
 --- a/tests/config_test.cpp
 +++ b/tests/config_test.cpp
 @@ -383,6 +383,31 @@ TEST(the_prefix_cache_disk_flags_are_gone_and_the_host_size_was_renamed) {
@@ -314,19 +301,19 @@ index 01a77612..c3a94006 100644
  TEST(the_sizes_and_counts_reach_the_fields_they_name) {
      Config c;
      CHECK_EQ(parse({ "--tp", "2",
-@@ -795,6 +820,7 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
-         { "--image-gen-max-refs", { "2" } },
-         { "--image-encoder-url", { "http://127.0.0.1:8201/encode" } },
+@@ -797,6 +822,7 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
+         { "--image-vae-url", { "http://127.0.0.1:8199/vae" } },
+         { "--image-vae-sha256", { "2413554bbec24215185662d009893cf4666b8e777efece2d895e03e1a6b63e06" } },
          { "--lora-fast", { "on" } },
 +        { "--park-keep-kv", { "on", "--prefix-cache-mib", "256" } },
          { "--lora", { "a=/adapters/a" } },
          { "--lora-dir", { "/" } },
          { "--max-loras", { "2", "--lora-target-modules", "q_proj" } },
 diff --git a/tests/mem_test.cpp b/tests/mem_test.cpp
-index 5a94fa02..78f2812e 100644
+index 64279089..3fe6ab1c 100644
 --- a/tests/mem_test.cpp
 +++ b/tests/mem_test.cpp
-@@ -5184,6 +5184,66 @@ TEST(pressure_on_the_pool_moves_a_clean_entry_and_drops_one_with_no_copy) {
+@@ -5156,6 +5156,66 @@ TEST(pressure_on_the_pool_moves_a_clean_entry_and_drops_one_with_no_copy) {
      CHECK_EQ(x.f.pc.size(), 20ll);
  }
  

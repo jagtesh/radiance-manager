@@ -1,8 +1,8 @@
-From c06326ad142a796b243390e1c131da283e3025e4 Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: radman <radman@localhost>
 Date: Fri, 4 Dec 2026 20:21:42 +0000
-Subject: [PATCH 62/63] lora: a generator's narrower rank pairs down to a
- sixteenth of the slot
+Subject: [PATCH] lora: a generator's narrower rank pairs down to a sixteenth
+ of the slot
 
 A generator's slot packs its ranks from 0 and the pass takes the narrowest declared pair that
 holds them (Program::lora_rused). Two narrower pairs (R/2, R/4) left a rank-32 adapter in Krea 2's

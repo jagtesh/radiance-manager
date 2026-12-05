@@ -1,4 +1,4 @@
-From 210c131334675175c7234b19be5afab2e1a0b501 Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Jagtesh Chadha <27375+jagtesh@users.noreply.github.com>
 Date: Fri, 4 Dec 2026 02:21:28 +0000
 Subject: [PATCH] core/lora: a text model's i8a8h GEMM over a fwht128 weight
@@ -30,10 +30,10 @@ Radman: candidate
  2 files changed, 45 insertions(+), 3 deletions(-)
 
 diff --git a/core/lora/lora.cpp b/core/lora/lora.cpp
-index be84fab2..e030dcbf 100644
+index 25c05983..355d3da0 100644
 --- a/core/lora/lora.cpp
 +++ b/core/lora/lora.cpp
-@@ -327,17 +327,21 @@ void compositions(int P, int n, std::vector<std::vector<std::pair<int, int>>>* o
+@@ -319,17 +319,21 @@ void compositions(int P, int n, std::vector<std::vector<std::pair<int, int>>>* o
  constexpr int64_t kLoraTransformWidth = 128;
  
  /* These paths read row-major, unnormalised H128(x) codes plus their scales. The INT8 scale
@@ -59,10 +59,10 @@ index be84fab2..e030dcbf 100644
          w.enc.plane[0].dtype != RAD_U4 || !rad_enc_is(&w.enc, "affine") || w.enc.n_planes != 3)
          return false;
 diff --git a/tests/lora_test.cpp b/tests/lora_test.cpp
-index eeffea34..06a9e415 100644
+index c0f49808..e9893cf5 100644
 --- a/tests/lora_test.cpp
 +++ b/tests/lora_test.cpp
-@@ -1096,6 +1096,44 @@ TEST(a_plain_gemm_over_a_transformed_weight_is_a_site) {
+@@ -1072,6 +1072,44 @@ TEST(a_plain_gemm_over_a_transformed_weight_is_a_site) {
      CHECK_EQ(s.size(), (size_t)1);
  }
  

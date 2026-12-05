@@ -16,10 +16,10 @@ Radman: carry
  2 files changed, 58 insertions(+)
 
 diff --git a/arch/common/rad_arch.h b/arch/common/rad_arch.h
-index 417f0ee6..f82c68a5 100644
+index a26b1d2c..9691ba02 100644
 --- a/arch/common/rad_arch.h
 +++ b/arch/common/rad_arch.h
-@@ -940,6 +940,10 @@ struct Geom {
+@@ -951,6 +951,10 @@ struct Geom {
      /* True when serving a block-FP8 trunk container (e.g. ERNIE-5.5 native FP8+MXFP4 release)
       * rather than IQ8R. */
      bool    native_fp = false;
@@ -31,10 +31,10 @@ index 417f0ee6..f82c68a5 100644
      int64_t q_dim()   const { return n_head * head_dim; }
      int64_t kv_dim()  const { return n_head_kv * head_dim; }
 diff --git a/arch/common/rad_linear.h b/arch/common/rad_linear.h
-index 04e8cf4f..a61ad0a6 100644
+index 51237c27..b9ba0e4a 100644
 --- a/arch/common/rad_linear.h
 +++ b/arch/common/rad_linear.h
-@@ -918,6 +918,10 @@ struct RowParts {
+@@ -947,6 +947,10 @@ struct RowParts {
  /* ================================================================== one block-scaled linear */
  struct LinearQ {
      rad_weight w = 0, ws = 0;
@@ -45,7 +45,7 @@ index 04e8cf4f..a61ad0a6 100644
      rad_op     op = 0;
      int64_t    N = 0, K = 0;
      /* Weight rows per scale-plane row: RAD_SCALE_GROUP for block fp8, 1 otherwise. Row spans on
-@@ -1464,6 +1468,56 @@ inline int LinearQ::declare(RadBuilder* b, Names& nm, const Geom& g, const char*
+@@ -1537,6 +1541,56 @@ inline int LinearQ::declare(RadBuilder* b, Names& nm, const Geom& g, const char*
          return op ? RAD_OK : RAD_E_INVAL;
      }
  

@@ -1,7 +1,7 @@
-From bca9f0e92279c4150a3c7e18e588a364a36d2740 Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Jagtesh Chadha <radman@localhost>
 Date: Fri, 4 Dec 2026 02:10:34 +0000
-Subject: [PATCH 22/22] krea2: serve the Quark MXFP4 container with remote
+Subject: [PATCH] krea2: serve the Quark MXFP4 container with remote
  conditioning
 
 - pipeline.external_auxiliary (a container without the Qwen3-VL language model): the language
@@ -15,14 +15,14 @@ Subject: [PATCH 22/22] krea2: serve the Quark MXFP4 container with remote
 
 Radman: carry
 ---
- arch/krea2/krea2.cpp | 58 +++++++++++++++++++++++++++++++++++---------
- 1 file changed, 47 insertions(+), 11 deletions(-)
+ arch/krea2/krea2.cpp | 61 ++++++++++++++++++++++++++++++++++++--------
+ 1 file changed, 50 insertions(+), 11 deletions(-)
 
 diff --git a/arch/krea2/krea2.cpp b/arch/krea2/krea2.cpp
-index fc7a8eb7..80f7ac57 100644
+index 430bd1ba..07a388c6 100644
 --- a/arch/krea2/krea2.cpp
 +++ b/arch/krea2/krea2.cpp
-@@ -185,6 +185,10 @@ struct Model {
+@@ -183,6 +183,10 @@ struct Model {
      Geom  gt{}, gf{}, gd{};    /* the language model's, the text fusion's and the DiT's geometry */
      int64_t max_image_tokens = kMaxImageTokens;
      bool  turbo = false;
@@ -33,7 +33,7 @@ index fc7a8eb7..80f7ac57 100644
      std::string te_pre;        /* the language model's tensor prefix */
  
      int64_t cond_rows = kCondRows;
-@@ -244,6 +248,9 @@ struct Model {
+@@ -241,6 +245,9 @@ struct Model {
       * codes in their own pass (rms_mod_had_quant_i8g: norm_i8) and an attention's output gate
       * writes the out projection's (gate_had_quant_i8g: gate_i8, and fgate_i8 for the fusion blocks'). */
      bool      norm_i8 = false, gate_i8 = false, fgate_i8 = false;
@@ -43,7 +43,7 @@ index fc7a8eb7..80f7ac57 100644
      rad_weight w_fn = 0, w_pout = 0, b_pout = 0;
      rad_op  op_fn = 0, op_pout = 0, op_euler = 0;
      rad_buf b_fz = 0, b_v = 0;
-@@ -581,7 +588,21 @@ static int declare_te(RadBuilder* b, const RadModelMeta* meta, Model& m) {
+@@ -444,7 +451,21 @@ static int declare_te(RadBuilder* b, const RadModelMeta* meta, Model& m) {
  static int declare_fuse_block(RadBuilder* b, Model& m, FuseBlock& F, const char* pre, int grp,
                                int64_t rows, rad_buf x) {
      F.x = x;
@@ -66,7 +66,7 @@ index fc7a8eb7..80f7ac57 100644
      Names& nm = m.nm;
      const int64_t D = g.n_embd, qd = g.q_dim(), hd = g.head_dim;
      const double eps = g.eps;
-@@ -701,7 +722,8 @@ static int declare_fusion(RadBuilder* b, const RadModelMeta* meta, Model& m) {
+@@ -554,7 +575,8 @@ static int declare_fusion(RadBuilder* b, const RadModelMeta* meta, Model& m) {
                            nm.ckpt("transformer.text_fusion.projector.weight")));
      /* The release stores the projector, embedders, modulations and output layer f32, which are
       * served bf16 as diffusers runs them: a recipe casts them. */
@@ -76,7 +76,7 @@ index fc7a8eb7..80f7ac57 100644
          fprintf(stderr, "radiance: krea2: 'fuse.mix.weight' is stored %s; convert with "
                          "data/recipes/krea-2-bf16.recipe or krea-2-iq8r.recipe, which cast the "
                          "release's f32 tensors\n",
-@@ -878,8 +900,11 @@ static int declare_dit(RadBuilder* b, const RadModelMeta* meta, Model& m) {
+@@ -714,8 +736,11 @@ static int declare_dit(RadBuilder* b, const RadModelMeta* meta, Model& m) {
       * plane for bf16 and for rotated int8 without the twin, whose codes the rotating quantiser
       * then takes from it (DitLayer::q_n1 / q_n2). */
      m.norm_i8 = m.i8 && m.a_hm.q8_fed && rad_op_declared(b, "rms_mod_had_quant_i8g") != 0;
@@ -89,7 +89,7 @@ index fc7a8eb7..80f7ac57 100644
          rad_op op = q ? RAD_OP(b, m.norm_i8 ? "rms_mod_had_quant_i8g" : "rms_mod_quant_fp8",
                                 RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n", D), RAD_F64("eps", eps),
                                            RAD_INT("group",
-@@ -933,7 +958,7 @@ static int declare_dit(RadBuilder* b, const RadModelMeta* meta, Model& m) {
+@@ -769,7 +794,7 @@ static int declare_dit(RadBuilder* b, const RadModelMeta* meta, Model& m) {
              if (!B.w_tab || !B.op_tab) return RAD_E_INVAL;
          }
          B.op_n1 = mod_norm(B.w_n1, l > 0);
@@ -98,7 +98,7 @@ index fc7a8eb7..80f7ac57 100644
          if (l == 0) B.qkv = m.qkv0;
          RAD_ARCH_TRY(B.qkv.declare(b, nm, g, nm.f("%s.attn_qkv", dn), qd + 2 * kvd, D,
                                     RAD_SHARD_ROW, grp_layer(grp),
-@@ -968,7 +993,7 @@ static int declare_dit(RadBuilder* b, const RadModelMeta* meta, Model& m) {
+@@ -799,7 +824,7 @@ static int declare_dit(RadBuilder* b, const RadModelMeta* meta, Model& m) {
                                   m.a_attn, m.b_ao));
          B.op_ar1 = decl_all_reduce_tp(b, g, m.b_ao, T);
          B.op_n2 = mod_norm(B.w_n2, true);
@@ -107,7 +107,7 @@ index fc7a8eb7..80f7ac57 100644
          RAD_ARCH_TRY(B.gate_up.declare(b, nm, g, nm.f("%s.ffn_gate_up", dn), 2 * g.n_ff, D,
                                         RAD_SHARD_ROW, grp_layer(grp),
                                         { nm.ckpt("%s.ff.gate.weight", pre),
-@@ -1275,6 +1300,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
+@@ -1056,6 +1081,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                     ? "model.language_model" : "language_model";
      m.turbo = std::strstr(rad_meta_gets(meta, "pipeline._class_name", ""), "Turbo") != nullptr ||
                rad_meta_geti(meta, "pipeline.is_distilled", 0) != 0;
@@ -115,16 +115,15 @@ index fc7a8eb7..80f7ac57 100644
  
      /* ---- the text fusion's and the DiT's geometry, off the transformer's config */
      Geom& gf = m.gf;
-@@ -1325,13 +1351,15 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
-         const bool known = weight_enc(b, nm.f("dit.blk.0.attn_qkv.weight"), &e);
-         const bool plain = known && rad_enc_is(&e, "plain");
+@@ -1104,9 +1130,14 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
+                                        "transformer.transformer_blocks.0.attn.to_v.weight" },
+                                      &plain, &m.i8, &m.g8));
          gd.w_bf16 = gf.w_bf16 = m.gt.w_bf16 = plain;
-+        /* Or OCP MXFP4 (AMD Quark's release), read against the E4M3 activation pair. */
++        /* Or OCP MXFP4 (AMD Quark's release), read against the E4M3 activation pair. (Rotated
++         * int8, IQ8R, is decided by dit_probe_quant above.) */
++        RadEncoding e{};
++        const bool known = weight_enc(b, nm.f("dit.blk.0.attn_qkv.weight"), &e);
 +        gd.mxfp4 = gf.mxfp4 = known && linear_is_mxfp4(e);
-         /* Or rotated int8 (IQ8R): the activations then carry int8 codes at the weights' scale
-          * group in place of the E4M3 pair (ActQ::declare_pair). */
-         m.i8 = known && (linear_is_w8h(e) || linear_is_wnh(e));
-         if (m.i8) m.g8 = linear_w8h_group(e);
      }
  
 -    const bool references = has_reference_encoder(meta);
@@ -132,7 +131,7 @@ index fc7a8eb7..80f7ac57 100644
      if (references && VisionTower::present(meta) && ctx->max_enc_patches > 0) {
          RAD_ARCH_TRY(m.vision.declare(b, meta, ctx, nm, m.gt.n_embd, kGrpVision, true, false,
                                        m.te_pre == "language_model" ? "visual" : "model.visual"));
-@@ -1354,7 +1382,14 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
+@@ -1129,7 +1160,14 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
      m.b_store = decl_b(b, nm.f("cond_store"), RAD_BF16,
                         { 2 * m.lanes * m.store_rows, gd.n_embd }, RAD_BUF_PERSIST);
      RAD_ARCH_TRY(declare_lora_names(b));
@@ -148,7 +147,7 @@ index fc7a8eb7..80f7ac57 100644
      RAD_ARCH_TRY(declare_fusion(b, meta, m));
      RAD_ARCH_TRY(declare_dit(b, meta, m));
      if (references) RAD_ARCH_TRY(declare_reference_encoder(b, meta, m));
-@@ -1408,7 +1443,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
+@@ -1176,7 +1214,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
          d.cond_rows = m.store_rows;
          d.rope_hw_scale = 1.0;
          d.rope_text_l = 0;
@@ -158,7 +157,7 @@ index fc7a8eb7..80f7ac57 100644
          RAD_ARCH_TRY(rad_declare_generator(b, &d));
      }
      rad_note(b, "rank %d/%d: Krea 2%s -- text encoder %d of %lld layers, text fusion %zu + %zu "
-@@ -1416,7 +1452,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
+@@ -1184,7 +1223,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
               m.gt.rank, m.gt.world, m.turbo ? " Turbo" : "", kTaps[kNTaps - 1],
               (long long)m.gt.n_layer, m.lw.size(), m.rf.size(), (long long)gd.n_layer,
               (long long)gd.n_head, (long long)gd.n_head_kv, (long long)gd.n_ff,
@@ -167,7 +166,7 @@ index fc7a8eb7..80f7ac57 100644
      return RAD_OK;
  }
  
-@@ -1523,7 +1559,7 @@ static void step_cond(RadCtx* c, const RadBatch* batch, const Model& m) {
+@@ -1273,7 +1312,7 @@ static void step_cond(RadCtx* c, const RadBatch* batch, const Model& m) {
      }
      const int64_t D = m.gf.n_embd, Dd = m.gd.n_embd, RL = P * kNTaps;
      if (m.vision.on && batch->enc_n_patch > 0) m.vision.step(c, batch);
@@ -176,7 +175,7 @@ index fc7a8eb7..80f7ac57 100644
      RAD_ISSUE_N(c, m.op_fcu, P + 1, brows(m.b_fcu, P + 1));
      for (const FuseBlock& F : m.lw) step_fuse(c, m, F, drop * kNTaps, RL, brows(m.b_fcu, P + 1));
      RAD_ISSUE_N(c, m.op_mix, P, brow_slice(m.b_taps, drop * kNTaps, RL, D), RAD_W(m.w_mix),
-@@ -1610,7 +1646,7 @@ static void step_denoise(RadCtx* c, const RadBatch* batch, const Model& m) {
+@@ -1359,7 +1398,7 @@ static void step_denoise(RadCtx* c, const RadBatch* batch, const Model& m) {
      const RadOperand pos = praw2(G->rope_f, RAD_F32, 4, N);
      auto mod = [&](int64_t l, int k, int width) { return bcol_at(m.b_mods, 0, W, (6 * l + k) * D,
                                                                   width * D, MS); };

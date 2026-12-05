@@ -1,8 +1,8 @@
-From 4dc34464fde6147363ad618b9327a2b0ad4b9a22 Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: radman <radman@localhost>
 Date: Fri, 4 Dec 2026 20:22:04 +0000
-Subject: [PATCH 63/63] lora: full LoKr through a rotated int8 GEMM, over
- row-pieced modules, with no exact site
+Subject: [PATCH] lora: full LoKr through a rotated int8 GEMM, over row-pieced
+ modules, with no exact site
 
 Three gaps of the full-factor LoKr path (patches 0023, 0024):
 
@@ -540,10 +540,10 @@ index 84e5d1cc..aaa5dc9c 100644
      rad_buf    mx_plane[3] = { 0, 0, 0 };
      int64_t    mx_bytes[3] = { 0, 0, 0 };
 diff --git a/core/runtime/issue.cpp b/core/runtime/issue.cpp
-index cfb68306..b2859d7b 100644
+index 0777827a..f9820286 100644
 --- a/core/runtime/issue.cpp
 +++ b/core/runtime/issue.cpp
-@@ -717,8 +717,6 @@ int Ctx::issue_lokr(rad_op h, const LoraIssueSite& s, const RadOperand& xa, cons
+@@ -708,8 +708,6 @@ int Ctx::issue_lokr(rad_op h, const LoraIssueSite& s, const RadOperand& xa, cons
      const RadBufDecl& yd = program_->buffers[ya.handle].decl;
      const int64_t xw = xd.rank >= 2 ? xd.shape[xd.rank - 1] : 0, yw = yd.rank >= 2 ? yd.shape[yd.rank - 1] : 0;
      const int64_t rows = program_->lokr_rows;
@@ -552,7 +552,7 @@ index cfb68306..b2859d7b 100644
      const int64_t lane_off = (lane_ ? 1 : 0) * rows * program_->lokr_width;
      for (size_t at = 0; at < s.lokr.size();) {
          const LokrIssue& li = s.lokr[at];
-@@ -735,6 +733,9 @@ int Ctx::issue_lokr(rad_op h, const LoraIssueSite& s, const RadOperand& xa, cons
+@@ -726,6 +724,9 @@ int Ctx::issue_lokr(rad_op h, const LoraIssueSite& s, const RadOperand& xa, cons
          at += (size_t)nq;
          if (at > s.lokr.size()) return abort_step_msg(h, RAD_E_STATE, "LoKr site: its issue list is incomplete");
          if (!lp.active[(size_t)gen_lora_slot_]) continue;
@@ -562,7 +562,7 @@ index cfb68306..b2859d7b 100644
          if (li.group > 0 && xs.kind != RAD_OPK_BUF)
              return abort_step_msg(h, RAD_E_UNSUPPORTED, "LoKr site: its activation scale is not a declared buffer");
          if (xa.cols != 0 || xw != lp.B * lp.E)
-@@ -792,15 +793,17 @@ int Ctx::issue_lokr_mx(rad_op h, const LokrIssue& li, const LokrPool& lp, const
+@@ -783,15 +784,17 @@ int Ctx::issue_lokr_mx(rad_op h, const LokrIssue& li, const LokrPool& lp, const
      if ((int)op_domain_[li.gemm].load(std::memory_order_relaxed) != dom ||
          (int)op_domain_[li.mix].load(std::memory_order_relaxed) != dom)
          return abort_step_msg(h, RAD_E_UNSUPPORTED, "krea2_lokr_mx: its GEMM and mix must run in the GEMM's domain");
@@ -582,7 +582,7 @@ index cfb68306..b2859d7b 100644
          return abort_step_msg(h, RAD_E_STATE, "krea2_lokr_mx: the activation is not the [rows, K] codes and "
                                                "[rows, K / group] scales it was declared for");
      const RadBufDecl& sd = program_->buffers[xs.handle].decl;
-@@ -822,13 +825,22 @@ int Ctx::issue_lokr_mx(rad_op h, const LokrIssue& li, const LokrPool& lp, const
+@@ -813,13 +816,22 @@ int Ctx::issue_lokr_mx(rad_op h, const LokrIssue& li, const LokrPool& lp, const
              return abort_step_msg(h, RAD_E_ALIGN, "krea2_lokr_mx: an activation row is not on a byte");
          RadOperand dg[8];
          for (int i = 0; i < n_opd; ++i) dg[i] = RAD_NONE;

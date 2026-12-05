@@ -1,4 +1,4 @@
-From e44701a9ed2e62e4f21c4b040a01a7c5e4b72b85 Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Jagtesh Chadha <27375+jagtesh@users.noreply.github.com>
 Date: Fri, 4 Dec 2026 03:41:40 +0000
 Subject: [PATCH] qwenimage21: the Quark MXFP4 container with remote
@@ -15,14 +15,14 @@ Subject: [PATCH] qwenimage21: the Quark MXFP4 container with remote
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 Radman: carry
 ---
- arch/qwenimage21/qwenimage21.cpp | 83 ++++++++++++++++++++++----------
- 1 file changed, 57 insertions(+), 26 deletions(-)
+ arch/qwenimage21/qwenimage21.cpp | 96 +++++++++++++++++++++-----------
+ 1 file changed, 63 insertions(+), 33 deletions(-)
 
 diff --git a/arch/qwenimage21/qwenimage21.cpp b/arch/qwenimage21/qwenimage21.cpp
-index eb740556..f2e20c0d 100644
+index d1b8e211..17f09672 100644
 --- a/arch/qwenimage21/qwenimage21.cpp
 +++ b/arch/qwenimage21/qwenimage21.cpp
-@@ -133,6 +133,10 @@ struct Model {
+@@ -126,6 +126,10 @@ struct Model {
      int64_t max_refs = kMaxRefs;
      int64_t max_ref_rows = 0;  /* every reference picture's latent tokens together */
      bool  media = false;
@@ -33,12 +33,12 @@ index eb740556..f2e20c0d 100644
      VisionTower vit{};
      rad_kvgroup kv = 0;
  
-@@ -230,11 +234,48 @@ static int declare_act(RadBuilder* b, Names& nm, const Geom& g, const Model& m,
+@@ -213,10 +217,43 @@ static int declare_act(RadBuilder* b, Names& nm, const Geom& g, const Model& m,
      return a.declare_pair(b, nm, g, name, n, 0, m.i8, m.g8, fed_op);
  }
  
-+/* txt_in over every prompt row, from `b_tx`: the language model's last layer, or the remote
-+ * encoder's rows in `ext_cond`. */
++/* txt_in over every prompt row, from `te_buf.b_tx`: the language model's last layer, or the
++ * remote encoder's rows in `ext_cond`. */
 +static int declare_txt_in(RadBuilder* b, const RadModelMeta* meta, Model& m) {
 +    const Geom& g = m.gt;
 +    Names& nm = m.nm;
@@ -50,21 +50,16 @@ index eb740556..f2e20c0d 100644
 +    m.b_txa = decl_b(b, nm.f("txt.a"), RAD_BF16, { T, D });
 +    m.b_txb = decl_b(b, nm.f("txt.b"), RAD_BF16, { T, D });
 +    m.b_txt = decl_b(b, nm.f("txt.out"), RAD_BF16, { T, D }, RAD_BUF_PERSIST);
-+    RAD_ARCH_TRY(map_copy(b, nm.f("txt.norm.weight"), nm.ckpt("transformer.txt_in.text_norm.weight")));
-+    m.w_txn = decl_w(b, nm.f("txt.norm.weight"), RAD_F32, { g.n_embd }, RAD_ACCESS_PER_REQUEST,
-+                     RAD_SHARD_NONE, grp_layer(gti));
++    m.w_txn = wcopy(b, nm.f("txt.norm.weight"), nm.ckpt("transformer.txt_in.text_norm.weight"),
++                    RAD_F32, { g.n_embd }, RAD_ACCESS_PER_REQUEST, gti);
 +    /* ZeroCenterRMSNorm: the effective gain is 1 + w, in f32 -- rmsnorm's `wadd`. */
-+    m.op_txn = rw(b, RAD_OP(b, "rmsnorm",
-+                            RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n", g.n_embd),
-+                                       RAD_F64("eps", rad_meta_getf(meta, "transformer.eps", 1e-6)),
-+                                       RAD_STR("dtype", "bf16"), RAD_F64("wadd", 1.0)),
-+                            RAD_WEIGHTS(m.w_txn)),
-+                  { m.b_tx }, { m.b_txa });
-+    m.op_tx1 = dense(b, nm.f("txt.in.weight"), nm.ckpt("transformer.txt_in.in_layer.weight"),
-+                     D, g.n_embd, T, m.b_txa, m.b_txb, &m.w_tx1, gti);
++    m.op_txn = dit_rmsnorm(b, T, g.n_embd, rad_meta_getf(meta, "transformer.eps", 1e-6), m.w_txn,
++                           m.te_buf.b_tx, m.b_txa, 1.0);
++    m.op_tx1 = dit_dense(b, nm, "txt.in", "transformer.txt_in.in_layer", D, g.n_embd, T, m.b_txa,
++                         m.b_txb, &m.w_tx1, RAD_ACCESS_PER_TOKEN, gti);
 +    m.op_txg = unary(b, "gelu_tanh", T, D, m.b_txb, m.b_txa);
-+    m.op_tx2 = dense(b, nm.f("txt.out.weight"), nm.ckpt("transformer.txt_in.out_layer.weight"),
-+                     D, D, T, m.b_txa, m.b_txt, &m.w_tx2, gti);
++    m.op_tx2 = dit_dense(b, nm, "txt.out", "transformer.txt_in.out_layer", D, D, T, m.b_txa,
++                         m.b_txt, &m.w_tx2, RAD_ACCESS_PER_TOKEN, gti);
 +    if (!m.op_tx1 || !m.op_txg || !m.op_tx2 || !m.op_txn) return RAD_E_INVAL;
 +    return RAD_OK;
 +}
@@ -73,18 +68,18 @@ index eb740556..f2e20c0d 100644
      Geom& g = m.gt;
      Names& nm = m.nm;
      const int64_t T = g.max_tok;
-     const int64_t q_dim = g.q_dim(), kv_dim = g.kv_dim();
 +    if (m.external) {
-+        m.b_tx = decl_b(b, nm.f("ext_cond"), RAD_BF16, { T, g.n_embd }, RAD_BUF_PERSIST);
-+        if (!m.b_tx) return RAD_E_INVAL;
++        /* No language model: txt_in reads the remote encoder's rows from `ext_cond`. */
++        m.te_buf.b_tx = decl_b(b, nm.f("ext_cond"), RAD_BF16, { T, g.n_embd }, RAD_BUF_PERSIST);
++        if (!m.te_buf.b_tx) return RAD_E_INVAL;
 +        return declare_txt_in(b, meta, m);
 +    }
- 
-     /* The embedding is replicated: each rank looks up every token itself, so no collective sums
-      * it, and the vision tower's rows overwrite it identically on every rank. */
-@@ -369,30 +410,7 @@ static int declare_te(RadBuilder* b, const RadModelMeta* meta, Model& m) {
-                        { m.b_tx, m.b_th2 }, { m.b_tx });
-     }
+     char sections[48];
+     qwen_te_mrope_sections(meta, sections);
+     QwenTeCfg cfg{};
+@@ -241,25 +278,7 @@ static int declare_te(RadBuilder* b, const RadModelMeta* meta, Model& m) {
+     for (int64_t l = 0; l < g.n_layer; ++l)
+         RAD_ARCH_TRY(m.te[(size_t)l].declare(b, nm, g, m.te_buf, cfg, (int)l));
  
 -    /* ---- txt_in, over every prompt row. Its output must survive across the conditioning's
 -     * segments, each of which runs the DiT's blocks over the same buffers, so it is PERSIST. */
@@ -93,28 +88,23 @@ index eb740556..f2e20c0d 100644
 -    m.b_txa = decl_b(b, nm.f("txt.a"), RAD_BF16, { T, D });
 -    m.b_txb = decl_b(b, nm.f("txt.b"), RAD_BF16, { T, D });
 -    m.b_txt = decl_b(b, nm.f("txt.out"), RAD_BF16, { T, D }, RAD_BUF_PERSIST);
--    RAD_ARCH_TRY(map_copy(b, nm.f("txt.norm.weight"), nm.ckpt("transformer.txt_in.text_norm.weight")));
--    m.w_txn = decl_w(b, nm.f("txt.norm.weight"), RAD_F32, { g.n_embd }, RAD_ACCESS_PER_REQUEST,
--                     RAD_SHARD_NONE, grp_layer(gti));
+-    m.w_txn = wcopy(b, nm.f("txt.norm.weight"), nm.ckpt("transformer.txt_in.text_norm.weight"),
+-                    RAD_F32, { g.n_embd }, RAD_ACCESS_PER_REQUEST, gti);
 -    /* ZeroCenterRMSNorm: the effective gain is 1 + w, in f32 -- rmsnorm's `wadd`. */
--    m.op_txn = rw(b, RAD_OP(b, "rmsnorm",
--                            RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n", g.n_embd),
--                                       RAD_F64("eps", rad_meta_getf(meta, "transformer.eps", 1e-6)),
--                                       RAD_STR("dtype", "bf16"), RAD_F64("wadd", 1.0)),
--                            RAD_WEIGHTS(m.w_txn)),
--                  { m.b_tx }, { m.b_txa });
--    m.op_tx1 = dense(b, nm.f("txt.in.weight"), nm.ckpt("transformer.txt_in.in_layer.weight"),
--                     D, g.n_embd, T, m.b_txa, m.b_txb, &m.w_tx1, gti);
+-    m.op_txn = dit_rmsnorm(b, T, g.n_embd, rad_meta_getf(meta, "transformer.eps", 1e-6), m.w_txn,
+-                           m.te_buf.b_tx, m.b_txa, 1.0);
+-    m.op_tx1 = dit_dense(b, nm, "txt.in", "transformer.txt_in.in_layer", D, g.n_embd, T, m.b_txa,
+-                         m.b_txb, &m.w_tx1, RAD_ACCESS_PER_TOKEN, gti);
 -    m.op_txg = unary(b, "gelu_tanh", T, D, m.b_txb, m.b_txa);
--    m.op_tx2 = dense(b, nm.f("txt.out.weight"), nm.ckpt("transformer.txt_in.out_layer.weight"),
--                     D, D, T, m.b_txa, m.b_txt, &m.w_tx2, gti);
+-    m.op_tx2 = dit_dense(b, nm, "txt.out", "transformer.txt_in.out_layer", D, D, T, m.b_txa,
+-                         m.b_txt, &m.w_tx2, RAD_ACCESS_PER_TOKEN, gti);
 -    if (!m.op_tx1 || !m.op_txg || !m.op_tx2 || !m.op_txn) return RAD_E_INVAL;
 -    return RAD_OK;
 +    return declare_txt_in(b, meta, m);
  }
  
  /* The VAE encoder (Wan 2.2's residual one on a single frame) and the latent's normalisation. */
-@@ -662,7 +680,10 @@ static int declare_dit(RadBuilder* b, const RadModelMeta* meta, Model& m) {
+@@ -492,7 +511,10 @@ static int declare_dit(RadBuilder* b, const RadModelMeta* meta, Model& m) {
       * twin, ln_mod_had_quant_i8g, where the kernels serve it and the codes are fed; otherwise it
       * takes the three apart. */
      const bool fuse_i8 = m.i8 && m.a_hm.q8_fed && rad_op_declared(b, "ln_mod_had_quant_i8g");
@@ -126,7 +116,7 @@ index eb740556..f2e20c0d 100644
      auto ln_mod_q = [&](rad_buf delta) {
          rad_op op = RAD_OP(b, m.i8 ? "ln_mod_had_quant_i8g" : "ln_mod_quant_fp8",
                             RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n", D), RAD_F64("eps", eps),
-@@ -814,6 +835,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
+@@ -638,6 +660,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
          return RAD_E_INVAL;
      }
      RAD_ARCH_TRY(check_format(meta));
@@ -134,16 +124,18 @@ index eb740556..f2e20c0d 100644
      RAD_ARCH_TRY(geom_from(m.gt, meta, ctx, "bf16", RAD_BF16));
      Names& nm = m.nm;
  
-@@ -860,6 +882,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
-         const bool plain = known && rad_enc_is(&e, "plain");
-         gd.w_bf16 = plain;
-         m.gt.w_bf16 = plain;
+@@ -681,6 +704,10 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
+                                        "transformer.transformer_blocks.0.attn.to_v.weight" },
+                                      &plain, &m.i8, &m.g8));
+         gd.w_bf16 = m.gt.w_bf16 = plain;
 +        /* Or OCP MXFP4 (AMD Quark's release), read against the E4M3 activation pair. */
++        RadEncoding e{};
++        const bool known = weight_enc(b, nm.f("dit.blk.0.attn_qkv.weight"), &e);
 +        gd.mxfp4 = m.gt.mxfp4 = known && linear_is_mxfp4(e);
-         m.i8 = known && (linear_is_w8h(e) || linear_is_wnh(e));
-         if (m.i8) m.g8 = linear_w8h_group(e);
      }
-@@ -908,7 +932,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
+ 
+     /* ---- the latent's normalisation, rounded to bf16 by the ops that read it */
+@@ -727,7 +754,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
  
      /* ---- in issue order: the tower, the language model, the encoder, the DiT, the decoder.
       * (Vae says why the order matters.) */
@@ -152,20 +144,41 @@ index eb740556..f2e20c0d 100644
      if (m.media) RAD_ARCH_TRY(m.vit.declare(b, meta, ctx, nm, m.gt.n_embd, kGrpVision, true));
      /* ---- adapter key names. The DiT's LoRA files use the checkpoint's own names, or
       * ComfyUI's, which join the SwiGLU's gate and up projections as `img_mlp.gate_up` [gate; up]
-@@ -994,6 +1018,13 @@ static void step_te(RadCtx* c, const RadBatch* batch, const Model& m) {
+@@ -804,19 +831,22 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
+ static void step_te(RadCtx* c, const RadBatch* batch, const Model& m) {
      const Geom& g = m.gt;
      const int64_t T = batch->n_tok;
-     const int64_t q_dim = g.q_dim(), kv_dim = g.kv_dim();
-+    if (m.external) {
-+        RAD_ISSUE(c, m.op_txn, brows(m.b_tx, T), RAD_W(m.w_txn), brows(m.b_txa, T));
-+        RAD_ISSUE(c, m.op_tx1, brows(m.b_txa, T), RAD_W(m.w_tx1), brows(m.b_txb, T));
-+        RAD_ISSUE(c, m.op_txg, brows(m.b_txb, T), brows(m.b_txa, T));
-+        RAD_ISSUE(c, m.op_tx2, brows(m.b_txa, T), RAD_W(m.w_tx2), brows(m.b_txt, T));
-+        return;
-+    }
-     RAD_ISSUE(c, m.op_embed, praw(batch->token_ids, RAD_I32, T), RAD_W(m.w_tok), brows(m.b_tx, T));
-     const int64_t nmm = batch->n_mm_rows;
-     if (m.media && nmm > 0)
+-    m.te_buf.step_embed(c, batch->token_ids, T);
+-    const int64_t nmm = batch->n_mm_rows;
+-    if (m.media && nmm > 0)
+-        RAD_ISSUE_N(c, m.op_mm, nmm, brows(m.vit.b_out, nmm), praw(batch->mm_rows, RAD_I32, nmm),
+-                    brows(m.te_buf.b_tx, T));
+-    const RadOperand pos = praw2(batch->rope_pos, RAD_I32, 3, T);
+-    const RadOperand cu = praw(batch->cu_seqlens, RAD_I32, 2);
+-    for (int64_t l = 0; l < (int64_t)m.te.size(); ++l) {
+-        m.te[(size_t)l].step(c, g, m.te_buf, T, pos, cu);
+-        /* Deepstack: tap l's rows join the hidden state at the vision slots after layer l. */
+-        if (m.media && nmm > 0 && l < m.vit.n_ds)
+-            RAD_ISSUE_N(c, m.op_ds[l], nmm, brows(m.vit.b_ds[l], nmm),
++    /* A remote encoder's rows are already in `ext_cond` (te_buf.b_tx): only txt_in runs. */
++    if (!m.external) {
++        m.te_buf.step_embed(c, batch->token_ids, T);
++        const int64_t nmm = batch->n_mm_rows;
++        if (m.media && nmm > 0)
++            RAD_ISSUE_N(c, m.op_mm, nmm, brows(m.vit.b_out, nmm),
+                         praw(batch->mm_rows, RAD_I32, nmm), brows(m.te_buf.b_tx, T));
++        const RadOperand pos = praw2(batch->rope_pos, RAD_I32, 3, T);
++        const RadOperand cu = praw(batch->cu_seqlens, RAD_I32, 2);
++        for (int64_t l = 0; l < (int64_t)m.te.size(); ++l) {
++            m.te[(size_t)l].step(c, g, m.te_buf, T, pos, cu);
++            /* Deepstack: tap l's rows join the hidden state at the vision slots after layer l. */
++            if (m.media && nmm > 0 && l < m.vit.n_ds)
++                RAD_ISSUE_N(c, m.op_ds[l], nmm, brows(m.vit.b_ds[l], nmm),
++                            praw(batch->mm_rows, RAD_I32, nmm), brows(m.te_buf.b_tx, T));
++        }
+     }
+     RAD_ISSUE(c, m.op_txn, brows(m.te_buf.b_tx, T), RAD_W(m.w_txn), brows(m.b_txa, T));
+     RAD_ISSUE(c, m.op_tx1, brows(m.b_txa, T), RAD_W(m.w_tx1), brows(m.b_txb, T));
 -- 
 2.53.0
 

@@ -1,4 +1,4 @@
-From 618c8da6ac32e96b3fcd7dfbb6ad008e9c308fa1 Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Jagtesh Chadha <27375+jagtesh@users.noreply.github.com>
 Date: Fri, 4 Dec 2026 03:34:42 +0000
 Subject: [PATCH] mossimage: conditioning from a remote encoder
@@ -14,14 +14,14 @@ must equal transformer.text_dim as before.
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 Radman: candidate
 ---
- arch/mossimage/mossimage.cpp | 25 +++++++++++++++++++------
- 1 file changed, 19 insertions(+), 6 deletions(-)
+ arch/mossimage/mossimage.cpp | 32 +++++++++++++++++++++++---------
+ 1 file changed, 23 insertions(+), 9 deletions(-)
 
 diff --git a/arch/mossimage/mossimage.cpp b/arch/mossimage/mossimage.cpp
-index e67a6b2d..759a67e4 100644
+index 02fe549f..8bd4344a 100644
 --- a/arch/mossimage/mossimage.cpp
 +++ b/arch/mossimage/mossimage.cpp
-@@ -119,6 +119,10 @@ struct Model {
+@@ -120,6 +120,10 @@ struct Model {
      Geom  gt{}, gd{};
      int64_t max_tok = 0;
      int64_t cond_rows = kMaxCond;
@@ -32,8 +32,8 @@ index e67a6b2d..759a67e4 100644
      int64_t pass_rows = 0;
      /* The delta net's geometry, which only the trunk's declare reads and only its step needs:
       * 16 key and 32 value heads of 128, one convolution of 8192 channels, `conv_width` 4. */
-@@ -985,7 +989,7 @@ static int declare_unused(RadBuilder* b, const RadModelMeta* meta, Model& m) {
-                    ? RAD_OK : RAD_E_INVAL;
+@@ -768,7 +772,7 @@ static int declare_unused(RadBuilder* b, const RadModelMeta* meta, Model& m) {
+         return plain(nm.f("%s.bias", dn), nm.ckpt("%s.bias", src), { *shape.begin() }, grp);
      };
      const char* vp = "visual";
 -    if (rad_meta_geti(meta, "vision_config.depth", 0) > 0) {
@@ -41,7 +41,7 @@ index e67a6b2d..759a67e4 100644
          const int64_t depth = rad_meta_geti(meta, "vision_config.depth", 0);
          const int64_t w = rad_meta_geti(meta, "vision_config.hidden_size", 1152);
          const int64_t ff = rad_meta_geti(meta, "vision_config.intermediate_size", 4304);
-@@ -1183,6 +1187,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
+@@ -893,6 +897,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
      m = Model{};
      m.nm = Names(ctx->scope);
      RAD_ARCH_TRY(check_format(meta));
@@ -49,25 +49,30 @@ index e67a6b2d..759a67e4 100644
      /* The trunk's geometry: text_encoder/config.json is the container's model config, so its bare
       * keys (and their `text_config.` aliases) are the Qwen3.5 language model's. */
      RAD_ARCH_TRY(geom_from(m.gt, meta, ctx, "bf16", RAD_BF16));
-@@ -1232,7 +1237,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
+@@ -942,16 +947,17 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
       * states it for the DiT's linears and the trunk's first feed-forward for the trunk's, so the
       * two networks need not agree (the text refiner between them is bf16 in every container). */
      m.dit.resize((size_t)gd.n_layer);
 -    m.te.resize((size_t)m.gt.n_layer);
 +    if (!m.external) m.te.resize((size_t)m.gt.n_layer);
-     {
-         LinearQ& probe = m.dit[0].qkv;
-         RAD_ARCH_TRY(probe.probe(b, nm, gd, "dit.blk.0.attn_qkv",
-@@ -1246,7 +1251,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
-         m.i8 = known && (linear_is_w8h(e) || linear_is_wnh(e));
-         if (m.i8) m.g8 = linear_w8h_group(e);
-     }
--    {
-+    if (!m.external) {
-         LinearQ& probe = m.te[0].gate_up;
-         RAD_ARCH_TRY(probe.probe(b, nm, m.gt, "te.blk.0.ffn_gate_up",
-                                  { nm.ckpt("language_model.layers.0.mlp.gate_proj.weight"),
-@@ -1280,7 +1285,15 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
+     RAD_ARCH_TRY(dit_probe_quant(b, nm, gd, m.dit[0].qkv, "dit.blk.0.attn_qkv",
+                                  { nm.ckpt("transformer.layers.0.proj.q.weight"),
+                                    nm.ckpt("transformer.layers.0.proj.k.weight"),
+                                    nm.ckpt("transformer.layers.0.proj.v.weight") },
+                                  &gd.w_bf16, &m.i8, &m.g8));
+-    RAD_ARCH_TRY(dit_probe_quant(b, nm, m.gt, m.te[0].gate_up, "te.blk.0.ffn_gate_up",
+-                                 { nm.ckpt("language_model.layers.0.mlp.gate_proj.weight"),
+-                                   nm.ckpt("language_model.layers.0.mlp.up_proj.weight") },
+-                                 &m.gt.w_bf16, &m.i8t, &m.g8t));
++    if (!m.external)
++        RAD_ARCH_TRY(dit_probe_quant(b, nm, m.gt, m.te[0].gate_up, "te.blk.0.ffn_gate_up",
++                                     { nm.ckpt("language_model.layers.0.mlp.gate_proj.weight"),
++                                       nm.ckpt("language_model.layers.0.mlp.up_proj.weight") },
++                                     &m.gt.w_bf16, &m.i8t, &m.g8t));
+ 
+     m.C = rad_meta_geti(meta, "transformer.latent_channels", 128);
+     if (m.C != 4 * rad_meta_geti(meta, "vae.latent_channels", 32)) {
+@@ -975,7 +981,15 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
       * `transformer.` or ComfyUI's `diffusion_model.`, so no module needs an alias. The trunk takes
       * no adapters (the trainers keep the text encoder frozen). */
      RAD_ARCH_TRY(lora_names(b, "transformer.", kLoraDiffusionSpellings, {}));
@@ -84,7 +89,7 @@ index e67a6b2d..759a67e4 100644
      RAD_ARCH_TRY(declare_txt(b, meta, m));
      RAD_ARCH_TRY(declare_dit(b, meta, m));
      RAD_ARCH_TRY(declare_vae(b, meta, m));
-@@ -1355,7 +1368,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
+@@ -1050,7 +1064,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
               m.gt.rank, m.gt.world, (long long)m.gt.n_layer, (long long)m.gt.n_head,
               (long long)m.gt.n_head_kv, (long long)gd.n_layer, (long long)gd.n_head,
               (long long)gd.n_ff, gd.w_bf16 ? "bf16" : m.i8 ? "rotated int8" : "another format",
@@ -93,7 +98,7 @@ index e67a6b2d..759a67e4 100644
               (long long)m.cond_rows, (long long)m.max_tok);
      return RAD_OK;
  }
-@@ -1559,7 +1572,7 @@ static void step_cond(RadCtx* c, const RadBatch* batch, const Model& m) {
+@@ -1254,7 +1268,7 @@ static void step_cond(RadCtx* c, const RadBatch* batch, const Model& m) {
      const int64_t T = batch->n_tok, D = m.gd.n_embd;
      const int64_t store_rows = 2 * kMaxLanes * m.cond_rows;
      write_text_positions(c, m, T);

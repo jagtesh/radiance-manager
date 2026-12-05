@@ -1,8 +1,8 @@
-From 0f2c5b681b62ad84ec1459162bdfa155fced27ac Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Jagtesh Chadha <27375+jagtesh@users.noreply.github.com>
 Date: Fri, 4 Dec 2026 03:00:11 +0000
-Subject: [PATCH 24/24] lora: krea2_lokr_mx, a full-factor LoKr through its
- site's MXFP4 GEMM (--lora-fast)
+Subject: [PATCH] lora: krea2_lokr_mx, a full-factor LoKr through its site's
+ MXFP4 GEMM (--lora-fast)
 
 The exact LoKr path runs B shrinks a module on the LoRA rows: krea2's default stack denoises in
 15.5 s at 768x768 against 2.9 s without it. With --lora-fast on (off by default), a module whose
@@ -27,7 +27,7 @@ Radman: carry
 ---
  core/build/rad_build.h     |   5 +
  core/build/rad_builder.cpp |   9 ++
- core/config.cpp            |  13 ++
+ core/config.cpp            |  14 ++
  core/engine_lora.cpp       |  12 +-
  core/lora/config.h         |   5 +
  core/lora/lokr.cpp         | 270 ++++++++++++++++++++++++++++++++++---
@@ -37,12 +37,12 @@ Radman: carry
  core/runtime/ctx.h         |   2 +
  core/runtime/issue.cpp     |  66 +++++++++
  tests/config_test.cpp      |   1 +
- 12 files changed, 505 insertions(+), 23 deletions(-)
+ 12 files changed, 506 insertions(+), 23 deletions(-)
  create mode 100644 core/lora/mxfp4.cpp
  create mode 100644 core/lora/mxfp4.h
 
 diff --git a/core/build/rad_build.h b/core/build/rad_build.h
-index 3b75a939..c4408a40 100644
+index 78b54bc1..3eb540e3 100644
 --- a/core/build/rad_build.h
 +++ b/core/build/rad_build.h
 @@ -118,6 +118,10 @@ public:
@@ -56,7 +56,7 @@ index 3b75a939..c4408a40 100644
      int         op_resolved  (rad_op h) const;
      int         op_declared  (const char* op) const;
      int         decl_name_map(const RadNameMap* m);
-@@ -225,6 +229,7 @@ private:
+@@ -230,6 +234,7 @@ private:
      std::vector<std::string> errors_;
      int  status_ = RAD_OK;
      bool finished_ = false;
@@ -65,7 +65,7 @@ index 3b75a939..c4408a40 100644
      std::string scope_;
  
 diff --git a/core/build/rad_builder.cpp b/core/build/rad_builder.cpp
-index dd44ab3c..d2fddee0 100644
+index c7ae8abe..ff24b26c 100644
 --- a/core/build/rad_builder.cpp
 +++ b/core/build/rad_builder.cpp
 @@ -693,6 +693,8 @@ rad_op Builder::decl_op(const char* opname, const RadParam* p, int n_p,
@@ -92,43 +92,30 @@ index dd44ab3c..d2fddee0 100644
      if (h == 0 || h >= prog_.ops.size()) return 0;
      const OpInfo& o = prog_.ops[h];
 diff --git a/core/config.cpp b/core/config.cpp
-index 432f132a..585418cc 100644
+index 9c34f010..12e190af 100644
 --- a/core/config.cpp
 +++ b/core/config.cpp
-@@ -166,6 +166,10 @@ static const Flag g_flags[] = {
-     { "--max-lora-rank",      "R",      "the rank each slot is sized for (default 16 for a text\n"
-     "                                    model, 64 for a generator); a text model's larger adapter is\n"
-     "                                    refused, a generator's larger combination truncated"},
-+    { "--lora-fast",          "MODE",   "off (default) | on -- a generator's full-factor LoKr runs\n"
-+    "                                    through its site's MXFP4 GEMM (krea2_lokr_mx) where it fits:\n"
-+    "                                    ~3x faster at Krea2's shapes, W2 rounded to MXFP4. Off is\n"
-+    "                                    the exact path"},
-     { "--lora-target-modules", "LIST",  "comma-separated HF module leaf names adapters may\n"
-     "                                    target (q_proj,k_proj,...). Default: what the --lora\n"
-     "                                    adapters target. Needed with --max-loras and no --lora"},
-@@ -915,6 +919,14 @@ int config_parse(int argc, char** argv, Config* c) {
-         else if (S("--lora-dir"))              { if (!(v = need(i))) return RAD_E_INVAL; c->lora.dir = v; }
-         else if (S("--max-loras"))             { if (!num(0, 64, &c->lora.max_loras)) return RAD_E_INVAL; }
-         else if (S("--max-lora-rank"))         { if (!num(1, 512, &c->lora.max_rank)) return RAD_E_INVAL; }
-+        else if (S("--lora-fast")) {
-+            if (!(v = need(i))) return RAD_E_INVAL;
-+            if (std::strcmp(v, "on") && std::strcmp(v, "off")) {
-+                RAD_ERR("--lora-fast takes on or off, not '%s'", v);
-+                return RAD_E_INVAL;
-+            }
-+            c->lora.fast = !std::strcmp(v, "on");
-+        }
-         else if (S("--lora-target-modules")) {
-             /* Module leaf names, as PEFT's target_modules lists them: a dotted path or a pattern
-              * would match no leaf and target nothing without a word. */
-@@ -1916,6 +1928,7 @@ const ShowRow kShow[] = {
-           return c.lora.enabled() ? num(c.lora.slots()) : std::string("0 (off)"); } },
-     { "--max-lora-rank",      [](const Config& c) {
-           return c.lora.max_rank > 0 ? num(c.lora.max_rank) : std::string("auto (16 text, 64 generator)"); } },
-+    { "--lora-fast",          [](const Config& c) { return std::string(c.lora.fast ? "on" : "off"); } },
-     { "--lora-target-modules", [](const Config& c) {
-           std::string o;
-           for (const std::string& t : c.lora.targets) o += (o.empty() ? "" : ",") + t;
+@@ -825,6 +825,20 @@ const std::vector<ConfigOpt>& config_opts() {
+                 [](const Config& c) {
+                     return c.lora.max_rank > 0 ? num_s(c.lora.max_rank) : std::string("auto (16 text, 64 generator)");
+                 }),
++        opt_custom("--lora-fast", "MODE",
++                "off (default) | on -- a generator's full-factor LoKr runs\n"
++                "                                    through its site's MXFP4 GEMM (krea2_lokr_mx) where it fits:\n"
++                "                                    ~3x faster at Krea2's shapes, W2 rounded to MXFP4. Off is\n"
++                "                                    the exact path",
++                [](const char* f, const char* v, Config* c, ParseCtx*) {
++                    if (std::strcmp(v, "on") && std::strcmp(v, "off")) {
++                        RAD_ERR("%s takes on or off, not '%s'", f, v);
++                        return false;
++                    }
++                    c->lora.fast = !std::strcmp(v, "on");
++                    return true;
++                },
++                [](const Config& c) { return onoff(c.lora.fast); }),
+         opt_custom("--lora-target-modules", "LIST",
+                 "comma-separated HF module leaf names adapters may\n"
+                 "                                    target (q_proj,k_proj,...). Default: what the --lora\n"
 diff --git a/core/engine_lora.cpp b/core/engine_lora.cpp
 index 2289dc36..134d4627 100644
 --- a/core/engine_lora.cpp
@@ -709,7 +696,7 @@ index 1dad6bf3..8fc4a03e 100644
          rad_buf slots = 0;
          int64_t rows = 0;
 diff --git a/core/runtime/ctx.h b/core/runtime/ctx.h
-index 342cbce3..31e8c283 100644
+index 545e6ce2..b634f77b 100644
 --- a/core/runtime/ctx.h
 +++ b/core/runtime/ctx.h
 @@ -493,6 +493,8 @@ private:
@@ -722,10 +709,10 @@ index 342cbce3..31e8c283 100644
      int  bind_routing();
      int  bind_profiling();
 diff --git a/core/runtime/issue.cpp b/core/runtime/issue.cpp
-index a6ed4c05..cfb68306 100644
+index 4a89fb1a..0777827a 100644
 --- a/core/runtime/issue.cpp
 +++ b/core/runtime/issue.cpp
-@@ -723,6 +723,13 @@ int Ctx::issue_lokr(rad_op h, const LoraIssueSite& s, const RadOperand& xa, cons
+@@ -714,6 +714,13 @@ int Ctx::issue_lokr(rad_op h, const LoraIssueSite& s, const RadOperand& xa, cons
      for (size_t at = 0; at < s.lokr.size();) {
          const LokrIssue& li = s.lokr[at];
          const LokrPool& lp = program_->lokr_pools[(size_t)li.pool];
@@ -739,7 +726,7 @@ index a6ed4c05..cfb68306 100644
          const int64_t nq = lp.B / lp.G, qE = lp.w2_cols(), qC = lp.w2_rows();
          const size_t begin = at;
          at += (size_t)nq;
-@@ -775,6 +782,65 @@ int Ctx::issue_lokr(rad_op h, const LoraIssueSite& s, const RadOperand& xa, cons
+@@ -766,6 +773,65 @@ int Ctx::issue_lokr(rad_op h, const LoraIssueSite& s, const RadOperand& xa, cons
      return RAD_OK;
  }
  

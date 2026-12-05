@@ -1,4 +1,4 @@
-From 7e089c0a09d565782113b9010e4ee41af9223af9 Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Jagtesh Chadha <27375+jagtesh@users.noreply.github.com>
 Date: Fri, 4 Dec 2026 04:39:04 +0000
 Subject: [PATCH] krea2: grounded edits in external mode (remote grounding,
@@ -18,10 +18,10 @@ Radman: carry
  1 file changed, 37 insertions(+), 13 deletions(-)
 
 diff --git a/arch/krea2/krea2.cpp b/arch/krea2/krea2.cpp
-index 80f7ac57..f9e091a8 100644
+index 07a388c6..9890c189 100644
 --- a/arch/krea2/krea2.cpp
 +++ b/arch/krea2/krea2.cpp
-@@ -262,6 +262,9 @@ struct Model {
+@@ -259,6 +259,9 @@ struct Model {
      Vae     enc{}, dec{};
      VImg    enc_out{};
      rad_buf b_enc_cu = 0, b_enc_norm = 0, b_enc_pack = 0, b_enc_embed = 0;
@@ -31,27 +31,24 @@ index 80f7ac57..f9e091a8 100644
      rad_op  op_enc_cu = 0, op_enc_norm = 0, op_enc_zero = 0, op_enc_pack = 0;
      rad_op  op_enc_project = 0, op_enc_store = 0;
      std::string enc_mean, enc_std;
-@@ -1113,7 +1116,8 @@ static int declare_reference_tokens(RadBuilder* b, const RadModelMeta* meta, Mod
+@@ -929,12 +932,13 @@ static int declare_reference_tokens(RadBuilder* b, const RadModelMeta* meta, Mod
                                              RAD_STR("mul", m.enc_std.c_str()),
                                              RAD_STR("add", m.enc_mean.c_str()),
                                              RAD_STR("mode", "inv"), RAD_STR("dtype", "bf16")),
 -                                 RAD_NOWEIGHTS), {m.enc_out.buf}, {m.b_enc_norm});
 +                                 RAD_NOWEIGHTS), {m.external ? m.b_ext_ref : m.enc_out.buf},
 +                         {m.b_enc_norm});
-     m.op_enc_zero = rw(b, RAD_OP(b, "fill",
-                                  RAD_PARAMS(RAD_RANGE("M", 1, N), RAD_INT("n", C),
-                                             RAD_STR("dtype", "bf16"), RAD_F64("value", 0.0)),
-@@ -1133,7 +1137,7 @@ static int declare_reference_tokens(RadBuilder* b, const RadModelMeta* meta, Mod
-                                              RAD_INT("stride", 2 * m.store_rows),
-                                              RAD_STR("dtype", "bf16")),
-                                   RAD_NOWEIGHTS), {m.b_enc_embed, m.b_store}, {m.b_store});
+     m.op_enc_zero    = dit_fill(b, N, C, 0.0, m.b_enc_pack);
+     m.op_enc_pack    = dit_s2d_pack(b, N, Z, C, m.b_enc_norm, m.b_enc_pack);
+     m.op_enc_project = gemm_bias_op(b, N, D, C, m.w_imgin, m.b_imgin, m.b_enc_pack, m.b_enc_embed);
+     m.op_enc_store   = dit_lane_store(b, N, D, 2 * m.store_rows, "bf16", m.b_enc_embed, m.b_store);
 -    return m.op_enc_cu && m.op_enc_norm && m.op_enc_zero && m.op_enc_pack &&
 +    return (m.op_enc_cu || m.external) && m.op_enc_norm && m.op_enc_zero && m.op_enc_pack &&
             m.op_enc_project && m.op_enc_store
                 ? RAD_OK : RAD_E_INVAL;
  }
-@@ -1359,10 +1363,17 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
-         if (m.i8) m.g8 = linear_w8h_group(e);
+@@ -1137,10 +1141,17 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
+         gd.mxfp4 = gf.mxfp4 = known && linear_is_mxfp4(e);
      }
  
 -    const bool references = has_reference_encoder(meta) && !m.external;
@@ -72,7 +69,7 @@ index 80f7ac57..f9e091a8 100644
          m.max_refs = reference_count(ctx->gen_max_refs);
          if (m.max_refs > kMaxReferences) {
              std::fprintf(stderr, "radiance: krea2: --image-gen-max-refs supports at most two references\n");
-@@ -1392,7 +1403,12 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
+@@ -1170,7 +1181,12 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
      }
      RAD_ARCH_TRY(declare_fusion(b, meta, m));
      RAD_ARCH_TRY(declare_dit(b, meta, m));
@@ -86,7 +83,7 @@ index 80f7ac57..f9e091a8 100644
      if (m.max_refs) RAD_ARCH_TRY(declare_reference_tokens(b, meta, m));
      RAD_ARCH_TRY(declare_decoder(b, meta, m));
  
-@@ -1577,15 +1593,23 @@ static void step_cond(RadCtx* c, const RadBatch* batch, const Model& m) {
+@@ -1330,15 +1346,23 @@ static void step_cond(RadCtx* c, const RadBatch* batch, const Model& m) {
      const RadOperand lanes = praw(G->lane, RAD_I32, G->n_lane);
      RAD_ISSUE_N(c, m.op_store, P, brows(m.b_txt, P), lanes,
                  brow_slice(m.b_store, base, rows - base, Dd));
