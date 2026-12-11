@@ -1,4 +1,4 @@
-From 7e262f99fa87de153308e4d4009e46b9a133d857 Mon Sep 17 00:00:00 2001
+From a80f009947a2609e90ab94e3b11053eaf937c212 Mon Sep 17 00:00:00 2001
 From: Jagtesh Chadha <27375+jagtesh@users.noreply.github.com>
 Date: Fri, 4 Dec 2026 04:57:53 +0000
 Subject: [PATCH] gen: a pixel generator (an upscaler) -- one picture in, a
@@ -46,8 +46,8 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  core/server/server.h       |   4 +
  docs/GUIDE.md              |   2 +-
  tests/build_test.cpp       |  47 ++++++
- tests/gen_test.cpp         |  79 ++++++++++
- 15 files changed, 780 insertions(+), 14 deletions(-)
+ tests/gen_test.cpp         |  81 ++++++++++
+ 15 files changed, 782 insertions(+), 14 deletions(-)
  create mode 100644 core/gen/upscale.cpp
  create mode 100644 core/gen/upscale.h
 
@@ -1006,7 +1006,7 @@ index ccfa31a9a..543ed5ab3 100644
      NEED_PLUGIN(reg)
      Builder b(reg, make_meta(), make_ctx());
 diff --git a/tests/gen_test.cpp b/tests/gen_test.cpp
-index 8a8889623..7d4b3cba8 100644
+index 68b635e76..691cf0a18 100644
 --- a/tests/gen_test.cpp
 +++ b/tests/gen_test.cpp
 @@ -7,6 +7,7 @@ using namespace sched_fake;
@@ -1017,9 +1017,9 @@ index 8a8889623..7d4b3cba8 100644
  
  #include <cmath>
  #include <limits>
-@@ -1354,6 +1355,38 @@ RadGeneratorDecl ideogram_decl() {
-     return d;
- }
+@@ -1356,6 +1357,40 @@ RadGeneratorDecl ideogram_decl() {
+ 
+ }  /* namespace */
  
 +/* ================================================================== a pixel generator's tiler
 + * (gen/upscale.h): a nearest-neighbour "model" makes every tile's output known, so a picture larger
@@ -1053,10 +1053,12 @@ index 8a8889623..7d4b3cba8 100644
 +    };
 +}
 +
- }  /* namespace */
- 
++}  /* namespace */
++
  /* The quantile the logit-normal schedule reads, against bisection, tails included. */
-@@ -1449,4 +1482,50 @@ TEST(the_joint_layout_places_qwen_positions) {
+ TEST(ndtri_is_the_standard_normal_quantile) {
+     for (double p : { 1e-12, 1e-6, 0.001, 0.02425, 0.1, 0.25, 0.5, 0.6, 0.9, 0.97575, 0.999 })
+@@ -1449,4 +1484,50 @@ TEST(the_joint_layout_places_qwen_positions) {
      CHECK_OK(drv.done());
  }
  

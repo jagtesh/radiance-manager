@@ -6,7 +6,7 @@
 #   plugins/libradium/sdk.sh build/engine upstream build/radiance-sdk
 #   cmake -S plugins/esrgan -B build/esrgan -G Ninja -Dradiance_DIR=build/radiance-sdk/lib/cmake/radiance
 #   scripts/build-tree build/esrgan
-# The plugin lands in build/esrgan/radiance_home/architectures/libesrgan.so.
+# The plugin lands in build/esrgan/radiance_home/architectures/esrgan.so.
 cmake_minimum_required(VERSION 3.21)
 project(esrgan LANGUAGES CXX)
 find_package(radiance REQUIRED)

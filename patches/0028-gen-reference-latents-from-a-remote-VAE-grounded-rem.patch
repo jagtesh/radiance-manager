@@ -1,4 +1,4 @@
-From ce5c1a440e12e3735b2504319906b9897573819a Mon Sep 17 00:00:00 2001
+From d3cf6d96f26d8b50ad96372c4f895139b62c48d0 Mon Sep 17 00:00:00 2001
 From: Jagtesh Chadha <27375+jagtesh@users.noreply.github.com>
 Date: Fri, 4 Dec 2026 04:39:04 +0000
 Subject: [PATCH] gen: reference latents from a remote VAE, grounded remote
@@ -577,7 +577,7 @@ index 8ed3a7df4..92ac0ec02 100644
          { "--lora", { "a=/adapters/a" } },
          { "--lora-dir", { "/" } },
 diff --git a/tests/gen_test.cpp b/tests/gen_test.cpp
-index 1e51a1fec..8a8889623 100644
+index 1e51a1fec..68b635e76 100644
 --- a/tests/gen_test.cpp
 +++ b/tests/gen_test.cpp
 @@ -376,6 +376,28 @@ TEST(remote_rows_place_pictures_at_their_slots) {
@@ -600,7 +600,7 @@ index 1e51a1fec..8a8889623 100644
 +    CHECK_EQ(L.rows, (int64_t)10);
 +    const float aligned_x = L.rope_f[(size_t)(2 * L.rows + 6)];
 +    REQUIRE_EQ(gen::build_joint_layout(b, 0, 1.0, false, { { 2, 2 } }, &L, &why, true, 4, 6, {},
-+                                       true),
++                                       RAD_GEN_ROPE_GRID, true),
 +               (int)RAD_OK);
 +    CHECK_EQ(L.rope_f[(size_t)(2 * L.rows + 6)] - aligned_x, 4.0f);   /* 6 - (6 - 2) / 2 */
 +    CHECK_EQ(L.rope_f[(size_t)(L.rows + 6)], 1.0f);                   /* dy (4 - 2) / 2, row 0 */
