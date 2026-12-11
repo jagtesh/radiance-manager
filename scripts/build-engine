@@ -55,6 +55,15 @@ for PL in "$ROOT"/plugins/*/; do
         -Dradiance_DIR="$ROOT/build/radiance-sdk/lib/cmake/radiance" \
         -DCMAKE_HIP_COMPILER="$ROCM_PATH/lib/llvm/bin/clang++" >/dev/null
     "$ROOT/scripts/build-tree" "$ROOT/build/$N"
+    # Upstream 2.9 also claims esrgan. Keep the Radman implementation for the existing
+    # upscaler containers and install it in the same slot so the engine sees one claimant.
+    if [ "$N" = esrgan ] && [ -f "$OUT/radiance_home/architectures/esrgan.so" ]; then
+        cp -p "$ROOT/build/$N/radiance_home/architectures/libesrgan.so" \
+            "$OUT/radiance_home/architectures/esrgan.so"
+        rm -f "$OUT/radiance_home/architectures/libesrgan.so"
+        echo "build-engine: plugin $N"
+        continue
+    fi
     for D in kernels architectures quantizers; do
         [ -d "$ROOT/build/$N/radiance_home/$D" ] && cp -p "$ROOT/build/$N/radiance_home/$D"/*.so "$OUT/radiance_home/$D/"
     done
