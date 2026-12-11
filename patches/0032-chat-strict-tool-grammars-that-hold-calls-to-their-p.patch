@@ -1,4 +1,4 @@
-From 6b22cf6aa4934831b79201548c514205640b8ebd Mon Sep 17 00:00:00 2001
+From 27b58e40ddf1399fe9465e766a06f26ba5d836ad Mon Sep 17 00:00:00 2001
 From: Jagtesh Chadha <27375+jagtesh@users.noreply.github.com>
 Date: Fri, 4 Dec 2026 00:40:13 +0000
 Subject: [PATCH] chat: strict tool grammars that hold calls to their parameter
@@ -42,23 +42,23 @@ Radman: candidate
  core/server/oai_responses.cpp |   1 +
  core/server/server.cpp        |   1 +
  core/server/server.h          |   2 +
- core/text/chatfmt.cpp         | 102 +++++++++++++--
+ core/text/chatfmt.cpp         | 174 ++++++++++++++++++------
  core/text/chatfmt.h           |   5 +
  core/text/tool_schema.cpp     | 193 +++++++++++++++++++++++++++
  core/text/tool_schema.h       |  23 ++++
  tests/config_test.cpp         |  12 +-
  tests/server_test.cpp         |  56 ++++++++
  tests/tool_schema_test.cpp    | 240 ++++++++++++++++++++++++++++++++++
- 19 files changed, 677 insertions(+), 10 deletions(-)
+ 19 files changed, 719 insertions(+), 40 deletions(-)
  create mode 100644 core/text/tool_schema.cpp
  create mode 100644 core/text/tool_schema.h
  create mode 100644 tests/tool_schema_test.cpp
 
 diff --git a/core/config.cpp b/core/config.cpp
-index cfc8a6c9..e95e7fd7 100644
+index 92a51ab7d..dcd0ee647 100644
 --- a/core/config.cpp
 +++ b/core/config.cpp
-@@ -1585,6 +1585,14 @@ const std::vector<ConfigOpt>& config_opts() {
+@@ -1595,6 +1595,14 @@ const std::vector<ConfigOpt>& config_opts() {
                  "                                    none: it stays inline in content",
                  &Config::reasoning_format, { "auto", "none" }, "auto or none"),
  
@@ -74,10 +74,10 @@ index cfc8a6c9..e95e7fd7 100644
                  &Config::http_threads, 4, INT32_MAX, "auto (one a hardware thread, at least 4)"),
          opt_int_s("--read-timeout", "S", "seconds a client may go silent while sending a request (default 30)",
 diff --git a/core/engine_server.cpp b/core/engine_server.cpp
-index f434f3e2..c6ed5f6e 100644
+index c78571cb7..cf2186c55 100644
 --- a/core/engine_server.cpp
 +++ b/core/engine_server.cpp
-@@ -514,6 +514,7 @@ int Engine::run_server() {
+@@ -527,6 +527,7 @@ int Engine::run_server() {
      }
      o.model_path = cfg_.model;
      o.default_reasoning_effort = cfg_.reasoning_effort;
@@ -86,10 +86,10 @@ index f434f3e2..c6ed5f6e 100644
      o.default_thinking_budget = cfg_.thinking_token_budget;
      o.thinking_wrapup = cfg_.thinking_wrapup;
 diff --git a/core/rad_core.h b/core/rad_core.h
-index e5e45a5d..88f34321 100644
+index 61adfcc8d..7c9d874d2 100644
 --- a/core/rad_core.h
 +++ b/core/rad_core.h
-@@ -1538,6 +1538,11 @@ struct Config {
+@@ -1557,6 +1557,11 @@ struct Config {
      /* The chat endpoint's default `reasoning_effort`, empty for the template's own default.
       * Passed through verbatim: the legal set belongs to the template. */
      std::string reasoning_effort;
@@ -102,10 +102,10 @@ index e5e45a5d..88f34321 100644
       * sees it. */
      std::map<std::string, std::string> reasoning_effort_map;
 diff --git a/core/server/admin.cpp b/core/server/admin.cpp
-index 2ea9ae24..730c5ff3 100644
+index 40c973129..469837cdf 100644
 --- a/core/server/admin.cpp
 +++ b/core/server/admin.cpp
-@@ -426,6 +426,7 @@ json Server::capabilities() const {
+@@ -428,6 +428,7 @@ json Server::capabilities() const {
       * whatever its conditioning network's processor would take. */
      const bool img = opt_.image_model || opt_.video_model || opt_.shape_model || opt_.filter_model;
      caps["grammar"]   = !img && !rerank && deps_.grammar != nullptr;
@@ -114,7 +114,7 @@ index 2ea9ae24..730c5ff3 100644
       * /v1/embeddings. */
      caps["embedding"] = deps_.embed != nullptr && !rerank && opt_.decision_type != "laya" &&
 diff --git a/core/server/bridges.h b/core/server/bridges.h
-index 27e115a0..2fc05293 100644
+index f383271f9..3724c1a06 100644
 --- a/core/server/bridges.h
 +++ b/core/server/bridges.h
 @@ -687,6 +687,7 @@ public:
@@ -125,7 +125,7 @@ index 27e115a0..2fc05293 100644
              built_key += opt.parallel_tool_calls ? '\x01' : '\x00';
              std::lock_guard<std::mutex> lk(built_mu_);
              const auto it = built_.find(built_key);
-@@ -717,6 +718,8 @@ public:
+@@ -718,6 +719,8 @@ public:
              gq.extract_reasoning   = opt.reasoning_format != "none";
              gq.require_call        = calls && opt.tool_choice == "required";
              gq.only_tool           = opt.tool_name;
@@ -135,7 +135,7 @@ index 27e115a0..2fc05293 100644
              std::string gerr;
              if (chat_format_grammar(f, gq, &g, &gerr) < 0) {
 diff --git a/core/server/iface.h b/core/server/iface.h
-index 92e891bf..3ea7c63c 100644
+index 3d62b44b3..a4abb8525 100644
 --- a/core/server/iface.h
 +++ b/core/server/iface.h
 @@ -331,6 +331,7 @@ struct ChatRenderOptions {
@@ -147,10 +147,10 @@ index 92e891bf..3ea7c63c 100644
      std::string json_schema;                 /* a response_format schema, as JSON text, or "" */
      std::string reasoning_format = "auto";
 diff --git a/core/server/oai.cpp b/core/server/oai.cpp
-index 8fbed337..e794d3be 100644
+index 6d45c3162..d1569c4a2 100644
 --- a/core/server/oai.cpp
 +++ b/core/server/oai.cpp
-@@ -2390,6 +2390,13 @@ int parse_chat_request(const std::string& body, const OaiDeps& d, const OaiLimit
+@@ -2392,6 +2392,13 @@ int parse_chat_request(const std::string& body, const OaiDeps& d, const OaiLimit
                                 "expected {\"type\":\"function\",\"function\":{\"name\":...}}");
                  return RAD_E_INVAL;
              }
@@ -164,7 +164,7 @@ index 8fbed337..e794d3be 100644
              tools.push_back(std::move(tool));
          }
          out->n_tools = (int)tools.size();
-@@ -2472,10 +2479,26 @@ int parse_chat_request(const std::string& body, const OaiDeps& d, const OaiLimit
+@@ -2474,10 +2481,26 @@ int parse_chat_request(const std::string& body, const OaiDeps& d, const OaiLimit
          }
      }
      out->tools_present = !tools.empty();
@@ -191,7 +191,7 @@ index 8fbed337..e794d3be 100644
      opt.tool_name = named;
      opt.parallel_tool_calls = parallel;
      const bool agp_named = b.contains("add_generation_prompt") && !b.at("add_generation_prompt").is_null();
-@@ -2585,6 +2608,11 @@ int parse_chat_request(const std::string& body, const OaiDeps& d, const OaiLimit
+@@ -2595,6 +2618,11 @@ int parse_chat_request(const std::string& body, const OaiDeps& d, const OaiLimit
          return RAD_E_INVAL;
      }
  
@@ -204,10 +204,10 @@ index 8fbed337..e794d3be 100644
       * unconstrained. */
      if (render.grammar.empty() && !(opt.grammar.empty() && opt.json_schema.empty())) {
 diff --git a/core/server/oai.h b/core/server/oai.h
-index 1960115c..1bd5b7df 100644
+index dc4c77221..d7ba6a2e3 100644
 --- a/core/server/oai.h
 +++ b/core/server/oai.h
-@@ -228,6 +228,10 @@ struct OaiLimits {
+@@ -230,6 +230,10 @@ struct OaiLimits {
       * finish_reason "length". Most OpenAI clients never send the field. Applied only when the
       * request says nothing, so a caller always wins. */
      std::string default_reasoning_effort;
@@ -219,7 +219,7 @@ index 1960115c..1bd5b7df 100644
      /* The words the chat template accepts as `reasoning_effort`, found at startup by rendering
       * each known word (Server::probe_reasoning_efforts). Empty when the template takes any word
 diff --git a/core/server/oai_anthropic.cpp b/core/server/oai_anthropic.cpp
-index aa6d46af..31d32c1c 100644
+index aa6d46aff..31d32c1c6 100644
 --- a/core/server/oai_anthropic.cpp
 +++ b/core/server/oai_anthropic.cpp
 @@ -650,6 +650,7 @@ int anthropic_to_chat(const std::string& body, const OaiLimits& lim, std::string
@@ -231,7 +231,7 @@ index aa6d46af..31d32c1c 100644
          }
          o["tools"] = std::move(tools);
 diff --git a/core/server/oai_responses.cpp b/core/server/oai_responses.cpp
-index 4e1586f9..03140e6e 100644
+index 4e1586f9e..03140e6ec 100644
 --- a/core/server/oai_responses.cpp
 +++ b/core/server/oai_responses.cpp
 @@ -297,6 +297,7 @@ int responses_to_chat(const std::string& body, const OaiLimits& lim, std::string
@@ -243,10 +243,10 @@ index 4e1586f9..03140e6e 100644
              if (!space.empty() && ns) (*ns)[flat] = { space, name };
              return RAD_OK;
 diff --git a/core/server/server.cpp b/core/server/server.cpp
-index ae38d6c2..f2f3f2ca 100644
+index 36b3d9ff5..4c30a1be2 100644
 --- a/core/server/server.cpp
 +++ b/core/server/server.cpp
-@@ -46,6 +46,7 @@ Server::Server(const Deps& d, const ServerOptions& o)
+@@ -47,6 +47,7 @@ Server::Server(const Deps& d, const ServerOptions& o)
      lim_.allow_audio = opt_.allow_audio;
      lim_.supports_logprobs = opt_.supports_logprobs;
      lim_.default_reasoning_effort = opt_.default_reasoning_effort;
@@ -255,10 +255,10 @@ index ae38d6c2..f2f3f2ca 100644
      lim_.reasoning_effort_budgets = opt_.reasoning_effort_budgets;
      lim_.thinking_wrapup = opt_.thinking_wrapup;
 diff --git a/core/server/server.h b/core/server/server.h
-index ed71284e..662bfc8e 100644
+index 20402ab71..310aab1cb 100644
 --- a/core/server/server.h
 +++ b/core/server/server.h
-@@ -211,6 +211,8 @@ struct ServerOptions {
+@@ -228,6 +228,8 @@ struct ServerOptions {
      /* Deployment default for `reasoning_effort`; empty for the template's own. See
       * OaiLimits::default_reasoning_effort. */
      std::string default_reasoning_effort;
@@ -268,7 +268,7 @@ index ed71284e..662bfc8e 100644
       * OaiLimits::default_thinking_budget. */
      int64_t     default_thinking_budget = -1;
 diff --git a/core/text/chatfmt.cpp b/core/text/chatfmt.cpp
-index 087fb116..8eb46ab8 100644
+index abb44a800..684c0112e 100644
 --- a/core/text/chatfmt.cpp
 +++ b/core/text/chatfmt.cpp
 @@ -1,5 +1,6 @@
@@ -278,7 +278,7 @@ index 087fb116..8eb46ab8 100644
  
  #include "rad_builder.h"
  
-@@ -883,6 +884,14 @@ int chat_format_grammar(const ChatFormat& f, const ChatGrammarRequest& req, Chat
+@@ -898,6 +899,14 @@ int chat_format_grammar(const ChatFormat& f, const ChatGrammarRequest& req, Chat
      const ojson& tools = req.tools ? *req.tools : none;
      const bool has_tools = f.has_tools() && tools.is_array() && !tools.empty();
      const bool has_rf = req.json_schema && req.json_schema->is_object() && !req.json_schema->empty();
@@ -293,7 +293,7 @@ index 087fb116..8eb46ab8 100644
      if (req.require_call && (has_rf || !has_tools)) {
          if (why)
              *why = has_rf ? "a required tool call and a response format cannot both be the "
-@@ -965,11 +974,19 @@ int chat_format_grammar(const ChatFormat& f, const ChatGrammarRequest& req, Chat
+@@ -980,11 +989,19 @@ int chat_format_grammar(const ChatFormat& f, const ChatGrammarRequest& req, Chat
          out->lazy = false;
          return RAD_OK;
      }
@@ -314,7 +314,7 @@ index 087fb116..8eb46ab8 100644
  
      try {
          out->text = build_grammar([&](const common_grammar_builder& b) {
-@@ -1031,33 +1048,65 @@ int chat_format_grammar(const ChatFormat& f, const ChatGrammarRequest& req, Chat
+@@ -1046,79 +1063,131 @@ int chat_format_grammar(const ChatFormat& f, const ChatGrammarRequest& req, Chat
                  const auto& fn = tool.at("function");
                  const std::string name = fn.at("name");
                  if (!req.only_tool.empty() && name != req.only_tool) continue;
@@ -384,32 +384,106 @@ index 087fb116..8eb46ab8 100644
                      /* An optional argument no value satisfies (`false`, or the `not` of an
                       * always-true schema, e.g. Arktype or TypeBox `never`) gets no arm; a model
                       * that writes it reaches the undeclared arm. The template path does the same
-@@ -1068,13 +1117,21 @@ int chat_format_grammar(const ChatFormat& f, const ChatGrammarRequest& req, Chat
-                     /* A format whose tag types the value writes the JSON tag before a JSON
-                      * value; the string tag otherwise. */
-                     const std::string* vprefix = &f.arg_value_prefix;
--                    if (f.other_value != ChatValue::Json || info.resolves_to_string(pschema)) {
--                        value = wrap(rule_ref(value_text));
-+                    if ((!strict && f.other_value != ChatValue::Json) || info.resolves_to_string(pschema)) {
-+                        value = strict ? leaf(strict_tool_string(pschema, trim_ws(f.arg_value_suffix)))
-+                                       : wrap(rule_ref(value_text));
-                     } else {
-+                        if (strict && f.other_value != ChatValue::Json && !f.typed_tags())
-+                            throw std::invalid_argument("strict non-string arguments require a JSON-valued tool format");
-+                        if (strict) {
+                      * (vendor/patches/0012, 0014). A required one goes through the schema and is
+                      * refused there by name. */
+                     if (!required.count(pname) && info.unsatisfiable(pschema)) continue;
+-                    const uint8_t types = f.other_value == ChatValue::Json
+-                                              ? info.allowed_types(pschema)
+-                                              : uint8_t(COMMON_SCHEMA_TYPE_STRING);
+-                    const bool can_string = (types & COMMON_SCHEMA_TYPE_STRING) != 0;
+-                    const uint8_t non_string = types & ~COMMON_SCHEMA_TYPE_STRING;
+                     G open_arg = wrap(seq({ lit(f.arg_prefix), wrap(lit(pname)),
+                                             lit(f.arg_name_suffix) }));
+                     G arm;
+-                    if (f.other_value != ChatValue::Json ||
+-                        (can_string && non_string == COMMON_SCHEMA_TYPE_NONE)) {
+-                        arm = wrap(seq({ open_arg, lit(f.arg_value_prefix),
+-                                         wrap(rule_ref(value_text)),
++                    if (strict) {
++                        const std::string* prefix = &f.arg_value_prefix;
++                        G value;
++                        if (info.resolves_to_string(pschema)) {
++                            value = leaf(strict_tool_string(pschema, trim_ws(f.arg_value_suffix)));
++                        } else {
++                            if (f.other_value != ChatValue::Json && !f.typed_tags())
++                                throw std::invalid_argument("strict non-string arguments require a JSON-valued tool format");
 +                            strict_tool_json_literals(pschema);
 +                            strict_json_in_tags = true;
++                            json_rules = COMMON_SCHEMA_TYPE_ALL;
++                            const std::string sch = b.add_schema(
++                                "tool-" + name + "-arg-" + pname + "-schema", pschema);
++                            value = seq({ wrap(leaf(sch)), space() });
++                            if (f.typed_tags()) prefix = &f.arg_json_value_prefix;
 +                        }
-                         typed = true;
-                         const std::string sch = b.add_schema(
-                             "tool-" + name + "-arg-" + pname + "-schema", pschema);
--                        value = alt({ seq({ wrap(leaf(sch)), space() }), wrap(rule_ref(value_text)) });
-+                        value = strict ? seq({ wrap(leaf(sch)), space() })
-+                                       : alt({ seq({ wrap(leaf(sch)), space() }), wrap(rule_ref(value_text)) });
-                         if (f.typed_tags()) vprefix = &f.arg_json_value_prefix;
++                        arm = wrap(seq({ open_arg, lit(*prefix), value,
+                                          wrap(lit(f.arg_value_suffix)) }));
+                     } else {
+-                        const std::string sch = b.add_schema(
+-                            "tool-" + name + "-arg-" + pname + "-schema", pschema);
+-                        G json_val = alt({ seq({ wrap(leaf(sch)), space() }),
+-                                           wrap(rule_ref(value_text)) });
+-                        if (!can_string || types == COMMON_SCHEMA_TYPE_ALL) {
+-                            json_rules = COMMON_SCHEMA_TYPE_ALL;
+-                            const std::string& vprefix = f.typed_tags() ? f.arg_json_value_prefix
+-                                                                        : f.arg_value_prefix;
+-                            arm = wrap(seq({ open_arg, lit(vprefix), json_val,
+-                                             wrap(lit(f.arg_value_suffix)) }));
+-                        } else if (f.typed_tags()) {
+-                            json_rules = COMMON_SCHEMA_TYPE_ALL;
+-                            /* A mixed union under typed tags may carry either tag: the string tag
+-                             * for raw text, or the JSON tag for a typed value. */
+-                            G str_branch = seq({ lit(f.arg_value_prefix),
+-                                                 wrap(rule_ref(value_text)) });
+-                            G json_branch = seq({ lit(f.arg_json_value_prefix), json_val });
+-                            arm = wrap(seq({ open_arg, alt({ str_branch, json_branch }),
++                        const uint8_t types = f.other_value == ChatValue::Json
++                                                  ? info.allowed_types(pschema)
++                                                  : uint8_t(COMMON_SCHEMA_TYPE_STRING);
++                        const bool can_string = (types & COMMON_SCHEMA_TYPE_STRING) != 0;
++                        const uint8_t non_string = types & ~COMMON_SCHEMA_TYPE_STRING;
++                        if (f.other_value != ChatValue::Json ||
++                            (can_string && non_string == COMMON_SCHEMA_TYPE_NONE)) {
++                            arm = wrap(seq({ open_arg, lit(f.arg_value_prefix),
++                                             wrap(rule_ref(value_text)),
+                                              wrap(lit(f.arg_value_suffix)) }));
+                         } else {
+-                            json_rules |= (non_string & (COMMON_SCHEMA_TYPE_OBJECT |
+-                                                         COMMON_SCHEMA_TYPE_ARRAY))
+-                                              ? uint8_t(COMMON_SCHEMA_TYPE_ALL)
+-                                              : non_string;
+-                            arm = wrap(seq({ open_arg, lit(f.arg_value_prefix), json_val,
+-                                             wrap(lit(f.arg_value_suffix)) }));
++                            const std::string sch = b.add_schema(
++                                "tool-" + name + "-arg-" + pname + "-schema", pschema);
++                            G json_val = alt({ seq({ wrap(leaf(sch)), space() }),
++                                               wrap(rule_ref(value_text)) });
++                            if (!can_string || types == COMMON_SCHEMA_TYPE_ALL) {
++                                json_rules = COMMON_SCHEMA_TYPE_ALL;
++                                const std::string& vprefix = f.typed_tags() ? f.arg_json_value_prefix
++                                                                            : f.arg_value_prefix;
++                                arm = wrap(seq({ open_arg, lit(vprefix), json_val,
++                                                 wrap(lit(f.arg_value_suffix)) }));
++                            } else if (f.typed_tags()) {
++                                json_rules = COMMON_SCHEMA_TYPE_ALL;
++                                /* A mixed union under typed tags may carry either tag: the string tag
++                                 * for raw text, or the JSON tag for a typed value. */
++                                G str_branch = seq({ lit(f.arg_value_prefix),
++                                                     wrap(rule_ref(value_text)) });
++                                G json_branch = seq({ lit(f.arg_json_value_prefix), json_val });
++                                arm = wrap(seq({ open_arg, alt({ str_branch, json_branch }),
++                                                 wrap(lit(f.arg_value_suffix)) }));
++                            } else {
++                                json_rules |= (non_string & (COMMON_SCHEMA_TYPE_OBJECT |
++                                                             COMMON_SCHEMA_TYPE_ARRAY))
++                                                  ? uint8_t(COMMON_SCHEMA_TYPE_ALL)
++                                                  : non_string;
++                                arm = wrap(seq({ open_arg, lit(f.arg_value_prefix), json_val,
++                                                 wrap(lit(f.arg_value_suffix)) }));
++                            }
+                         }
                      }
-                     G arm = wrap(seq({ wrap(seq({ lit(f.arg_prefix), wrap(lit(pname)),
-@@ -1087,12 +1144,17 @@ int chat_format_grammar(const ChatFormat& f, const ChatGrammarRequest& req, Chat
+                     /* The builder numbers a name taken by a different rule (tools or arguments
+@@ -1127,12 +1196,17 @@ int chat_format_grammar(const ChatFormat& f, const ChatGrammarRequest& req, Chat
                      const std::string rule =
                          b.add_rule("tool-" + name + "-arg-" + pname, render(arm));
                      (required.count(pname) ? req_arms : opt_arms).push_back(rule_ref(rule));
@@ -428,7 +502,7 @@ index 087fb116..8eb46ab8 100644
                      G tag = f.typed_tags() ? alt({ lit(f.arg_value_prefix),
                                                     lit(f.arg_json_value_prefix) })
                                             : lit(f.arg_value_prefix);
-@@ -1109,6 +1171,7 @@ int chat_format_grammar(const ChatFormat& f, const ChatGrammarRequest& req, Chat
+@@ -1149,6 +1223,7 @@ int chat_format_grammar(const ChatFormat& f, const ChatGrammarRequest& req, Chat
                  G args = eps();
                  if (!req_arms.empty()) args = seq({ any_arg, rep(seq({ space(), any_arg }), 0, -1) });
                  else if (!opt_arms.empty()) args = seq({ eps(), rep(seq({ space(), any_arg }), 0, -1) });
@@ -436,7 +510,7 @@ index 087fb116..8eb46ab8 100644
  
                  /* Without a suffix the name ends where its arguments or close begin. */
                  G open = wrap(seq({ lit(f.name_prefix), wrap(lit(name)),
-@@ -1179,6 +1242,27 @@ int chat_format_grammar(const ChatFormat& f, const ChatGrammarRequest& req, Chat
+@@ -1219,6 +1294,27 @@ int chat_format_grammar(const ChatFormat& f, const ChatGrammarRequest& req, Chat
                  b.add_rule("root", "tool-call");
              }
          });
@@ -465,7 +539,7 @@ index 087fb116..8eb46ab8 100644
          if (why) *why = e.what();
          return RAD_E_INVAL;
 diff --git a/core/text/chatfmt.h b/core/text/chatfmt.h
-index 00e48bb0..9babe910 100644
+index 00e48bb04..9babe9109 100644
 --- a/core/text/chatfmt.h
 +++ b/core/text/chatfmt.h
 @@ -226,6 +226,11 @@ struct ChatGrammarRequest {
@@ -482,7 +556,7 @@ index 00e48bb0..9babe910 100644
  struct ChatGrammar {
 diff --git a/core/text/tool_schema.cpp b/core/text/tool_schema.cpp
 new file mode 100644
-index 00000000..b5173905
+index 000000000..b51739050
 --- /dev/null
 +++ b/core/text/tool_schema.cpp
 @@ -0,0 +1,193 @@
@@ -681,7 +755,7 @@ index 00000000..b5173905
 +}  // namespace rad
 diff --git a/core/text/tool_schema.h b/core/text/tool_schema.h
 new file mode 100644
-index 00000000..5bc7b986
+index 000000000..5bc7b9860
 --- /dev/null
 +++ b/core/text/tool_schema.h
 @@ -0,0 +1,23 @@
@@ -709,7 +783,7 @@ index 00000000..5bc7b986
 +
 +}  /* namespace rad */
 diff --git a/tests/config_test.cpp b/tests/config_test.cpp
-index 5d10892e..7b6a1e01 100644
+index 28cd49f41..ada9b48b4 100644
 --- a/tests/config_test.cpp
 +++ b/tests/config_test.cpp
 @@ -122,6 +122,16 @@ TEST(thinking_reminder_cadence_rejects_nonpositive_or_noninteger_cli_values) {
@@ -729,7 +803,7 @@ index 5d10892e..7b6a1e01 100644
  TEST(an_empty_api_key_is_refused) {
      CHECK_EQ(parse_fresh({ "--api-key", "" }), RAD_E_INVAL);
      Config c;
-@@ -782,7 +792,7 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
+@@ -784,7 +794,7 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
          { "--max-n", { "4" } }, { "--max-queued-requests", { "4096" } },
          { "--max-stop-strings", { "8" } }, { "--max-stop-bytes", { "256" } },
          { "--chat-template-kwargs", { "{\"enable_thinking\": false}" } },
@@ -739,7 +813,7 @@ index 5d10892e..7b6a1e01 100644
          { "--keep-alive-timeout", { "2" } }, { "--max-body-mib", { "64" } },
          { "--retry-after", { "2" } }, { "--image-min-pixels", { "1024" } },
 diff --git a/tests/server_test.cpp b/tests/server_test.cpp
-index 597a6c09..8c44c885 100644
+index eea5579fe..ad4fe52f3 100644
 --- a/tests/server_test.cpp
 +++ b/tests/server_test.cpp
 @@ -1468,6 +1468,62 @@ TEST(preserve_thinking_at_the_top_level_reaches_the_template) {
@@ -807,7 +881,7 @@ index 597a6c09..8c44c885 100644
      f.sched.reply = "TOOL:a:{}";
 diff --git a/tests/tool_schema_test.cpp b/tests/tool_schema_test.cpp
 new file mode 100644
-index 00000000..bc6b1ae5
+index 000000000..bc6b1ae53
 --- /dev/null
 +++ b/tests/tool_schema_test.cpp
 @@ -0,0 +1,240 @@
