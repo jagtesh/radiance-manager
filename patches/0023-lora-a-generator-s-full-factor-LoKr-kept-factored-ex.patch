@@ -1,4 +1,4 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From a2aa244bf8529d684da8fa29b5486a0d6675e3d7 Mon Sep 17 00:00:00 2001
 From: Jagtesh Chadha <27375+jagtesh@users.noreply.github.com>
 Date: Fri, 4 Dec 2026 02:32:39 +0000
 Subject: [PATCH] lora: a generator's full-factor LoKr kept factored, exact
@@ -31,7 +31,7 @@ example_style_v2 0.9, 768x768, 8 steps, seed 7) is bit-identical to radium's exa
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 Radman: candidate
 ---
- core/engine_lora.cpp   |  26 +++-
+ core/engine_lora.cpp   |  41 +++++--
  core/lora/adapter.cpp  |   4 +-
  core/lora/adapter.h    |   6 +-
  core/lora/declare.cpp  |  20 ++++
@@ -40,23 +40,23 @@ Radman: candidate
  core/rad_core.h        |  36 ++++++
  core/runtime/ctx.h     |   2 +
  core/runtime/issue.cpp |  78 +++++++++++-
- 9 files changed, 490 insertions(+), 8 deletions(-)
+ 9 files changed, 500 insertions(+), 13 deletions(-)
  create mode 100644 core/lora/lokr.cpp
  create mode 100644 core/lora/lokr.h
 
 diff --git a/core/engine_lora.cpp b/core/engine_lora.cpp
-index cfcbc899..2289dc36 100644
+index 519d6a8c..512ce079 100644
 --- a/core/engine_lora.cpp
 +++ b/core/engine_lora.cpp
-@@ -12,6 +12,7 @@
-  * or the least recently used one no request holds, and later ones find it there. */
+@@ -13,6 +13,7 @@
  #include "engine_priv.h"
  #include "engine_hostmem.h"
+ #include "lora/library.h"
 +#include "lora/lokr.h"
  #include "lora/lora.h"
  #include "rad_plugin.h"
  
-@@ -694,10 +695,15 @@ int Engine::gen_lora_request(const std::vector<LoraUse>& uses_in, int32_t* slot,
+@@ -806,12 +807,18 @@ int Engine::gen_lora_request(const std::vector<LoraUse>& uses_in, int32_t* slot,
          }
          ss.push_back({uses[i].name, source.file, uses[i].weight});
      }
@@ -65,15 +65,39 @@ index cfcbc899..2289dc36 100644
 +    int64_t n_full_lokr = 0;
 +    for (const lora::Strength& a : ss)
 +        for (const lora::FileModule& m : a.file->modules()) n_full_lokr += lora::is_full_lokr(m);
-     const int rank = cfg_.lora.rank(true);
+     const auto t_comp0 = std::chrono::steady_clock::now();
+     std::map<std::string, std::vector<float>> biases;
+     std::vector<std::string> bias_skipped;
+     RAD_TRY(lora::compose_biases(*lora_keys_, ss, gen_bias_modules_, &bias_skipped, &biases, err));
+ 
+-    bool want_separable = !validate_only && biases.empty() && lora::can_separate_scales(*lora_keys_, ss, rank);
++    bool want_separable = !validate_only && biases.empty() && n_full_lokr == 0 &&
++                          lora::can_separate_scales(*lora_keys_, ss, rank);
+     if (want_separable) {
+         std::set<std::string> mixers;
+         for (const auto& r : ranks_)
+@@ -835,19 +842,23 @@ int Engine::gen_lora_request(const std::vector<LoraUse>& uses_in, int32_t* slot,
+ 
      std::map<std::string, lora::Composite> comp;
      lora::ComposeReport rep;
--    RAD_TRY(lora::compose(*lora_keys_, ss, rank, &comp, &rep, err));
-+    RAD_TRY(lora::compose(*lora_keys_, ss, rank, &comp, &rep, err, /*separate_full_lokr=*/true));
-     std::map<std::string, std::vector<float>> biases;
-     RAD_TRY(lora::compose_biases(*lora_keys_, ss, gen_bias_modules_, &rep.skipped, &biases, err));
+-    RAD_TRY(lora::compose(*lora_keys_, compose_ss, rank, &comp, &rep, err));
++    RAD_TRY(lora::compose(*lora_keys_, compose_ss, rank, &comp, &rep, err,
++                          /*separate_full_lokr=*/true));
+     rep.skipped.insert(rep.skipped.end(), bias_skipped.begin(), bias_skipped.end());
+-    /* Release safetensors snapshots before packing allocates the packed pools. */
++    /* Release safetensors snapshots before packing allocates the packed pools, unless
++     * copy_full_lokr below still needs them. */
+     compose_ss.clear();
+-    ss.clear();
+-    ss.shrink_to_fit();
+-    for (auto& source : sources) source.file.reset();
++    if (n_full_lokr == 0) {
++        ss.clear();
++        ss.shrink_to_fit();
++        for (auto& source : sources) source.file.reset();
++    }
      if (validate_only && (!rep.unplaced.empty() || !rep.skipped.empty())) {
-@@ -705,7 +711,7 @@ int Engine::gen_lora_request(const std::vector<LoraUse>& uses_in, int32_t* slot,
+         *err = "adapter combination is incompatible: " +
                 (!rep.unplaced.empty() ? rep.unplaced.front() : rep.skipped.front());
          return RAD_E_INVAL;
      }
@@ -82,7 +106,7 @@ index cfcbc899..2289dc36 100644
          *err = "none of the adapters' modules is a module of this model" +
                 (rep.unplaced.empty() ? std::string() : " (" + rep.unplaced[0] + ")");
          return RAD_E_NOTFOUND;
-@@ -763,6 +769,19 @@ int Engine::gen_lora_request(const std::vector<LoraUse>& uses_in, int32_t* slot,
+@@ -938,6 +949,19 @@ int Engine::gen_lora_request(const std::vector<LoraUse>& uses_in, int32_t* slot,
              if (p * S + (size_t)sl < P.lora_rused.size())
                  P.lora_rused[p * S + (size_t)sl] = packed[ri][p].empty ? 0 : (int32_t)packed[ri][p].r_used;
      }
@@ -100,12 +124,12 @@ index cfcbc899..2289dc36 100644
 +    const double ms_lokr =
 +        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_lokr).count();
      lora_table_.publish(sl, key, "");
-     const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-     std::string n;
-@@ -779,6 +798,9 @@ int Engine::gen_lora_request(const std::vector<LoraUse>& uses_in, int32_t* slot,
-                  rep.worst_module.c_str());
-     RAD_INFO("lora: slot %d <- %s: %lld modules (%lld exact) in %.0f ms%s%s", sl, key.c_str(),
-              (long long)rep.modules, (long long)rep.exact, ms, n.empty() ? "" : "; ", n.c_str());
+     const auto t_done = std::chrono::steady_clock::now();
+     const double ms        = std::chrono::duration<double, std::milli>(t_done - t0).count();
+@@ -950,6 +974,9 @@ int Engine::gen_lora_request(const std::vector<LoraUse>& uses_in, int32_t* slot,
+              "(open %.0f / compose %.0f / pack %.0f / upload %.0f ms)%s%s",
+              sl, key.c_str(), (long long)rep.modules, (long long)rep.exact, ms,
+              open_ms, comp_ms, pack_ms, upload_ms, n.empty() ? "" : "; ", n.c_str());
 +    if (lokr_sites > 0)
 +        RAD_INFO("lokr: slot %d: %lld full-factor modules at %lld sites, factored and exact (%.0f ms of the above)",
 +                 sl, (long long)n_full_lokr, (long long)lokr_sites, ms_lokr);
@@ -113,10 +137,10 @@ index cfcbc899..2289dc36 100644
      if (lora_table_.acquire(key, slot, &uid, hold) != RAD_OK) {
          *err = "the combination's slot was taken back before the request could hold it; retry";
 diff --git a/core/lora/adapter.cpp b/core/lora/adapter.cpp
-index b2eb8a17..0599d5f6 100644
+index 71f129e0..d65f39a6 100644
 --- a/core/lora/adapter.cpp
 +++ b/core/lora/adapter.cpp
-@@ -868,7 +868,8 @@ int compose_biases(const KeyMap& km, const std::vector<Strength>& ads,
+@@ -946,7 +946,8 @@ bool can_separate_scales(const KeyMap& km, const std::vector<Strength>& ads, int
  }
  
  int compose(const KeyMap& km, const std::vector<Strength>& ads, int max_rank,
@@ -125,8 +149,8 @@ index b2eb8a17..0599d5f6 100644
 +            bool separate_full_lokr) {
      out->clear();
      *rep = ComposeReport{};
-     std::map<std::string, std::vector<Part>> by;
-@@ -877,6 +878,7 @@ int compose(const KeyMap& km, const std::vector<Strength>& ads, int max_rank,
+     std::map<std::string, std::vector<PartRef>> by;
+@@ -956,6 +957,7 @@ int compose(const KeyMap& km, const std::vector<Strength>& ads, int max_rank,
          for (const auto& [t, why] : s.file->skipped()) rep->skipped.push_back(s.name + ": " + t + ": " + why);
          if (s.weight == 0.0) continue;
          for (const FileModule& fm : s.file->modules()) {
@@ -135,10 +159,10 @@ index b2eb8a17..0599d5f6 100644
              const std::vector<Target> ts = km.resolve(fm.key, &why);
              if (ts.empty()) { rep->unplaced.push_back(s.name + ": " + fm.key + ": " + why); continue; }
 diff --git a/core/lora/adapter.h b/core/lora/adapter.h
-index 9e759d6d..74d386d3 100644
+index 7e04d559..3a85e9cb 100644
 --- a/core/lora/adapter.h
 +++ b/core/lora/adapter.h
-@@ -189,9 +189,11 @@ struct Composite {
+@@ -195,9 +195,11 @@ bool can_separate_scales(const KeyMap& km, const std::vector<Strength>& ads, int
  
  /* The sum of the adapters' deltas per checkpoint module, at most `max_rank` each. Unplaced
   * modules are reported, not refused, as UIs do. RAD_E_SHAPE when a module's shape disagrees with
@@ -153,7 +177,7 @@ index 9e759d6d..74d386d3 100644
  /* The packer's view of a composite (scale 1: the strengths and alphas are folded into B): a
   * module under its own name where a site reads it whole, and each of its row pieces under the
 diff --git a/core/lora/declare.cpp b/core/lora/declare.cpp
-index 805d2b69..6455a9ee 100644
+index bdc8a96b..2d67a202 100644
 --- a/core/lora/declare.cpp
 +++ b/core/lora/declare.cpp
 @@ -1,5 +1,6 @@
@@ -163,7 +187,7 @@ index 805d2b69..6455a9ee 100644
  #include "build/rad_build.h"
  #include "rad_internal.h"
  
-@@ -258,6 +259,12 @@ int lora_declare(Builder& b, const LoraDeclare& d) {
+@@ -261,6 +262,12 @@ int lora_declare(Builder& b, const LoraDeclare& d) {
          P.lora_rows_n = rows;
      }
  
@@ -176,7 +200,7 @@ index 805d2b69..6455a9ee 100644
      /* ---- the two ops behind each targeted GEMM */
      P.lora_sites.clear();
      int n_refused = 0;
-@@ -375,6 +382,10 @@ int lora_declare(Builder& b, const LoraDeclare& d) {
+@@ -378,6 +385,10 @@ int lora_declare(Builder& b, const LoraDeclare& d) {
                  prev = rv;
              }
          }
@@ -187,7 +211,7 @@ index 805d2b69..6455a9ee 100644
          is.gemm = gh; is.shrink = hs; is.expand = he;
          is.opd_a = (int8_t)oa;
          is.opd_a_scale = (int8_t)(coded ? oas : -1);
-@@ -390,6 +401,15 @@ int lora_declare(Builder& b, const LoraDeclare& d) {
+@@ -393,6 +404,15 @@ int lora_declare(Builder& b, const LoraDeclare& d) {
          P.lora_sites.push_back(is);
      }
      if (n_refused) return RAD_E_UNSUPPORTED;
@@ -542,10 +566,10 @@ index 00000000..7b0d0b66
 +}  /* namespace lora */
 +}  /* namespace rad */
 diff --git a/core/rad_core.h b/core/rad_core.h
-index 21b8e202..1dad6bf3 100644
+index eb7aec14..b3053da9 100644
 --- a/core/rad_core.h
 +++ b/core/rad_core.h
-@@ -330,7 +330,16 @@ inline int64_t conv_window_entries(const RadKVGroupDecl& d, int64_t n_spec) {
+@@ -354,7 +354,16 @@ inline int64_t conv_window_entries(const RadKVGroupDecl& d, int64_t n_spec) {
  /* One targeted GEMM of a runtime-LoRA program (core/lora/), as the issue path needs it: the two ops
   * the core appended for it, where the gemm's activation and output are in its operand list, and
   * the buffers the appended ops read. Built once at declare. */
@@ -562,8 +586,8 @@ index 21b8e202..1dad6bf3 100644
      uint32_t gemm = 0, shrink = 0, expand = 0;     /* op handles */
      int8_t   opd_a = -1, opd_a_scale = -1, opd_y = -1;   /* positions in the GEMM's schema */
      uint32_t a_dtype = 0, y_dtype = 0;             /* what the appended ops were declared for */
-@@ -350,6 +359,28 @@ struct LoraPool {
-     rad_buf     a = 0, b = 0, scale = 0;
+@@ -374,6 +383,28 @@ struct LoraPool {
+     rad_buf     a = 0, b = 0, scale = 0, r_scale = 0;
      int64_t     R = 0, K = 0, N = 0, S = 0;
  };
 +/* One full-factor LoKr module of one adapter file at one site's weight (core/lora/lokr.h): W1
@@ -591,7 +615,7 @@ index 21b8e202..1dad6bf3 100644
  /* The f32 intermediate t = A.x of one rank capacity R, one per lane (lane 1 runs beside lane 0). */
  struct LoraScratch {
      int64_t R = 0;
-@@ -413,6 +444,11 @@ public:
+@@ -437,6 +468,11 @@ public:
      /* A generator's slots pack each combination's ranks from j = 0: the ranks pool p takes in
       * slot s at [p * S + s], 0 for a pool the combination does not reach (no adapter op runs). */
      std::vector<int32_t>       lora_rused;
@@ -604,10 +628,10 @@ index 21b8e202..1dad6bf3 100644
          rad_buf slots = 0;
          int64_t rows = 0;
 diff --git a/core/runtime/ctx.h b/core/runtime/ctx.h
-index b8b59ca9..545e6ce2 100644
+index 4127f2ec..b203481b 100644
 --- a/core/runtime/ctx.h
 +++ b/core/runtime/ctx.h
-@@ -491,6 +491,8 @@ private:
+@@ -519,6 +519,8 @@ private:
      int  bind_weights();
      int  bind_ops();
      int  issue_lora(rad_op h, const RadOperand* opd, int n_opd, int64_t n);
@@ -617,10 +641,10 @@ index b8b59ca9..545e6ce2 100644
      int  bind_routing();
      int  bind_profiling();
 diff --git a/core/runtime/issue.cpp b/core/runtime/issue.cpp
-index 26608de8..4a89fb1a 100644
+index f3d31670..6bb8503e 100644
 --- a/core/runtime/issue.cpp
 +++ b/core/runtime/issue.cpp
-@@ -648,8 +648,11 @@ int Ctx::issue_lora(rad_op h, const RadOperand* opd, int n_opd, int64_t n) {
+@@ -664,8 +664,11 @@ int Ctx::issue_lora(rad_op h, const RadOperand* opd, int n_opd, int64_t n) {
      if (gen) {
          const size_t ui = (size_t)s.pool * (size_t)pool.S + (size_t)gen_lora_slot_;
          const int64_t used = ui < program_->lora_rused.size() ? program_->lora_rused[ui] : s.R;
@@ -634,7 +658,7 @@ index 26608de8..4a89fb1a 100644
              if (s.R_v[v] >= used) { sh_op = s.shrink_v[v]; ex_op = s.expand_v[v]; rv = s.R_v[v]; }
      }
      RadOperand         xs   = s.opd_a_scale >= 0 && s.opd_a_scale < n_opd ? opd[s.opd_a_scale]
-@@ -666,7 +669,7 @@ int Ctx::issue_lora(rad_op h, const RadOperand* opd, int n_opd, int64_t n) {
+@@ -682,7 +685,7 @@ int Ctx::issue_lora(rad_op h, const RadOperand* opd, int n_opd, int64_t n) {
          sw = sd.rank >= 2 ? sd.shape[sd.rank - 1] : 1;
      }
      const int64_t xw = xd.rank >= 2 ? xd.shape[xd.rank - 1] : 0;
@@ -643,7 +667,7 @@ index 26608de8..4a89fb1a 100644
          const int64_t nc = std::min(step, n - c);
          RadOperand x = xa, y = ya, a_s = xs;
          if (c > 0) {
-@@ -691,6 +694,75 @@ int Ctx::issue_lora(rad_op h, const RadOperand* opd, int n_opd, int64_t n) {
+@@ -710,6 +713,75 @@ int Ctx::issue_lora(rad_op h, const RadOperand* opd, int n_opd, int64_t n) {
          rc = issue_body((rad_op)ex_op, ex, 5, nc);
          if (rc < 0) return rc;
      }

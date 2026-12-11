@@ -1,4 +1,4 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From c4dfc10c22744d37ffe2eb9c0bd3988e5d914400 Mon Sep 17 00:00:00 2001
 From: Jagtesh Chadha <27375+jagtesh@users.noreply.github.com>
 Date: Fri, 4 Dec 2026 00:34:14 +0000
 Subject: [PATCH] sample: a loop guard that closes or escapes a reply that
@@ -32,18 +32,18 @@ Radman: candidate
  core/engine.cpp          |   1 +
  core/rad_core.h          |   3 +
  core/sample/loop_guard.h | 150 +++++++++++++++++++++++++++++++++++++++
- core/sample/sampler.cpp  |  71 ++++++++++++++++--
+ core/sample/sampler.cpp  |  76 ++++++++++++++++++--
  core/sample/sampler.h    |  13 ++++
  tests/config_test.cpp    |   1 +
  tests/sample_test.cpp    | 113 ++++++++++++++++++++++++++++-
- 8 files changed, 365 insertions(+), 5 deletions(-)
+ 8 files changed, 367 insertions(+), 8 deletions(-)
  create mode 100644 core/sample/loop_guard.h
 
 diff --git a/core/config.cpp b/core/config.cpp
-index 12fba132..47718c75 100644
+index 9f44896e..449007d0 100644
 --- a/core/config.cpp
 +++ b/core/config.cpp
-@@ -1056,6 +1056,24 @@ const std::vector<ConfigOpt>& config_opts() {
+@@ -1229,6 +1229,24 @@ const std::vector<ConfigOpt>& config_opts() {
                  "                                    requests, the same output law, other tokens than off for a fixed\n"
                  "                                    seed",
                  &Config::draft_coupling, "on", "off", "off or on"),
@@ -69,10 +69,10 @@ index 12fba132..47718c75 100644
                  "token (default, alias rowwise) | block | traversal -- how a coupled draft chain is\n"
                  "                                    verified: token decides each row on its own (maximal coupling);\n"
 diff --git a/core/engine.cpp b/core/engine.cpp
-index 568b7f6a..524abcfb 100644
+index ae75c861..3231217b 100644
 --- a/core/engine.cpp
 +++ b/core/engine.cpp
-@@ -910,6 +910,7 @@ int Engine::declare_sampler(int rank, RadBuilder* b, int64_t logits_width, bool
+@@ -1281,6 +1281,7 @@ int Engine::declare_sampler(int rank, RadBuilder* b, int64_t logits_width, bool
      sc.draft_coupling = cfg_.draft_coupling;
      sc.draft_verify_block = cfg_.draft_verify_block;
      sc.draft_verify_traversal = cfg_.draft_verify_traversal;
@@ -81,10 +81,10 @@ index 568b7f6a..524abcfb 100644
  
      /* Where the chain writes the sampled ids. The engine declares it because rad-kbench drives the
 diff --git a/core/rad_core.h b/core/rad_core.h
-index d5076a6f..a0d99a49 100644
+index d6f19be4..46498850 100644
 --- a/core/rad_core.h
 +++ b/core/rad_core.h
-@@ -1279,6 +1279,9 @@ struct Config {
+@@ -1404,6 +1404,9 @@ struct Config {
       * tokens than token-wise, and it needs --draft-coupling on. */
      bool        draft_verify_block = false;
      bool        draft_verify_traversal = false;
@@ -251,10 +251,10 @@ index 00000000..0a0bd3db
 +
 +}  /* namespace rad */
 diff --git a/core/sample/sampler.cpp b/core/sample/sampler.cpp
-index a0e7ca4e..e45837b5 100644
+index 87fee9c4..f583bc41 100644
 --- a/core/sample/sampler.cpp
 +++ b/core/sample/sampler.cpp
-@@ -747,8 +747,70 @@ int Sampler::build_step(const std::vector<Request*>& reqs, int64_t step) {
+@@ -765,8 +765,70 @@ int Sampler::build_step(const std::vector<Request*>& reqs, int64_t step) {
  
      for (Request* r : reqs) {
          if (!r) continue;
@@ -326,7 +326,7 @@ index a0e7ca4e..e45837b5 100644
  
          if (n_pos > 1 && !allows_speculation(r->id)) {
              RAD_ERR("sampler: request %llu has %d draft tokens and a constraining grammar that "
-@@ -772,7 +834,7 @@ int Sampler::build_step(const std::vector<Request*>& reqs, int64_t step) {
+@@ -790,7 +852,7 @@ int Sampler::build_step(const std::vector<Request*>& reqs, int64_t step) {
  
          auto it = seqs_.find(r->id);
          SeqState* st = it == seqs_.end() ? nullptr : &it->second;
@@ -335,27 +335,33 @@ index a0e7ca4e..e45837b5 100644
  
          /* The window is walked, then rewound: position k is masked against the state after
           * accepting drafts 0..k-1. The push happens even when the grammar is not yet
-@@ -793,7 +855,7 @@ int Sampler::build_step(const std::vector<Request*>& reqs, int64_t step) {
+@@ -811,8 +873,8 @@ int Sampler::build_step(const std::vector<Request*>& reqs, int64_t step) {
  
          /* The reasoning budget is walked over the window like the grammar: position k is
           * judged by the committed reply plus drafts 0..k-1. */
--        const bool budget = st && sp.thinking_budget >= 0 && sp.reasoning.known();
-+        const bool budget = st && (sp.thinking_budget >= 0 || st->loop_close) && sp.reasoning.known();
+-        const bool bounded = st && (sp.thinking_min_tokens > 0 || sp.thinking_budget >= 0) &&
+-                             sp.reasoning.known();
++        const bool bounded = st && (sp.thinking_min_tokens > 0 || sp.thinking_budget >= 0 ||
++                                    st->loop_close) && sp.reasoning.known();
          ReasoningCount think;
-         if (budget) {
+         if (bounded) {
              if (st->think_seen > (size_t)n_out) {
-@@ -1067,7 +1129,8 @@ int Sampler::build_step(const std::vector<Request*>& reqs, int64_t step) {
-             }
+@@ -1090,10 +1152,10 @@ int Sampler::build_step(const std::vector<Request*>& reqs, int64_t step) {
              if (pushed) RAD_TRY(gr->rollback());   /* back to the committed state for the next row */
  
--            if (budget && think.inside() && think.body >= sp.thinking_budget)
-+            if (budget && think.inside() &&
-+                (st->loop_close || (sp.thinking_budget >= 0 && think.body >= sp.thinking_budget)))
-                 force_close(p, row, sp.reasoning.close);
+             if (bounded && think.inside()) {
+-                if (think.body < sp.thinking_min_tokens)
+-                    suppress_token(p, row, sp.reasoning.close);
+-                else if (sp.thinking_budget >= 0 && think.body >= sp.thinking_budget)
++                if (st->loop_close || (sp.thinking_budget >= 0 && think.body >= sp.thinking_budget))
+                     force_close(p, row, sp.reasoning.close);
++                else if (think.body < sp.thinking_min_tokens)
++                    suppress_token(p, row, sp.reasoning.close);
+             }
              if (!sp.suppress_tokens.empty()) suppress(p, row, sp.suppress_tokens);
  
 diff --git a/core/sample/sampler.h b/core/sample/sampler.h
-index 5e5c2b07..af435cbe 100644
+index 0e46a684..91782f5d 100644
 --- a/core/sample/sampler.h
 +++ b/core/sample/sampler.h
 @@ -82,6 +82,7 @@
@@ -393,10 +399,10 @@ index 5e5c2b07..af435cbe 100644
  
      /* Mask staged row `row` to the reasoning block's close token, once the budget is spent
 diff --git a/tests/config_test.cpp b/tests/config_test.cpp
-index ef2bfac5..87798570 100644
+index c5705393..68ffbe11 100644
 --- a/tests/config_test.cpp
 +++ b/tests/config_test.cpp
-@@ -682,6 +682,7 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
+@@ -715,6 +715,7 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
          { "--draft-probe-backoff", { "3" } }, { "--draft-hybrid", { "on" } },
          { "--draft-hybrid-match", { "12" } }, { "--dspark-walk", { "on" } },
          { "--draft-coupling", { "on" } }, { "--draft-verify", { "block" } },
@@ -405,10 +411,10 @@ index ef2bfac5..87798570 100644
          { "--draft-suffix-max", { "6" } }, { "--draft-suffix-min-score", { "0.4" } },
          { "--draft-depth", { "adaptive" } }, { "--draft-depth-max", { "5" } },
 diff --git a/tests/sample_test.cpp b/tests/sample_test.cpp
-index adb0e672..2a0b22f9 100644
+index 158e7871..b0caff6a 100644
 --- a/tests/sample_test.cpp
 +++ b/tests/sample_test.cpp
-@@ -1451,7 +1451,8 @@ struct HostChain {
+@@ -1455,7 +1455,8 @@ struct HostChain {
  
      HostChain(int64_t n_vocab, int64_t max_seqs, int max_spec, const VocabView* vocab = nullptr,
                int64_t max_candidates = 8, const char* second_plugin = nullptr,
@@ -418,7 +424,7 @@ index adb0e672..2a0b22f9 100644
          : nv(n_vocab) {
          /* libref alone: it is the implementation under test, and a directory scan would also
           * pick up whatever else was built beside it. */
-@@ -1497,6 +1498,7 @@ struct HostChain {
+@@ -1501,6 +1502,7 @@ struct HostChain {
          cfg.draft_coupling = draft_coupling;
          cfg.draft_verify_block = verify_block;
          cfg.draft_verify_traversal = verify_traversal;
@@ -426,7 +432,7 @@ index adb0e672..2a0b22f9 100644
          if (s.declare(&b, cfg) < 0) return;
          if (b.finish() < 0) return;
          prog = std::move(b.program());
-@@ -2281,6 +2283,115 @@ TEST(a_thinking_budget_forces_the_close_only_where_the_grammar_admits_it) {
+@@ -2344,6 +2346,115 @@ TEST(a_thinking_budget_forces_the_close_only_where_the_grammar_admits_it) {
      CHECK_EQ(tok[0], 0);
  }
  

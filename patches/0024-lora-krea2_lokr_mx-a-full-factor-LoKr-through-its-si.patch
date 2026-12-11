@@ -1,4 +1,4 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From c534ca3a83ef56119e948aa4e6be4aa5d49c4ea6 Mon Sep 17 00:00:00 2001
 From: Jagtesh Chadha <27375+jagtesh@users.noreply.github.com>
 Date: Fri, 4 Dec 2026 03:00:11 +0000
 Subject: [PATCH] lora: krea2_lokr_mx, a full-factor LoKr through its site's
@@ -42,13 +42,13 @@ Radman: carry
  create mode 100644 core/lora/mxfp4.h
 
 diff --git a/core/build/rad_build.h b/core/build/rad_build.h
-index 78b54bc1..3eb540e3 100644
+index 7636df4c..f201e385 100644
 --- a/core/build/rad_build.h
 +++ b/core/build/rad_build.h
-@@ -118,6 +118,10 @@ public:
+@@ -120,6 +120,10 @@ public:
      int         bind_layer_kv(int layer, rad_kvgroup g);
      rad_op      decl_op      (const char* op, const RadParam* p, int n_p,
-                               const rad_weight* w, int n_w);
+                               const rad_weight* w, int n_w, bool optional = false);
 +    /* decl_op without the schema's weights: an op whose weight operands the core passes as
 +     * buffers at issue (a full LoKr's W2 through its site's GEMM, core/lora/lokr.cpp). Core
 +     * only. */
@@ -56,7 +56,7 @@ index 78b54bc1..3eb540e3 100644
      int         op_resolved  (rad_op h) const;
      int         op_declared  (const char* op) const;
      int         decl_name_map(const RadNameMap* m);
-@@ -230,6 +234,7 @@ private:
+@@ -234,6 +238,7 @@ private:
      std::vector<std::string> errors_;
      int  status_ = RAD_OK;
      bool finished_ = false;
@@ -65,10 +65,10 @@ index 78b54bc1..3eb540e3 100644
      std::string scope_;
  
 diff --git a/core/build/rad_builder.cpp b/core/build/rad_builder.cpp
-index c7ae8abe..ff24b26c 100644
+index 302ef3d4..104f5798 100644
 --- a/core/build/rad_builder.cpp
 +++ b/core/build/rad_builder.cpp
-@@ -693,6 +693,8 @@ rad_op Builder::decl_op(const char* opname, const RadParam* p, int n_p,
+@@ -774,6 +774,8 @@ rad_op Builder::decl_op(const char* opname, const RadParam* p, int n_p,
              per_tab = rest / n_tab;
              tab_extra = rest % n_tab;
          }
@@ -77,8 +77,8 @@ index c7ae8abe..ff24b26c 100644
      } else if (n_w < w_req || n_w > w_max) {
          err(RAD_E_SCHEMA, "op '%s': %d weight operands declared, but the schema has %d (%d "
                            "required) among its %d operands", opname, n_w, w_max, w_req,
-@@ -836,6 +838,13 @@ int Builder::op_declared(const char* op) const {
-     return op && reg_.schema(op) ? 1 : 0;
+@@ -954,6 +956,13 @@ int Builder::op_declared(const char* op) const {
+     return 1;
  }
  
 +rad_op Builder::decl_op_detached(const char* opname, const RadParam* p, int n_p) {
@@ -92,10 +92,10 @@ index c7ae8abe..ff24b26c 100644
      if (h == 0 || h >= prog_.ops.size()) return 0;
      const OpInfo& o = prog_.ops[h];
 diff --git a/core/config.cpp b/core/config.cpp
-index 9c34f010..12e190af 100644
+index 230245fa..e0b6b108 100644
 --- a/core/config.cpp
 +++ b/core/config.cpp
-@@ -825,6 +825,20 @@ const std::vector<ConfigOpt>& config_opts() {
+@@ -961,6 +961,20 @@ const std::vector<ConfigOpt>& config_opts() {
                  [](const Config& c) {
                      return c.lora.max_rank > 0 ? num_s(c.lora.max_rank) : std::string("auto (16 text, 64 generator)");
                  }),
@@ -117,10 +117,10 @@ index 9c34f010..12e190af 100644
                  "comma-separated HF module leaf names adapters may\n"
                  "                                    target (q_proj,k_proj,...). Default: what the --lora\n"
 diff --git a/core/engine_lora.cpp b/core/engine_lora.cpp
-index 2289dc36..134d4627 100644
+index 512ce079..ed34d372 100644
 --- a/core/engine_lora.cpp
 +++ b/core/engine_lora.cpp
-@@ -778,8 +778,11 @@ int Engine::gen_lora_request(const std::vector<LoraUse>& uses_in, int32_t* slot,
+@@ -958,8 +958,11 @@ int Engine::gen_lora_request(const std::vector<LoraUse>& uses_in, int32_t* slot,
          rad_stream_destroy(st);
          if (rc < 0) return rc;
      }
@@ -134,9 +134,9 @@ index 2289dc36..134d4627 100644
      const double ms_lokr =
          std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_lokr).count();
      lora_table_.publish(sl, key, "");
-@@ -799,8 +802,9 @@ int Engine::gen_lora_request(const std::vector<LoraUse>& uses_in, int32_t* slot,
-     RAD_INFO("lora: slot %d <- %s: %lld modules (%lld exact) in %.0f ms%s%s", sl, key.c_str(),
-              (long long)rep.modules, (long long)rep.exact, ms, n.empty() ? "" : "; ", n.c_str());
+@@ -975,8 +978,9 @@ int Engine::gen_lora_request(const std::vector<LoraUse>& uses_in, int32_t* slot,
+              sl, key.c_str(), (long long)rep.modules, (long long)rep.exact, ms,
+              open_ms, comp_ms, pack_ms, upload_ms, n.empty() ? "" : "; ", n.c_str());
      if (lokr_sites > 0)
 -        RAD_INFO("lokr: slot %d: %lld full-factor modules at %lld sites, factored and exact (%.0f ms of the above)",
 -                 sl, (long long)n_full_lokr, (long long)lokr_sites, ms_lokr);
@@ -645,10 +645,10 @@ index 00000000..77795af3
 +
 +}  /* namespace rad::lora */
 diff --git a/core/rad_core.h b/core/rad_core.h
-index 1dad6bf3..8fc4a03e 100644
+index b3053da9..1e811594 100644
 --- a/core/rad_core.h
 +++ b/core/rad_core.h
-@@ -332,11 +332,14 @@ inline int64_t conv_window_entries(const RadKVGroupDecl& d, int64_t n_spec) {
+@@ -356,11 +356,14 @@ inline int64_t conv_window_entries(const RadKVGroupDecl& d, int64_t n_spec) {
   * the buffers the appended ops read. Built once at declare. */
  /* One full-factor LoKr module at one GEMM (core/lora/lokr.h): B / G shrinks (one per G W1
   * columns, LokrPool::G), each over its own E-wide column block of the activation, then `mix`.
@@ -665,7 +665,7 @@ index 1dad6bf3..8fc4a03e 100644
  };
  struct LoraIssueSite {
      std::vector<LokrIssue> lokr;
-@@ -378,8 +381,17 @@ struct LokrPool {
+@@ -402,8 +405,17 @@ struct LokrPool {
      int64_t G = 1;
      int64_t w2_rows() const { return G * C; }
      int64_t w2_cols() const { return G * E; }
@@ -684,7 +684,7 @@ index 1dad6bf3..8fc4a03e 100644
  };
  /* The f32 intermediate t = A.x of one rank capacity R, one per lane (lane 1 runs beside lane 0). */
  struct LoraScratch {
-@@ -449,6 +461,10 @@ public:
+@@ -473,6 +485,10 @@ public:
      std::vector<LokrPool>      lokr_pools;
      rad_buf                    lokr_t = 0;
      int64_t                    lokr_rows = 0, lokr_width = 0;
@@ -696,10 +696,10 @@ index 1dad6bf3..8fc4a03e 100644
          rad_buf slots = 0;
          int64_t rows = 0;
 diff --git a/core/runtime/ctx.h b/core/runtime/ctx.h
-index 545e6ce2..b634f77b 100644
+index b203481b..b067ac86 100644
 --- a/core/runtime/ctx.h
 +++ b/core/runtime/ctx.h
-@@ -493,6 +493,8 @@ private:
+@@ -521,6 +521,8 @@ private:
      int  issue_lora(rad_op h, const RadOperand* opd, int n_opd, int64_t n);
      int  issue_lokr(rad_op h, const LoraIssueSite& s, const RadOperand& xa, const RadOperand& xs,
                      const RadOperand& ya, int64_t n, int dom);
@@ -709,10 +709,10 @@ index 545e6ce2..b634f77b 100644
      int  bind_routing();
      int  bind_profiling();
 diff --git a/core/runtime/issue.cpp b/core/runtime/issue.cpp
-index 4a89fb1a..0777827a 100644
+index 6bb8503e..7d11c1cd 100644
 --- a/core/runtime/issue.cpp
 +++ b/core/runtime/issue.cpp
-@@ -714,6 +714,13 @@ int Ctx::issue_lokr(rad_op h, const LoraIssueSite& s, const RadOperand& xa, cons
+@@ -733,6 +733,13 @@ int Ctx::issue_lokr(rad_op h, const LoraIssueSite& s, const RadOperand& xa, cons
      for (size_t at = 0; at < s.lokr.size();) {
          const LokrIssue& li = s.lokr[at];
          const LokrPool& lp = program_->lokr_pools[(size_t)li.pool];
@@ -726,7 +726,7 @@ index 4a89fb1a..0777827a 100644
          const int64_t nq = lp.B / lp.G, qE = lp.w2_cols(), qC = lp.w2_rows();
          const size_t begin = at;
          at += (size_t)nq;
-@@ -766,6 +773,65 @@ int Ctx::issue_lokr(rad_op h, const LoraIssueSite& s, const RadOperand& xa, cons
+@@ -785,6 +792,65 @@ int Ctx::issue_lokr(rad_op h, const LoraIssueSite& s, const RadOperand& xa, cons
      return RAD_OK;
  }
  
@@ -793,10 +793,10 @@ index 4a89fb1a..0777827a 100644
      const auto t_iss0 = g_dbg_issue ? std::chrono::steady_clock::now()
                                      : std::chrono::steady_clock::time_point{};
 diff --git a/tests/config_test.cpp b/tests/config_test.cpp
-index 3922651a..4a87f27e 100644
+index 10d08d98..ac1f6e33 100644
 --- a/tests/config_test.cpp
 +++ b/tests/config_test.cpp
-@@ -738,6 +738,7 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
+@@ -779,6 +779,7 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
          { "--image-gen-max-pixels", { "1048576" } },
          { "--image-gen-max-refs", { "2" } },
          { "--image-encoder-url", { "http://127.0.0.1:8201/encode" } },

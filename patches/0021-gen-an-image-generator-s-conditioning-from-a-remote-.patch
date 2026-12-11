@@ -1,4 +1,4 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From 4c2263ceb6c9907ee7787e69be9e34fcd7d3d0ae Mon Sep 17 00:00:00 2001
 From: Jagtesh Chadha <radman@localhost>
 Date: Fri, 4 Dec 2026 02:10:34 +0000
 Subject: [PATCH] gen: an image generator's conditioning from a remote text
@@ -17,8 +17,8 @@ change. Edits with a remote encoder are refused for now.
 Radman: candidate
 ---
  core/config.cpp        |  12 ++++
- core/engine.cpp        |  10 ++++
- core/engine_gen.cpp    |  14 +++++
+ core/engine_gen.cpp    |  17 ++++++
+ core/engine_server.cpp |  10 ++++
  core/gen/driver.cpp    |  19 ++++++
  core/gen/driver.h      |   9 ++-
  core/gen/gen.h         |   5 ++
@@ -29,15 +29,15 @@ Radman: candidate
  core/server/iface.h    |   2 +
  core/server/images.cpp |  36 +++++++++++-
  tests/config_test.cpp  |   1 +
- 13 files changed, 284 insertions(+), 3 deletions(-)
+ 13 files changed, 287 insertions(+), 3 deletions(-)
  create mode 100644 core/gen/remote.cpp
  create mode 100644 core/gen/remote.h
 
 diff --git a/core/config.cpp b/core/config.cpp
-index a0f367b8..9c34f010 100644
+index 034f1ce7..230245fa 100644
 --- a/core/config.cpp
 +++ b/core/config.cpp
-@@ -1192,6 +1192,18 @@ const std::vector<ConfigOpt>& config_opts() {
+@@ -1381,6 +1381,18 @@ const std::vector<ConfigOpt>& config_opts() {
                  "the reference pictures an image generator takes a request. Default: the\n"
                  "                              model's; its conditioning buffers are sized for them",
                  &Config::image_gen_max_refs, 1, INT64_MAX, "the model's"),
@@ -56,11 +56,39 @@ index a0f367b8..9c34f010 100644
          opt_str("--generation-config", "PATH",
                  "a generation_config.json whose sampler settings become the default\n"
                  "                                    for requests that send none. Without it a <model>.generation.json\n"
-diff --git a/core/engine.cpp b/core/engine.cpp
-index 44a30b32..a7cf3215 100644
---- a/core/engine.cpp
-+++ b/core/engine.cpp
-@@ -4291,6 +4291,16 @@ int Engine::run_server() {
+diff --git a/core/engine_gen.cpp b/core/engine_gen.cpp
+index 9244b760..26e1b410 100644
+--- a/core/engine_gen.cpp
++++ b/core/engine_gen.cpp
+@@ -97,6 +97,23 @@ int Engine::gen_loop() {
+             drain_ranks();
+             return stop(ps);
+         }
++        /* What the pass reads from the host in plugin buffers (an external conditioning), on each
++         * rank's stream ahead of the pass. */
++        for (const gen::IPassDriver::Upload& u : gen_->uploads()) {
++            for (auto& rk : ranks_) {
++                void* dst = rk->ctx.buf_ptr(u.buf);
++                if (!dst) {
++                    RAD_ERR("the generator's input buffer '%s' was declared but never planned",
++                            rk->program.buffers[u.buf].name.c_str());
++                    drain_ranks();
++                    return stop(RAD_E_STATE);
++                }
++                if (const int us = rad_memcpy_async(dst, u.host, u.bytes, rk->ctx.stream()); us < 0) {
++                    drain_ranks();
++                    return stop(us);
++                }
++            }
++        }
+         for (auto& rk : ranks_) rk->ctx.set_gen_lora_slot(gen_->lora_slot());
+         issue_what_.store(kIssueModel, std::memory_order_release);
+         step_batch_.store(b, std::memory_order_release);
+diff --git a/core/engine_server.cpp b/core/engine_server.cpp
+index 794120e9..6d2a5cb6 100644
+--- a/core/engine_server.cpp
++++ b/core/engine_server.cpp
+@@ -1018,6 +1018,16 @@ int Engine::run_server() {
          in.default_steps = gd.default_steps;
          in.max_lanes = gd.max_lanes;
          in.max_cond_tokens = img_gen_->max_cond_tokens();
@@ -77,36 +105,11 @@ index 44a30b32..a7cf3215 100644
          in.fixed_schedule = !pg.gen_str.sigmas.empty();
          in.fixed_steps = (int64_t)pg.gen_str.sigmas.size();
          in.default_cfg = gd.default_cfg;
-diff --git a/core/engine_gen.cpp b/core/engine_gen.cpp
-index fc0adf54..5e5ef166 100644
---- a/core/engine_gen.cpp
-+++ b/core/engine_gen.cpp
-@@ -75,6 +75,20 @@ int Engine::gen_loop() {
-         /* A hybrid model's recurrent state: the slots a newly admitted request was granted. */
-         clear_fresh_states();
-         if (const int ps = prepare_release(b); ps < 0) return stop(ps);
-+        /* What the pass reads from the host in plugin buffers (an external conditioning), on each
-+         * rank's stream ahead of the pass. */
-+        for (const gen::IPassDriver::Upload& u : gen_->uploads()) {
-+            for (auto& rk : ranks_) {
-+                void* dst = rk->ctx.buf_ptr(u.buf);
-+                if (!dst) {
-+                    RAD_ERR("the generator's input buffer '%s' was declared but never planned",
-+                            rk->program.buffers[u.buf].name.c_str());
-+                    return stop(RAD_E_STATE);
-+                }
-+                if (const int us = rad_memcpy_async(dst, u.host, u.bytes, rk->ctx.stream()); us < 0)
-+                    return stop(us);
-+            }
-+        }
-         for (auto& rk : ranks_) rk->ctx.set_gen_lora_slot(gen_->lora_slot());
-         issue_what_.store(kIssueModel, std::memory_order_release);
-         step_batch_.store(b, std::memory_order_release);
 diff --git a/core/gen/driver.cpp b/core/gen/driver.cpp
-index 98938d4c..6e6e818d 100644
+index d1caf49c..5027e5b7 100644
 --- a/core/gen/driver.cpp
 +++ b/core/gen/driver.cpp
-@@ -147,6 +147,14 @@ int Driver::init(const Program& prog, IKVManager* kv, const std::vector<RankIO>&
+@@ -150,6 +150,14 @@ int Driver::init(const Program& prog, IKVManager* kv, const std::vector<RankIO>&
          kv_group_   = 1;
          block_size_ = prog.kv_groups[1].block_size;
      }
@@ -121,8 +124,8 @@ index 98938d4c..6e6e818d 100644
      const Sizes z = sizes_of(prog, block_size_);
      max_tok_   = z.T;
      max_seqs_  = z.S;
-@@ -222,6 +230,15 @@ int Driver::submit(std::unique_ptr<Request> r, std::string* why) {
-         return no("the outfill reference does not fit its destination");
+@@ -241,6 +249,15 @@ int Driver::submit(std::unique_ptr<Request> r, std::string* why) {
+     }
      for (const Branch* b : { &r->pos, &r->neg }) {
          if (b == &r->neg && !r->has_neg) continue;
 +        if (!b->ext.empty() && (!takes_external() || b->tokens.empty() ||
@@ -137,7 +140,7 @@ index 98938d4c..6e6e818d 100644
          if (d.aux_tokens && (b->aux.empty() || (int64_t)b->aux.size() > d.aux_max_tokens))
              return no("the prompt is " + std::to_string(b->aux.size()) + " tokens to the "
                        "model's second tokenizer, which reads 1.." +
-@@ -745,6 +762,8 @@ const RadBatch* Driver::build_cond(Job& j, int branch, int step) {
+@@ -792,6 +809,8 @@ const RadBatch* Driver::build_cond(Job& j, int branch, int step) {
          }
      }
      pass_.kind = RAD_GEN_PASS_COND;
@@ -147,7 +150,7 @@ index 98938d4c..6e6e818d 100644
      pass_.lora_slot = j.req->lora_slot;
      pass_.branch = branch;
 diff --git a/core/gen/driver.h b/core/gen/driver.h
-index f0c52a41..f672e328 100644
+index 556a3100..cfbe76f3 100644
 --- a/core/gen/driver.h
 +++ b/core/gen/driver.h
 @@ -95,6 +95,10 @@ public:
@@ -181,7 +184,7 @@ index f0c52a41..f672e328 100644
      std::vector<RadGenBatch>     gout_;
      std::vector<RadKVGroupBatch> kout_;
 diff --git a/core/gen/gen.h b/core/gen/gen.h
-index eaac09a0..84d310a5 100644
+index cdf05b66..b648ff65 100644
 --- a/core/gen/gen.h
 +++ b/core/gen/gen.h
 @@ -52,6 +52,11 @@ struct Branch {
@@ -403,10 +406,10 @@ index 00000000..6c0095d4
 +}  /* namespace gen */
 +}  /* namespace rad */
 diff --git a/core/rad_core.h b/core/rad_core.h
-index 1e0882da..21b8e202 100644
+index a22c4e44..eb7aec14 100644
 --- a/core/rad_core.h
 +++ b/core/rad_core.h
-@@ -1330,6 +1330,9 @@ struct Config {
+@@ -1463,6 +1463,9 @@ struct Config {
       * shrinks the buffers the generator sizes for it, the activation arena with them. */
      int64_t image_gen_max_pixels = 0;
      int64_t image_gen_max_refs = 0;
@@ -417,20 +420,20 @@ index 1e0882da..21b8e202 100644
       * container carries an audio encoder; --mm-max-patches 0 (text only) turns it off too. */
      int64_t mm_audio_frames = -1;
 diff --git a/core/server/iface.h b/core/server/iface.h
-index 8d2829e5..f346f015 100644
+index acda07c2..838ed3e9 100644
 --- a/core/server/iface.h
 +++ b/core/server/iface.h
-@@ -657,6 +657,8 @@ struct ImageGenInfo {
+@@ -683,6 +683,8 @@ struct ImageGenInfo {
      int32_t  chunk_tokens = 0, chunk_bos = 0, chunk_eos = 0, chunk_pad = 0;
      /* The conditioning options a request may ask for (RadGeneratorDecl::cond_opts, RAD_GEN_COND_*). */
      uint32_t cond_opts = 0;
 +    /* --image-encoder-url: prompts are encoded there (core/gen/remote.h), not tokenised here. */
 +    std::string encoder_url;
- };
  
- class IImageGen {
+     /* The largest picture a request may ask for, in pixels: max_tokens latent tokens. */
+     int64_t max_output_pixels() const { return max_tokens * latent_scale * latent_scale; }
 diff --git a/core/server/images.cpp b/core/server/images.cpp
-index 5ebdfe39..844505f5 100644
+index e3b930fb..3f2d638d 100644
 --- a/core/server/images.cpp
 +++ b/core/server/images.cpp
 @@ -26,6 +26,7 @@
@@ -440,8 +443,8 @@ index 5ebdfe39..844505f5 100644
 +#include "gen/remote.h"
  #include "mm/imaging.h"
  #include "mm/media.h"
- #include "mm/processor.h"
-@@ -39,6 +40,7 @@
+ #include "text/tokenizer.h"
+@@ -40,6 +41,7 @@
  #include <cmath>
  #include <cstring>
  #include <ctime>
@@ -449,7 +452,7 @@ index 5ebdfe39..844505f5 100644
  #include <random>
  
  namespace rad {
-@@ -778,10 +780,33 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
+@@ -851,10 +853,33 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
          }
          return RAD_OK;
      };
@@ -485,7 +488,7 @@ index 5ebdfe39..844505f5 100644
              return error_response(err, req.peer);
      }
  
-@@ -931,6 +956,13 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
+@@ -1022,6 +1047,13 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
              e.message = ticket->why().empty() ? "the image generator failed" : ticket->why();
              return error_response(e, req.peer);
          }
@@ -500,10 +503,10 @@ index 5ebdfe39..844505f5 100644
                    [](const gen::Image& a, const gen::Image& b) { return a.index < b.index; });
          json out;
 diff --git a/tests/config_test.cpp b/tests/config_test.cpp
-index 35234880..3922651a 100644
+index 090c213a..10d08d98 100644
 --- a/tests/config_test.cpp
 +++ b/tests/config_test.cpp
-@@ -737,6 +737,7 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
+@@ -778,6 +778,7 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
          { "--calib-layers", { "0:32", "--calib-corpus", "/c.jsonl", "--calib-dir", "/d" } },
          { "--image-gen-max-pixels", { "1048576" } },
          { "--image-gen-max-refs", { "2" } },

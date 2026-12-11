@@ -1,4 +1,4 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From ea6e60c075739fb291697b110135f39be46f82aa Mon Sep 17 00:00:00 2001
 From: Jagtesh Chadha <27375+jagtesh@users.noreply.github.com>
 Date: Fri, 4 Dec 2026 02:21:28 +0000
 Subject: [PATCH] core/lora: a text model's i8a8h GEMM over a fwht128 weight
@@ -25,23 +25,24 @@ lora-text.md in radman). Decode at 15 draft nodes: 106.6 / 93.6 tok/s with the a
 
 Radman: candidate
 ---
- core/lora/lora.cpp  | 10 +++++++---
+ core/lora/lora.cpp  | 13 +++++++------
  tests/lora_test.cpp | 38 ++++++++++++++++++++++++++++++++++++++
- 2 files changed, 45 insertions(+), 3 deletions(-)
+ 2 files changed, 45 insertions(+), 6 deletions(-)
 
 diff --git a/core/lora/lora.cpp b/core/lora/lora.cpp
-index 25c05983..355d3da0 100644
+index e6310bed..0b511a2e 100644
 --- a/core/lora/lora.cpp
 +++ b/core/lora/lora.cpp
-@@ -319,17 +319,21 @@ void compositions(int P, int n, std::vector<std::vector<std::pair<int, int>>>* o
+@@ -295,20 +295,21 @@ void compositions(int P, int n, std::vector<std::vector<std::pair<int, int>>>* o
  constexpr int64_t kLoraTransformWidth = 128;
  
  /* These paths read row-major, unnormalised H128(x) codes plus their scales. The INT8 scale
-- * group may cover two transforms. The asymmetric U4 path shares the same input basis. */
-+ * group may cover two transforms. The asymmetric U4 path shares the same input basis. At i8a8h
-+ * the activation is had_quant_act_i8g's whatever codes the weight keeps (int8, or a narrower form
-+ * the GEMM decodes to the int8 grid: an IQR trellis, signed, zero-point or table codes), in a
-+ * generator or a text model alike; lora_declare checks the codes and scales the GEMM reads. */
+- * group may cover two transforms. Both INT8 (`RAD_I8`) and narrower IQR (`trellis`/`affine`)
+- * `i8a8h` weights—as well as asymmetric U4—share the same `H128(x)` activation input basis. */
++ * group may cover two transforms. At i8a8h the activation is had_quant_act_i8g's whatever codes
++ * the weight keeps (int8, or a narrower form the GEMM decodes to the int8 grid: an IQR trellis,
++ * signed, zero-point or table codes), in a generator or a text model alike; lora_declare checks
++ * the codes and scales the GEMM reads. Asymmetric U4 shares the same input basis. */
  bool accepts_fwht128_input(const Program& prog, const OpInfo& op, const WeightInfo& w) {
 -    if (!gen_scope(prog) || op.op != "gemm_nt_q" || !w.enc_known ||
 +    if (op.op != "gemm_nt_q" || !w.enc_known ||
@@ -51,7 +52,9 @@ index 25c05983..355d3da0 100644
      const char* dtype = op.base.get_s("dtype");
      long long group = 0;
      if (!dtype || !op.base.get_i("group", &group)) return false;
--    if (std::strcmp(dtype, "i8a8h") == 0 && w.enc.plane[0].dtype == RAD_I8)
+-    if (std::strcmp(dtype, "i8a8h") == 0 &&
+-        (w.enc.plane[0].dtype == RAD_I8 || rad_enc_is(&w.enc, "trellis") ||
+-         rad_enc_is(&w.enc, "affine")))
 +    if (std::strcmp(dtype, "i8a8h") == 0)
          return group == kLoraTransformWidth || group == 2 * kLoraTransformWidth;
 +    if (!gen_scope(prog)) return false;
@@ -59,11 +62,11 @@ index 25c05983..355d3da0 100644
          w.enc.plane[0].dtype != RAD_U4 || !rad_enc_is(&w.enc, "affine") || w.enc.n_planes != 3)
          return false;
 diff --git a/tests/lora_test.cpp b/tests/lora_test.cpp
-index c0f49808..e9893cf5 100644
+index 89f12522..f793b352 100644
 --- a/tests/lora_test.cpp
 +++ b/tests/lora_test.cpp
-@@ -1072,6 +1072,44 @@ TEST(a_plain_gemm_over_a_transformed_weight_is_a_site) {
-     CHECK_EQ(s.size(), (size_t)1);
+@@ -1121,6 +1121,44 @@ TEST(generator_iqr_trellis_i8a8h_gemm_is_fwht128_lora_site) {
+     CHECK(s[0].fwht128_input);
  }
  
 +/* A text model's quantised GEMM at i8a8h is fed had_quant_act_i8g's row-major H128(x) codes, so a

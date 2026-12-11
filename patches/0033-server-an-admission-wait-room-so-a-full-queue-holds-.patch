@@ -1,4 +1,4 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From 6cd5fc6533c4787c115a6fe44a352499f42eb1ac Mon Sep 17 00:00:00 2001
 From: Jagtesh Chadha <27375+jagtesh@users.noreply.github.com>
 Date: Fri, 4 Dec 2026 00:42:22 +0000
 Subject: [PATCH] server: an admission wait room, so a full queue holds
@@ -30,21 +30,21 @@ reports admission_policy and max_waiting.
 Radman: candidate
 ---
  core/config.cpp        |  19 ++++++
- core/engine.cpp        |   1 +
+ core/engine_server.cpp |   1 +
  core/fleet/fleet.cpp   |   3 +-
  core/rad_core.h        |   5 ++
  core/server/admin.cpp  |   6 ++
  core/server/server.cpp |  72 +++++++++++++++++++--
- core/server/server.h   |  19 +++++-
+ core/server/server.h   |  25 ++++++--
  tests/config_test.cpp  |  16 +++++
  tests/server_test.cpp  | 139 +++++++++++++++++++++++++++++++++++++++++
- 9 files changed, 273 insertions(+), 7 deletions(-)
+ 9 files changed, 276 insertions(+), 10 deletions(-)
 
 diff --git a/core/config.cpp b/core/config.cpp
-index 9edd5f04..1dd03de7 100644
+index e95e7fd7..a0f4f220 100644
 --- a/core/config.cpp
 +++ b/core/config.cpp
-@@ -1374,6 +1374,25 @@ const std::vector<ConfigOpt>& config_opts() {
+@@ -1568,6 +1568,25 @@ const std::vector<ConfigOpt>& config_opts() {
                  "requests admitted and unfinished at once, past which the answer is 429\n"
                  "                                    (default 8 x --max-num-seqs)",
                  &Config::max_queued_requests, 1, INT32_MAX, "auto (8 x --max-num-seqs)"),
@@ -70,11 +70,11 @@ index 9edd5f04..1dd03de7 100644
          opt_int("--max-stop-strings", "N", "stop strings one request may send (default 64)",
                  &Config::max_stop_strings, 1, INT32_MAX),
          opt_int("--max-stop-bytes", "N", "bytes in one stop string (default 4096)",
-diff --git a/core/engine.cpp b/core/engine.cpp
-index 7ed8f1af..c8c5b377 100644
---- a/core/engine.cpp
-+++ b/core/engine.cpp
-@@ -3850,6 +3850,7 @@ int Engine::run_server() {
+diff --git a/core/engine_server.cpp b/core/engine_server.cpp
+index c6ed5f6e..ca9d447d 100644
+--- a/core/engine_server.cpp
++++ b/core/engine_server.cpp
+@@ -549,6 +549,7 @@ int Engine::run_server() {
      }
      o.max_tokens_cap  = cfg_.max_tokens_cap;
      o.queue_depth     = cfg_.max_queued_requests;      /* 0: the server's 8 x max_seqs */
@@ -83,10 +83,10 @@ index 7ed8f1af..c8c5b377 100644
      o.max_stop_bytes  = cfg_.max_stop_bytes;
      o.default_template_kwargs = cfg_.chat_template_kwargs;
 diff --git a/core/fleet/fleet.cpp b/core/fleet/fleet.cpp
-index d411426c..1fa843f5 100644
+index c7ee9aad..f3426ea7 100644
 --- a/core/fleet/fleet.cpp
 +++ b/core/fleet/fleet.cpp
-@@ -76,7 +76,8 @@ server::TransportOptions transport_options(const FleetConfig& fc) {
+@@ -95,7 +95,8 @@ server::TransportOptions transport_options(const FleetConfig& fc) {
      const int64_t spare = 64;
      int64_t depth = 0;
      for (const ModelEntry& m : fc.models)
@@ -97,10 +97,10 @@ index d411426c..1fa843f5 100644
      t.max_queued = spare;
      return t;
 diff --git a/core/rad_core.h b/core/rad_core.h
-index f30e487a..8d04e4eb 100644
+index 88f34321..b7f65dc4 100644
 --- a/core/rad_core.h
 +++ b/core/rad_core.h
-@@ -1485,6 +1485,11 @@ struct Config {
+@@ -1624,6 +1624,11 @@ struct Config {
      /* --max-queued-requests: requests admitted and unfinished at once, beyond which the answer is
       * 429. 0 is 8 x --max-num-seqs. */
      int64_t max_queued_requests = 0;
@@ -113,10 +113,10 @@ index f30e487a..8d04e4eb 100644
       * Every stop string is searched in all generated text, so these bound that scan's cost. */
      int64_t max_stop_strings = 64;
 diff --git a/core/server/admin.cpp b/core/server/admin.cpp
-index e2baacf6..1d01369e 100644
+index 730c5ff3..8214234b 100644
 --- a/core/server/admin.cpp
 +++ b/core/server/admin.cpp
-@@ -77,6 +77,10 @@ HttpResponse Server::handle_load(const HttpRequest&) {
+@@ -78,6 +78,10 @@ HttpResponse Server::handle_load(const HttpRequest&) {
      json o;
      o["server_load"] = in_flight_.load(std::memory_order_relaxed);
      o["queue_cap"]   = queue_depth_;
@@ -127,7 +127,7 @@ index e2baacf6..1d01369e 100644
      if (deps_.sched) {
          const SchedMetrics m = deps_.sched->metrics();
          o["running"] = m.running;
-@@ -452,6 +456,8 @@ HttpResponse Server::handle_server_info(const HttpRequest& req) {
+@@ -508,6 +512,8 @@ HttpResponse Server::handle_server_info(const HttpRequest& req) {
      const int64_t live_mif    = deps_.sched ? deps_.sched->max_in_flight() : 0;
      srv["max_in_flight"]      = live_mif > 0 ? live_mif : opt_.max_seqs;
      srv["queue_cap"]          = queue_depth_;
@@ -137,10 +137,10 @@ index e2baacf6..1d01369e 100644
      srv["default_max_tokens"] = opt_.default_max_tokens > 0 ? json(opt_.default_max_tokens)
                                                              : json(nullptr);
 diff --git a/core/server/server.cpp b/core/server/server.cpp
-index e919c181..e808c817 100644
+index f2f3f2ca..8d499035 100644
 --- a/core/server/server.cpp
 +++ b/core/server/server.cpp
-@@ -282,7 +282,7 @@ int Server::run() {
+@@ -305,7 +305,7 @@ int Server::run() {
      t.host = opt_.host;
      t.port = opt_.port;
      t.n_threads = opt_.n_threads;
@@ -149,7 +149,7 @@ index e919c181..e808c817 100644
      t.max_queued = kSpareWorkers;
      t.api_key = opt_.api_key;
      t.cors = opt_.cors;
-@@ -396,6 +396,10 @@ void Server::stop() {
+@@ -442,6 +442,10 @@ void Server::stop() {
  
  void Server::retire() {
      stopping_.store(true);
@@ -160,16 +160,16 @@ index e919c181..e808c817 100644
      stop_videos();
      stop_shapes();
      drain_graveyard(2000);
-@@ -404,7 +408,7 @@ void Server::retire() {
+@@ -450,7 +454,7 @@ void Server::retire() {
  /* ------------------------------------------------------------------ admission */
  
  std::optional<HttpResponse> Server::admit(int64_t n, const std::string& peer, ApiShape shape,
 -                                          const char* field) {
 +                                          const char* field, const HttpRequest* req) {
      sweep_abandoned();
-     if (n > queue_depth_)
-         return error_response(err_bad(field, "this request needs " + std::to_string(n) +
-@@ -413,6 +417,7 @@ std::optional<HttpResponse> Server::admit(int64_t n, const std::string& peer, Ap
+     if (n <= 0)
+         return error_response(err_bad(field, "request must ask for at least one generation"),
+@@ -462,6 +466,7 @@ std::optional<HttpResponse> Server::admit(int64_t n, const std::string& peer, Ap
                                                   " requests at once (--max-queued-requests); "
                                                   "split it"),
                                peer, shape);
@@ -177,7 +177,7 @@ index e919c181..e808c817 100644
      int64_t cur = in_flight_.fetch_add(n, std::memory_order_acq_rel) + n;
      if (cur > queue_depth_) {
          in_flight_.fetch_sub(n, std::memory_order_acq_rel);
-@@ -425,9 +430,68 @@ std::optional<HttpResponse> Server::admit(int64_t n, const std::string& peer, Ap
+@@ -474,9 +479,68 @@ std::optional<HttpResponse> Server::admit(int64_t n, const std::string& peer, Ap
      return std::nullopt;
  }
  
@@ -246,7 +246,7 @@ index e919c181..e808c817 100644
  }
  
  void Server::sweep_abandoned() {
-@@ -1649,7 +1713,7 @@ HttpResponse Server::handle_messages(const HttpRequest& req) {
+@@ -1882,7 +1946,7 @@ HttpResponse Server::handle_messages(const HttpRequest& req) {
  
  HttpResponse Server::serve(const HttpRequest& req, OaiRequest& r) {
      r.peer = req.peer;
@@ -255,7 +255,7 @@ index e919c181..e808c817 100644
          return *no;
      log_admitted(r);
      return r.stream ? streaming_completion(req, r) : blocking_completion(req, r);
-@@ -1893,7 +1957,7 @@ HttpResponse Server::serve_pooled(const HttpRequest& req, bool rerank) {
+@@ -2156,7 +2220,7 @@ HttpResponse Server::serve_pooled(const HttpRequest& req, Pooled kind) {
      }
  
      const int n_in = (int)r.prompts.size();
@@ -265,10 +265,10 @@ index e919c181..e808c817 100644
  
      /* Submit every input at once so the scheduler can batch them in one step. */
 diff --git a/core/server/server.h b/core/server/server.h
-index 8f9ba22d..c1c44465 100644
+index 662bfc8e..5ea52d1e 100644
 --- a/core/server/server.h
 +++ b/core/server/server.h
-@@ -145,6 +145,9 @@ struct ServerOptions {
+@@ -191,6 +191,9 @@ struct ServerOptions {
       * max_seqs: enough for a full batch plus a prefill queue, while bounding the memory waiting
       * requests hold. */
      int64_t     queue_depth = 0;
@@ -278,20 +278,33 @@ index 8f9ba22d..c1c44465 100644
      int64_t     max_seqs = 256;
      int         retry_after_s = 1;
  
-@@ -307,6 +310,8 @@ public:
-     int  port() const { return transport_.port(); }   /* 0 until run() is accepting */
- 
-     int64_t  in_flight() const { return in_flight_.load(std::memory_order_relaxed); }
+@@ -366,6 +369,8 @@ public:
+      * model: a server that does not would refuse the request and log it. */
+     bool holds_video(const std::string& id);
+     bool holds_shape(const std::string& uid);
 +    /* Requests waiting for an admission place (--admission-policy wait). */
 +    int64_t  admission_waiting() const;
      /* What this model does, as /server_info reports it, in JSON. */
      std::string capabilities_json() const;
      /* The admission ceiling as resolved: ServerOptions::queue_depth, or 8 x max_seqs for 0. */
-@@ -479,9 +484,12 @@ private:
-     /* Admission: reserves `n` places in the queue, or returns the 429 to answer when it is full.
-      * More places than the queue has can never be admitted, so that is a 400 under `field` (the
-      * request field that multiplied them) naming the bound, not a 429 retried forever. Sweeps the
+@@ -541,10 +546,6 @@ private:
+      * how long, how it ended). The debug level adds the opening of the last user message. */
+     void log_admitted(const OaiRequest& r) const;
+ 
+-    /* Admission: reserves `n` places in the queue, or returns the 429 to answer when it is full.
+-     * More places than the queue has can never be admitted, so that is a 400 under `field` (the
+-     * request field that multiplied them) naming the bound, not a 429 retried forever. Sweeps the
 -     * graveyard first. */
+     /* Disaggregated prefill, the decode end (docs/DISAGG.md): prompt `p` of `r` up to its handoff
+      * point is computed by the prefill model while this thread waits, and comes back as a parcel
+      * for Request::parcel_in. Null when the prompt is not handed over (too short, media, no room
+@@ -558,8 +559,15 @@ private:
+     std::atomic<uint64_t> handoff_rr_{0};
+     std::atomic<int64_t>  handoff_inflight_{0};
+     std::mutex            handoff_pick_mu_;
++    /* Admission: reserves `n` places in the queue, or returns the 429 to answer when it is full.
++     * More places than the queue has can never be admitted, so that is a 400 under `field` (the
++     * request field that multiplied them) naming the bound, not a 429 retried forever. Sweeps the
 +     * graveyard first.
 +     * With ServerOptions::max_waiting, a request that finds the queue full waits its turn
 +     * instead (a 499 if `req`'s client hangs up meanwhile); only past the waiters is it a 429. */
@@ -302,7 +315,7 @@ index 8f9ba22d..c1c44465 100644
      void  release(int64_t n);
      /* RAII guard for admitted queue places; call release() to hand ownership off to a streaming
       * response or background worker. */
-@@ -494,6 +502,8 @@ private:
+@@ -572,6 +580,8 @@ private:
          AdmissionGuard& operator=(const AdmissionGuard&) = delete;
          void release() { s = nullptr; }
      };
@@ -311,7 +324,7 @@ index 8f9ba22d..c1c44465 100644
      void  sweep_abandoned();
      /* Wait, bounded, for the scheduler to finish everything it was told to cancel. */
      void  drain_graveyard(int timeout_ms);
-@@ -535,6 +545,11 @@ private:
+@@ -615,6 +625,11 @@ private:
      std::condition_variable image_adapter_turn_;
      std::list<int> image_adapter_waiters_;
      std::atomic<int64_t> in_flight_{0};
@@ -324,7 +337,7 @@ index 8f9ba22d..c1c44465 100644
       * its figures say nothing about them. A job ends when its response has been sent. */
      struct JobStats {
 diff --git a/tests/config_test.cpp b/tests/config_test.cpp
-index 86b07fca..868f1300 100644
+index 7b6a1e01..4939f16d 100644
 --- a/tests/config_test.cpp
 +++ b/tests/config_test.cpp
 @@ -132,6 +132,21 @@ TEST(tool_strict_level_is_configurable_and_rejects_unknown_levels) {
@@ -349,7 +362,7 @@ index 86b07fca..868f1300 100644
  TEST(an_empty_api_key_is_refused) {
      CHECK_EQ(parse_fresh({ "--api-key", "" }), RAD_E_INVAL);
      Config c;
-@@ -753,6 +768,7 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
+@@ -790,6 +805,7 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
          { "--xtc-probability", { "0.5" } }, { "--xtc-threshold", { "0.1" } },
          { "--default-max-tokens", { "256" } }, { "--max-tokens-cap", { "1024" } },
          { "--max-n", { "4" } }, { "--max-queued-requests", { "4096" } },
@@ -358,10 +371,10 @@ index 86b07fca..868f1300 100644
          { "--chat-template-kwargs", { "{\"enable_thinking\": false}" } },
          { "--reasoning-format", { "none" } }, { "--tool-strict-level", { "parameter" } }, { "--http-threads", { "4" } },
 diff --git a/tests/server_test.cpp b/tests/server_test.cpp
-index 026a9d69..6591b40c 100644
+index 8c44c885..17a4946c 100644
 --- a/tests/server_test.cpp
 +++ b/tests/server_test.cpp
-@@ -2653,6 +2653,145 @@ TEST(a_dropped_non_streaming_request_cancels_too) {
+@@ -2713,6 +2713,145 @@ TEST(a_dropped_non_streaming_request_cancels_too) {
      CHECK_EQ(f.srv->in_flight(), 0LL);
  }
  

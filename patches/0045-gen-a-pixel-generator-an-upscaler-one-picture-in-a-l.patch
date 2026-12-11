@@ -1,4 +1,4 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From e127e62795214c348e11185001251d672383212e Mon Sep 17 00:00:00 2001
 From: Jagtesh Chadha <27375+jagtesh@users.noreply.github.com>
 Date: Fri, 4 Dec 2026 04:57:53 +0000
 Subject: [PATCH] gen: a pixel generator (an upscaler) -- one picture in, a
@@ -33,28 +33,29 @@ Radman: candidate
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
  core/build/rad_builder.cpp |  37 +++++
- core/engine.cpp            |  40 ++++-
+ core/engine.cpp            |  10 ++
  core/engine.h              |   3 +-
  core/engine_bringup.cpp    |   4 +-
+ core/engine_server.cpp     |  29 +++-
  core/gen/upscale.cpp       | 299 +++++++++++++++++++++++++++++++++++++
  core/gen/upscale.h         | 126 ++++++++++++++++
  core/rad_core.h            |   4 +
- core/server/admin.cpp      |   5 +-
+ core/server/admin.cpp      |   4 +-
  core/server/iface.h        |  21 ++-
- core/server/images.cpp     | 116 +++++++++++++-
+ core/server/images.cpp     | 125 +++++++++++++++-
  core/server/server.h       |   4 +
  docs/GUIDE.md              |   2 +-
  tests/build_test.cpp       |  47 ++++++
  tests/gen_test.cpp         |  81 ++++++++++
- 14 files changed, 778 insertions(+), 11 deletions(-)
+ 15 files changed, 782 insertions(+), 14 deletions(-)
  create mode 100644 core/gen/upscale.cpp
  create mode 100644 core/gen/upscale.h
 
 diff --git a/core/build/rad_builder.cpp b/core/build/rad_builder.cpp
-index ff24b26c..69c59bcb 100644
+index 104f5798..554c6322 100644
 --- a/core/build/rad_builder.cpp
 +++ b/core/build/rad_builder.cpp
-@@ -1421,6 +1421,43 @@ int Builder::declare_generator(const RadGeneratorDecl* d) {
+@@ -1585,6 +1585,43 @@ int Builder::declare_generator(const RadGeneratorDecl* d) {
      const char* nm = d->name && *d->name ? d->name : "(unnamed)";
      const int krc = check_program_kind("declare_generator", nm, kProgImage);
      if (krc != RAD_OK) return krc;
@@ -99,23 +100,22 @@ index ff24b26c..69c59bcb 100644
          err(RAD_E_INVAL, "declare_generator '%s': layout %d is not one this engine builds", nm,
              (int)d->layout);
 diff --git a/core/engine.cpp b/core/engine.cpp
-index 347e6b73..5e11b6b5 100644
+index 3231217b..cfded30f 100644
 --- a/core/engine.cpp
 +++ b/core/engine.cpp
-@@ -8,6 +8,7 @@
- #include "gen/audio_driver.h"
+@@ -9,6 +9,7 @@
  #include "gen/video_driver.h"
  #include "gen/shape_driver.h"
+ #include "gen/filter_driver.h"
 +#include "gen/upscale.h"
  #include "kld.h"
  #include "mm/processor.h"
  #include "mm/media.h"
-@@ -2925,7 +2926,16 @@ int Engine::serve(std::unique_ptr<StallWatch> watch) {
-         rio.push_back({ rk->device, rk->ctx.stream(), &rk->program, rk->pools.kv().base(),
-                         rank_stream_views_[r].data() });
-     }
--    if (shape_gen) {
-+    if (ranks_[0]->program.is_pixel_generator()) {
+@@ -4067,6 +4068,15 @@ int Engine::serve(std::unique_ptr<StallWatch> watch) {
+         flt_gen_ = d.get();
+         gen_ = std::move(d);
+         RAD_TRY(rad_dev_set(ranks_[0]->device));
++    } else if (ranks_[0]->program.is_pixel_generator()) {
 +        /* An upscaler (gen/upscale.h): tiles from the requesting thread, one pass a tile. */
 +        std::vector<gen::UpscaleDriver::RankIO> gio;
 +        for (auto& rk : ranks_) gio.push_back({ rk->device, rk->ctx.stream() });
@@ -124,11 +124,65 @@ index 347e6b73..5e11b6b5 100644
 +        up_gen_ = d.get();
 +        gen_ = std::move(d);
 +        RAD_TRY(rad_dev_set(ranks_[0]->device));
-+    } else if (shape_gen) {
+     } else if (shape_gen) {
          /* As for the image generator below. */
          std::vector<gen::ShapeDriver::RankIO> gio;
-         for (auto& rk : ranks_) gio.push_back({ rk->device, rk->ctx.stream() });
-@@ -3788,7 +3798,7 @@ int Engine::run_server() {
+diff --git a/core/engine.h b/core/engine.h
+index e68af03f..d2a0a7c5 100644
+--- a/core/engine.h
++++ b/core/engine.h
+@@ -65,7 +65,7 @@ void sweep_buffers_trim();
+ class Kld;
+ class StallWatch;
+ namespace gen { class Driver; class AudioDriver; class VideoDriver; class ShapeDriver; class FilterDriver;
+-                struct IPassDriver; }
++                class UpscaleDriver; struct IPassDriver; }
+ namespace server { class Sink; class Front; class Server; }
+ struct TierPump;
+ struct TierJob;
+@@ -965,6 +965,7 @@ private:
+     gen::VideoDriver*                 vid_gen_ = nullptr;
+     gen::ShapeDriver*                 shp_gen_ = nullptr;
+     gen::FilterDriver*                flt_gen_ = nullptr;
++    gen::UpscaleDriver*               up_gen_ = nullptr;
+     int  gen_loop();
+     /* Zeroes the state slots the KV manager granted since the last step, on every rank's stream,
+      * before the step or pass that first reads them. */
+diff --git a/core/engine_bringup.cpp b/core/engine_bringup.cpp
+index b13c6272..186f18e8 100644
+--- a/core/engine_bringup.cpp
++++ b/core/engine_bringup.cpp
+@@ -14,6 +14,7 @@
+ #include "gen/video_driver.h"
+ #include "gen/shape_driver.h"
+ #include "gen/filter_driver.h"
++#include "gen/upscale.h"
+ 
+ #include "build/startup.h"
+ #include "format/tunecache.h"
+@@ -2438,7 +2439,8 @@ int Engine::plan() {
+                 const int64_t w = probe.state_index_width((int32_t)i);
+                 if (w > 0) kg.g[i].sidx_width = w;
+             }
+-            f.staging = r->program.is_generator()       ? gen::Driver::device_bytes(r->program)
++            f.staging = r->program.is_pixel_generator() ? gen::UpscaleDriver::device_bytes(r->program)
++                      : r->program.is_generator()       ? gen::Driver::device_bytes(r->program)
+                       : r->program.is_audio_generator() ? gen::AudioDriver::device_bytes(r->program)
+                       : r->program.is_video_generator() ? gen::VideoDriver::device_bytes(r->program)
+                       : r->program.is_image_filter() ? gen::FilterDriver::device_bytes(r->program)
+diff --git a/core/engine_server.cpp b/core/engine_server.cpp
+index ca9d447d..b69375fa 100644
+--- a/core/engine_server.cpp
++++ b/core/engine_server.cpp
+@@ -6,6 +6,7 @@
+ #include "gen/video_driver.h"
+ #include "gen/shape_driver.h"
+ #include "gen/filter_driver.h"
++#include "gen/upscale.h"
+ #include "mm/processor.h"
+ #include "mm/media.h"
+ #include "build/rad_build.h"
+@@ -427,7 +428,7 @@ int Engine::run_server() {
  
      server::ServerOptions o{};
      o.embedding_model = embedding_;
@@ -137,7 +191,7 @@ index 347e6b73..5e11b6b5 100644
      o.audio_model = aud_gen_ != nullptr;
      o.video_model = vid_gen_ != nullptr;
      o.shape_model = shp_gen_ != nullptr;
-@@ -4298,6 +4308,32 @@ int Engine::run_server() {
+@@ -978,6 +979,32 @@ int Engine::run_server() {
          int64_t queued() const override { return drv->queued(); }
          int64_t running() const override { return drv->running(); }
      } image_bridge;
@@ -170,49 +224,6 @@ index 347e6b73..5e11b6b5 100644
      if (!img_gen_ && (cfg_.image_gen_max_pixels > 0 || cfg_.image_gen_max_refs > 0))
          RAD_WARN("--image-gen-max-pixels / --image-gen-max-refs: this model makes no images; "
                   "ignored");
-diff --git a/core/engine.h b/core/engine.h
-index b8ae7f57..a88d5a2e 100644
---- a/core/engine.h
-+++ b/core/engine.h
-@@ -59,7 +59,7 @@ void sweep_buffers_keep(bool on);
- 
- class Kld;
- class StallWatch;
--namespace gen { class Driver; class AudioDriver; class VideoDriver; class ShapeDriver; struct IPassDriver; }
-+namespace gen { class Driver; class AudioDriver; class VideoDriver; class ShapeDriver; class UpscaleDriver; struct IPassDriver; }
- namespace server { class Sink; class Front; class Server; }
- struct TierPump;
- struct TierJob;
-@@ -730,6 +730,7 @@ private:
-     gen::AudioDriver*                 aud_gen_ = nullptr;
-     gen::VideoDriver*                 vid_gen_ = nullptr;
-     gen::ShapeDriver*                 shp_gen_ = nullptr;
-+    gen::UpscaleDriver*               up_gen_ = nullptr;
-     int  gen_loop();
-     /* Zeroes the state slots the KV manager granted since the last step, on every rank's stream,
-      * before the step or pass that first reads them. */
-diff --git a/core/engine_bringup.cpp b/core/engine_bringup.cpp
-index 0c0cc37e..7cc4abb1 100644
---- a/core/engine_bringup.cpp
-+++ b/core/engine_bringup.cpp
-@@ -13,6 +13,7 @@
- #include "gen/audio_driver.h"
- #include "gen/video_driver.h"
- #include "gen/shape_driver.h"
-+#include "gen/upscale.h"
- 
- #include "build/startup.h"
- #include "build/rad_build.h"
-@@ -2176,7 +2177,8 @@ int Engine::plan() {
-                 const int64_t w = probe.state_index_width((int32_t)i);
-                 if (w > 0) kg.g[i].sidx_width = w;
-             }
--            f.staging = r->program.is_generator()       ? gen::Driver::device_bytes(r->program)
-+            f.staging = r->program.is_pixel_generator() ? gen::UpscaleDriver::device_bytes(r->program)
-+                      : r->program.is_generator()       ? gen::Driver::device_bytes(r->program)
-                       : r->program.is_audio_generator() ? gen::AudioDriver::device_bytes(r->program)
-                       : r->program.is_video_generator() ? gen::VideoDriver::device_bytes(r->program)
-                       : r->program.is_shape_generator() ? gen::ShapeDriver::device_bytes(r->program)
 diff --git a/core/gen/upscale.cpp b/core/gen/upscale.cpp
 new file mode 100644
 index 00000000..33b73ade
@@ -651,10 +662,10 @@ index 00000000..c19bc46d
 +}  /* namespace gen */
 +}  /* namespace rad */
 diff --git a/core/rad_core.h b/core/rad_core.h
-index 445ca71f..4d2c1b98 100644
+index b7f65dc4..d4bb67ef 100644
 --- a/core/rad_core.h
 +++ b/core/rad_core.h
-@@ -520,6 +520,10 @@ public:
+@@ -544,6 +544,10 @@ public:
          std::vector<double> sigmas;
      } gen_str;
      bool is_generator() const { return generator.layout != 0; }
@@ -666,23 +677,22 @@ index 445ca71f..4d2c1b98 100644
       * strings point at `agen_str`, as the image generator's do at `gen_str`. */
      RadAudioGenDecl audio_gen{};
 diff --git a/core/server/admin.cpp b/core/server/admin.cpp
-index 1d01369e..136d12b8 100644
+index 8214234b..f58dd097 100644
 --- a/core/server/admin.cpp
 +++ b/core/server/admin.cpp
-@@ -419,7 +419,10 @@ json Server::capabilities() const {
-     caps["audio"]     = !img && deps_.mm && deps_.mm->accepts(MediaKind::Audio);
-     caps["logprobs"]  = opt_.supports_logprobs;
+@@ -444,7 +444,9 @@ json Server::capabilities() const {
+     /* An image or video request may name adapters in `loras`, and GET /v1/loras lists them. */
+     caps["loras"]     = opt_.gen_lora_acquire != nullptr;
      caps["image_generation"] = deps_.images != nullptr;
 -    caps["image_edit"]       = deps_.images != nullptr && deps_.images->info().max_refs > 0;
 +    caps["image_edit"]       = (deps_.images != nullptr && deps_.images->info().max_refs > 0) ||
 +                               deps_.upscale != nullptr;
-+    /* An upscaler's factor: /v1/images/edits returns the picture this many times larger. */
 +    caps["image_upscale"]    = deps_.upscale ? json(deps_.upscale->info().scale) : json(nullptr);
-     caps["audio_generation"] = deps_.audio != nullptr;
-     caps["video_generation"] = deps_.videos != nullptr;
-     caps["shape_generation"] = deps_.shapes != nullptr;
+     caps["image_edit_mask"]  = deps_.images != nullptr && deps_.images->info().max_refs > 0 &&
+                                (deps_.images->info().cond_opts & RAD_GEN_COND_INPAINT);
+     if (deps_.images) {
 diff --git a/core/server/iface.h b/core/server/iface.h
-index 6500840e..f78ec6e6 100644
+index 3ea7c63c..cbc16c10 100644
 --- a/core/server/iface.h
 +++ b/core/server/iface.h
 @@ -13,6 +13,7 @@
@@ -693,16 +703,16 @@ index 6500840e..f78ec6e6 100644
  #include <map>
  #include <memory>
  #include <string>
-@@ -24,7 +25,7 @@ struct RadModelMeta;
- namespace rad {
+@@ -25,7 +26,7 @@ namespace rad {
  namespace gen { struct Request; struct AudioRequest; class AudioTicket; struct VideoRequest; class VideoTicket;
-                 struct ShapeRequest; struct ShapeGenInfo; }
+                 struct ShapeRequest; struct ShapeGenInfo;
+                 struct FilterRequest; struct FilterInfo; }
 -namespace mm { struct Frame; struct Item; }
 +namespace mm { struct Frame; struct FrameRGBA; struct Item; }
  namespace server {
  
  /* The ordered DOM (util/json.h), not a sorted one: a tool's parameter schema is rendered into
-@@ -776,6 +777,24 @@ public:
+@@ -809,6 +810,24 @@ public:
      virtual int64_t running() const = 0;
  };
  
@@ -728,10 +738,10 @@ index 6500840e..f78ec6e6 100644
   * picture: its declared picture, sampler and grid (gen::ShapeGenInfo) and its request queue. The
   * server prepares the picture (gen::shape_picture), queues the request, and meshes the field the
 diff --git a/core/server/images.cpp b/core/server/images.cpp
-index b6684b96..e9ebd10d 100644
+index 397f3c9b..3e707ae5 100644
 --- a/core/server/images.cpp
 +++ b/core/server/images.cpp
-@@ -41,6 +41,7 @@
+@@ -42,6 +42,7 @@
  #include <cstring>
  #include <ctime>
  #include <functional>
@@ -739,10 +749,10 @@ index b6684b96..e9ebd10d 100644
  #include <random>
  
  namespace rad {
-@@ -144,13 +145,14 @@ std::vector<uint8_t> on_white(const std::vector<uint8_t>& rgba, int32_t w, int32
- }  /* namespace */
+@@ -147,15 +148,17 @@ std::vector<uint8_t> on_white(const std::vector<uint8_t>& rgba, int32_t w, int32
  
  HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
+     if (deps_.filter) return handle_filter(req, edit);
 -    if (!deps_.images || !deps_.tok)
 +    if (deps_.upscale && !edit)
 +        return error_response(err_not_implemented("this model upscales pictures: send one to "
@@ -757,8 +767,33 @@ index b6684b96..e9ebd10d 100644
 +    if (!deps_.upscale && edit && deps_.images->info().max_refs <= 0)
          return error_response(err_not_implemented("this model makes images from text only"),
                                req.peer);
++    const int64_t max_refs = deps_.upscale ? 1 : deps_.images->info().max_refs;
  
-@@ -207,6 +209,10 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
+     /* ---- the body, JSON or (an edit's usual form) multipart, as one JSON object */
+     json body = json::object();
+@@ -168,8 +171,8 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
+                 if (!edit)
+                     return error_response(err_bad("image", "pictures go to /v1/images/edits"),
+                                           req.peer);
+-                if ((int64_t)files.size() >= info.max_refs)
+-                    return error_response(err_bad("image", "at most " + std::to_string(info.max_refs) +
++                if ((int64_t)files.size() >= max_refs)
++                    return error_response(err_bad("image", "at most " + std::to_string(max_refs) +
+                                                                " pictures"), req.peer);
+                 files.emplace_back(p.data.begin(), p.data.end());
+             } else if (p.name == "mask") {
+@@ -197,8 +200,8 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
+             if (it == body.end()) continue;
+             const json& v = *it;
+             const size_t count = v.is_array() ? v.size() : 1;
+-            if ((int64_t)(files.size() + count) > info.max_refs)
+-                return error_response(err_bad("image", "at most " + std::to_string(info.max_refs) +
++            if ((int64_t)(files.size() + count) > max_refs)
++                return error_response(err_bad("image", "at most " + std::to_string(max_refs) +
+                                                            " pictures"), req.peer);
+             auto decode_one = [&](const json& e) -> bool {
+                 std::string u;
+@@ -231,6 +234,10 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
          }
      }
  
@@ -769,7 +804,7 @@ index b6684b96..e9ebd10d 100644
      /* ---- the fields */
      ImgReq r;
      r.edit = edit;
-@@ -1147,5 +1153,107 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
+@@ -1253,5 +1260,107 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
      return res;
  }
  
@@ -878,18 +913,18 @@ index b6684b96..e9ebd10d 100644
  }  /* namespace server */
  }  /* namespace rad */
 diff --git a/core/server/server.h b/core/server/server.h
-index c1c44465..0e4156d7 100644
+index 5ea52d1e..2f93c139 100644
 --- a/core/server/server.h
 +++ b/core/server/server.h
-@@ -53,6 +53,7 @@ struct Deps {
-     IAudioGen*        audio   = nullptr;   /* absent -> /v1/audio/speech is 501 */
+@@ -58,6 +58,7 @@ struct Deps {
      IVideoGen*        videos  = nullptr;   /* absent -> /v1/videos is 501 */
      IShapeGen*        shapes  = nullptr;   /* absent -> /generate is 501 */
+     IImageFilter*     filter  = nullptr;   /* an upscaler: /v1/images/edits filters the picture */
 +    IUpscaler*        upscale = nullptr;   /* a picture upscaler: /v1/images/edits upscales */
      const SpeechFormat* speech = nullptr;  /* absent -> /v1/audio/transcriptions is 501 */
  
      /* Engine-side state the server cannot see (per-card VRAM, the expert plane), as a snapshot
-@@ -558,6 +559,9 @@ private:
+@@ -638,6 +639,9 @@ private:
      HttpResponse run_job(const HttpRequest& q, HttpResponse (Server::*fn)(const HttpRequest&));
      HttpResponse handle_image_generate(const HttpRequest& q) { return handle_images(q, false); }
      HttpResponse handle_image_edit(const HttpRequest& q) { return handle_images(q, true); }
@@ -900,12 +935,12 @@ index c1c44465..0e4156d7 100644
      std::atomic<int64_t> realtime_sessions_{0};
      std::atomic<int64_t> speech_sessions_{0};
 diff --git a/docs/GUIDE.md b/docs/GUIDE.md
-index d93ef89a..4648aef3 100644
+index f60acaad..5f389f1b 100644
 --- a/docs/GUIDE.md
 +++ b/docs/GUIDE.md
-@@ -173,7 +173,7 @@ Run `radiance --help` for the complete schema. Most commonly used keys:
+@@ -236,7 +236,7 @@ option reads no plugin.
  | **llama-server Compat** | `POST /completion`, `POST /completions`, `POST /infill`, `POST /apply-template`, `GET /props` |
- | **Embeddings & Rerank** | `POST /v1/embeddings`, `POST /v1/rerank` |
+ | **Embeddings, Rerank & Classify** | `POST /v1/embeddings`, `POST /v1/rerank`, `POST /v1/classify` (sequence classifiers; vLLM's request and response) |
  | **Decision Models** | `POST /v1/systemone`, `POST /v1/decisions` |
 -| **Images** | `POST /v1/images/generations`, `POST /v1/images/edits` |
 +| **Images** | `POST /v1/images/generations`, `POST /v1/images/edits` (an upscaler: one picture in, the picture times its factor out; `core/gen/upscale.h`) |
@@ -913,7 +948,7 @@ index d93ef89a..4648aef3 100644
  | **Video** | `POST /v1/videos`, `GET /v1/videos`, `GET /v1/videos/:id`, `DELETE /v1/videos/:id`, `GET /v1/videos/:id/content` |
  | **3D Shapes** | `POST /generate`, `POST /send`, `GET /status/:uid` |
 diff --git a/tests/build_test.cpp b/tests/build_test.cpp
-index dc26eb8c..2b598f02 100644
+index 7721d909..577c5042 100644
 --- a/tests/build_test.cpp
 +++ b/tests/build_test.cpp
 @@ -450,6 +450,53 @@ TEST(a_video_only_declaration_requires_consistent_soundtrack_fields) {
@@ -971,7 +1006,7 @@ index dc26eb8c..2b598f02 100644
      NEED_PLUGIN(reg)
      Builder b(reg, make_meta(), make_ctx());
 diff --git a/tests/gen_test.cpp b/tests/gen_test.cpp
-index f376c5fe..cd81ae9f 100644
+index e14f5524..f690c17c 100644
 --- a/tests/gen_test.cpp
 +++ b/tests/gen_test.cpp
 @@ -7,6 +7,7 @@ using namespace sched_fake;
@@ -981,9 +1016,9 @@ index f376c5fe..cd81ae9f 100644
 +#include "gen/upscale.h"
  
  #include <cmath>
- #include <string>
-@@ -987,4 +988,84 @@ TEST(registered_outfill_uses_example-ui_flux_schedule_and_zero_reference_timestep)
-     run(7, 64, seven);
+ #include <limits>
+@@ -1290,4 +1291,84 @@ TEST(submit_rejects_invalid_pixels_and_short_bf16_when_not_grounded_joint) {
+     }
  }
  
 +/* ================================================================== a pixel generator's tiler

@@ -28,13 +28,12 @@
 # image to image (`strength`): kroma's enhance is this at 0.25
 0034-gen-image-to-image-strength-through-the-repaint-mach.patch
 0035-krea2-repaint-buffers-so-a-picture-can-start-the-ima.patch
-# a park keeps the prefix cache's conversations (park-keep-kv)
-0040-fleet-a-park-keeps-the-prefix-cache-s-conversations-.patch
+# (0040 dropped: upstream v2.8.0 keeps host-tiered prefix cache & checkpoints across park by default via drop_vram_prefix_cache)
 # a pixel generator: the ESRGAN upscalers (plugins/esrgan) through /v1/images/edits
 0045-gen-a-pixel-generator-an-upscaler-one-picture-in-a-l.patch
 # adapters at run time on every model (docs/results/adapters.md): slot load, module aliases,
 # narrower rank variants, full LoKr on int8 trunks and row-pieced modules
-0060-lora-a-low-rank-delta-s-energy-computed-only-where-c.patch
+# (0060 dropped: upstream v2.8.0 computes low-rank delta energy lazily in compose/truncate)
 0061-lora-lora-alias-a-text-adapter-s-module-paths-read-i.patch
 0062-lora-a-generator-s-narrower-rank-pairs-down-to-a-six.patch
 0063-lora-full-LoKr-through-a-rotated-int8-GEMM-over-row-.patch

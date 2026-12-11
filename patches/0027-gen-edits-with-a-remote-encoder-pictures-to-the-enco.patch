@@ -1,4 +1,4 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From 1c4854edbe1c12c660babf69b3f599345172f985 Mon Sep 17 00:00:00 2001
 From: Jagtesh Chadha <27375+jagtesh@users.noreply.github.com>
 Date: Fri, 4 Dec 2026 04:13:39 +0000
 Subject: [PATCH] gen: edits with a remote encoder (pictures to the encoder,
@@ -19,7 +19,7 @@ refuse the header; radium sets the same).
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 Radman: candidate
 ---
- core/engine.cpp        |  2 ++
+ core/engine_server.cpp |  2 ++
  core/gen/gen.cpp       | 10 +++++++--
  core/gen/gen.h         |  3 +++
  core/gen/remote.cpp    | 48 ++++++++++++++++++++++++++++++++++++++----
@@ -29,11 +29,11 @@ Radman: candidate
  vendor/CMakeLists.txt  |  3 +++
  8 files changed, 108 insertions(+), 13 deletions(-)
 
-diff --git a/core/engine.cpp b/core/engine.cpp
-index a7cf3215..881d3c71 100644
---- a/core/engine.cpp
-+++ b/core/engine.cpp
-@@ -4301,6 +4301,8 @@ int Engine::run_server() {
+diff --git a/core/engine_server.cpp b/core/engine_server.cpp
+index 6d2a5cb6..bbee1289 100644
+--- a/core/engine_server.cpp
++++ b/core/engine_server.cpp
+@@ -1028,6 +1028,8 @@ int Engine::run_server() {
              return RAD_E_INVAL;
          }
          in.encoder_url = cfg_.image_encoder_url;
@@ -43,10 +43,10 @@ index a7cf3215..881d3c71 100644
          in.fixed_steps = (int64_t)pg.gen_str.sigmas.size();
          in.default_cfg = gd.default_cfg;
 diff --git a/core/gen/gen.cpp b/core/gen/gen.cpp
-index f39762ab..26c71fd2 100644
+index e65c2365..af3a447d 100644
 --- a/core/gen/gen.cpp
 +++ b/core/gen/gen.cpp
-@@ -287,6 +287,11 @@ int build_layout(const Branch& b, int64_t slot_rows,
+@@ -289,6 +289,11 @@ int build_layout(const Branch& b, int64_t slot_rows,
      if (b.media)
          for (const mm::RopeLayout::Run& r : b.media->rope.runs)
              runs.push_back({ r.tok, r.n, r.item });
@@ -58,7 +58,7 @@ index f39762ab..26c71fd2 100644
      if (runs.size() != ref_hw.size()) {
          if (why) *why = "the prompt places " + std::to_string(runs.size()) + " picture(s) and " +
                          std::to_string(ref_hw.size()) + " were encoded for it";
-@@ -309,7 +314,7 @@ int build_layout(const Branch& b, int64_t slot_rows,
+@@ -311,7 +316,7 @@ int build_layout(const Branch& b, int64_t slot_rows,
          rows = text;
          for (size_t i = 0; i < runs.size(); ++i) {
              const int64_t lat = (int64_t)ref_hw[i].first * ref_hw[i].second;
@@ -67,7 +67,7 @@ index f39762ab..26c71fd2 100644
                  if (why) *why = "picture " + std::to_string(i + 1) + " has " +
                                  std::to_string(runs[i].n) + " encoder rows, which do not tile its " +
                                  std::to_string(ref_hw[i].first) + " x " +
-@@ -335,7 +340,7 @@ int build_layout(const Branch& b, int64_t slot_rows,
+@@ -337,7 +342,7 @@ int build_layout(const Branch& b, int64_t slot_rows,
              in_text = false;
          }
      };
@@ -76,7 +76,7 @@ index f39762ab..26c71fd2 100644
          if (ri < runs.size() && t == runs[ri].tok) {
              close_text();
              const int32_t h = ref_hw[ri].first, w = ref_hw[ri].second;
-@@ -354,6 +359,7 @@ int build_layout(const Branch& b, int64_t slot_rows,
+@@ -356,6 +361,7 @@ int build_layout(const Branch& b, int64_t slot_rows,
              ++ri;
              continue;
          }
@@ -85,7 +85,7 @@ index f39762ab..26c71fd2 100644
          out->src[(size_t)row] = (int32_t)t;
          for (int c = 0; c < 3; ++c) out->rope[(size_t)(c * rows + row)] = pos;
 diff --git a/core/gen/gen.h b/core/gen/gen.h
-index 84d310a5..3e0bf1df 100644
+index b648ff65..1955c554 100644
 --- a/core/gen/gen.h
 +++ b/core/gen/gen.h
 @@ -57,6 +57,9 @@ struct Branch {
@@ -219,10 +219,10 @@ index 6c0095d4..37b70e72 100644
  }  /* namespace gen */
  }  /* namespace rad */
 diff --git a/core/server/images.cpp b/core/server/images.cpp
-index 844505f5..d2351d42 100644
+index 3f2d638d..d77ffb7e 100644
 --- a/core/server/images.cpp
 +++ b/core/server/images.cpp
-@@ -542,6 +542,8 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
+@@ -581,6 +581,8 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
      g->ticket = std::make_shared<gen::Ticket>();
  
      std::vector<std::shared_ptr<mm::Item>> items;
@@ -231,7 +231,7 @@ index 844505f5..d2351d42 100644
      const int pch = (int)info.pixel_channels;
      mm::Frame outfill_source;
      if (body.contains("outfill")) {
-@@ -643,6 +645,15 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
+@@ -688,6 +690,15 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
          } else {
              mm::composite_white(info.refs_fit_output ? f : rs, &rgb);
          }
@@ -247,7 +247,7 @@ index 844505f5..d2351d42 100644
          std::shared_ptr<mm::Item> it;
          std::string why;
          if (deps_.images->picture(rgb, &it, &why) < 0 || !it)
-@@ -787,7 +798,7 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
+@@ -860,7 +871,7 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
          gen::RemoteRows rows;
          std::string why;
          const int s = gen::remote_condition(info.encoder_url, prompt, info.max_cond_tokens, &rows,
@@ -256,7 +256,7 @@ index 844505f5..d2351d42 100644
          if (s < 0) {
              *err = s == RAD_E_IO ? err_overloaded(why) : err_bad(field, why);
              return s;
-@@ -795,11 +806,9 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
+@@ -868,11 +879,9 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
          out->ext = std::move(rows.bf16);
          out->tokens.assign((size_t)rows.rows, 0);
          out->n_drop = 0;
@@ -270,10 +270,10 @@ index 844505f5..d2351d42 100644
          ApiError err;
          auto encode = info.encoder_url.empty() ? std::function<int(const std::string&, const char*,
 diff --git a/tests/gen_test.cpp b/tests/gen_test.cpp
-index 263f507d..41841fa9 100644
+index 6f109efb..451b1ea7 100644
 --- a/tests/gen_test.cpp
 +++ b/tests/gen_test.cpp
-@@ -355,6 +355,26 @@ TEST(the_generators_sequence_lays_out_text_and_pictures) {
+@@ -356,6 +356,26 @@ TEST(the_generators_sequence_lays_out_text_and_pictures) {
      CHECK(has(why, "no longer than its fixed prefix"));
  }
  
