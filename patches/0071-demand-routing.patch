@@ -1,0 +1,257 @@
+From dc73ceb4749ab007e734706a2c3cfaa3efab6a5a Mon Sep 17 00:00:00 2001
+From: radman <radman@localhost>
+Date: Mon, 14 Dec 2026 01:35:31 +0000
+Subject: [PATCH] Prefer warm staging copies and yield background fills to
+ demand
+
+Radman: candidate
+---
+ core/device/paging.cpp    |  7 +++++--
+ core/fleet/fleet.cpp      | 11 +++++++++--
+ core/mem/ckpt_store.cpp   | 34 ++++++++++++++++++++++++++++++----
+ core/mem/ckpt_store.h     |  3 ++-
+ core/place/mover.cpp      | 14 +++++++++++++-
+ core/place/mover.h        |  2 ++
+ tests/ckpt_store_test.cpp | 16 +++++++++++++++-
+ 7 files changed, 76 insertions(+), 11 deletions(-)
+
+diff --git a/core/device/paging.cpp b/core/device/paging.cpp
+index fc7971209..84e9b4df2 100644
+--- a/core/device/paging.cpp
++++ b/core/device/paging.cpp
+@@ -1138,8 +1138,11 @@ int page_in_begin(int owner, bool live, int64_t* left, std::vector<PageSpan>* re
+             if (!any) break;
+         }
+     }
+-    /* With anything on disk, read_back waits for the stream, the host copies with it. */
+-    if (const int rc = read_back(disk, st); rc < 0) return undo(rc);
++    /* Host chunks land at the shadow and are fenced at page_in_end. Disk chunks
++     * land at disjoint base addresses. Give the ring its own stream so recycling
++     * a disk buffer never waits behind the entire host queue. read_back drains it. */
++    Streams disk_st;
++    if (const int rc = read_back(disk, disk_st); rc < 0) return undo(rc);
+     std::vector<Gone> gone;
+     {
+         std::lock_guard<std::mutex> lk(g_mu);
+diff --git a/core/fleet/fleet.cpp b/core/fleet/fleet.cpp
+index 09365cf47..0e761dce1 100644
+--- a/core/fleet/fleet.cpp
++++ b/core/fleet/fleet.cpp
+@@ -2419,7 +2419,7 @@ void Fleet::fill_op(Model& m) {
+     // Size and reserve the fill together with parks and load reservations. The transfer itself
+     // runs without room_mu_: a slow drive must not hold up another model's room decision.
+     std::unique_lock<std::recursive_mutex> room_lock(room_mu_);
+-    /* A GiB at a time: a restore asked for meanwhile waits for one batch at most. */
++    /* Reserve a GiB at a time, but yield between smaller reads on demand. */
+     constexpr int64_t kBatch = (int64_t)1 << 30;
+     if (host_room() - kFillSlack - Engine::kRefillHost < kBatch) {
+         /* Snapshot stores of parked models are worth less than weights on the drive: pinning one
+@@ -2448,7 +2448,14 @@ void Fleet::fill_op(Model& m) {
+             int64_t bytes;
+             ~FillReservation() { total.fetch_sub(bytes); }
+         } hold{ host_reserve_, reserved };
+-        n = m.engine->fill_host(budget);
++        constexpr int64_t slice = 128ll << 20;
++        n = 0;
++        while (n < budget && !front_.activity(m.entry.name).waiting) {
++            const int64_t got = m.engine->fill_host(std::min(slice, budget - n));
++            if (got < 0) { n = got; break; }
++            if (!got) break;
++            n += got;
++        }
+     }
+     if (n < 0) {
+         RAD_WARN("model %s: reading its parked copy into host memory failed: %s", m.entry.name.c_str(),
+diff --git a/core/mem/ckpt_store.cpp b/core/mem/ckpt_store.cpp
+index cb85c0caa..c495001fd 100644
+--- a/core/mem/ckpt_store.cpp
++++ b/core/mem/ckpt_store.cpp
+@@ -279,6 +279,7 @@ void CheckpointStore::free(int32_t slot) {
+     if (slot < 0 || slot >= cap_slots_) return;
+     if (!is_used_locked(slot)) return;
+     SlotMeta& m = slots_[(size_t)slot];
++    for (auto& b : staging_) if (b.cached_slot == slot) b.cached_slot = -1;
+     if (m.doomed) return;   /* already freed while write or restore in flight */
+     if (m.in_flight_buf >= 0 || m.save_building || m.active_restores > 0) {
+         /* Write, staged save build, or restore is still in flight: defer bitmap recycling until
+@@ -313,9 +314,13 @@ bool CheckpointStore::has_active_restore(int32_t slot) const {
+ }
+ 
+ int32_t CheckpointStore::find_free_buf_locked() const {
+-    for (size_t i = 0; i < staging_.size(); ++i)
+-        if (staging_[i].state == BufState::Free) return (int32_t)i;
+-    return -1;
++    int32_t victim = -1;
++    for (size_t i = 0; i < staging_.size(); ++i) {
++        if (staging_[i].state != BufState::Free) continue;
++        if (staging_[i].cached_slot < 0) return (int32_t)i;
++        victim = (int32_t)i;
++    }
++    return victim;
+ }
+ 
+ void CheckpointStore::release_buf_if_idle_locked(StagingBuf& b) {
+@@ -408,6 +413,8 @@ int CheckpointStore::begin_save(int32_t slot, SaveHandle* out) {
+     }
+ 
+     StagingBuf& b = staging_[(size_t)picked];
++    for (auto& other : staging_) if (other.cached_slot == slot) other.cached_slot = -1;
++    b.cached_slot = -1;
+     b.state       = BufState::SaveBuilding;
+     b.slot        = slot;
+     b.writer_done = false;
+@@ -494,7 +501,14 @@ int CheckpointStore::acquire_restore(int32_t slot, RestoreHandle* out) {
+             }
+ 
+             reap_restores_locked();
+-            picked = find_free_buf_locked();
++            if (slots_[(size_t)slot].save_building) return RAD_E_STATE;
++            for (size_t i = 0; i < staging_.size(); ++i) {
++                if (staging_[i].state == BufState::Free && staging_[i].cached_slot == slot) {
++                    picked = (int32_t)i;
++                    break;
++                }
++            }
++            if (picked < 0) picked = find_free_buf_locked();
+             if (picked >= 0) {
+                 StagingBuf& b = staging_[(size_t)picked];
+                 b.state           = BufState::RestoreBusy;
+@@ -502,6 +516,14 @@ int CheckpointStore::acquire_restore(int32_t slot, RestoreHandle* out) {
+                 b.writer_done     = true;
+                 b.active_restores = 1;
+                 slots_[(size_t)slot].active_restores++;
++                if (b.cached_slot == slot) {
++                    staging_hits_.fetch_add(1, std::memory_order_relaxed);
++                    *out = { picked, slot, b.ptr, true };
++                    return RAD_OK;
++                }
++                // Reserve the tag before unlocking. A free or rewrite invalidates it
++                // even while I/O is pending. Only an idle buffer can serve a hit.
++                b.cached_slot = slot;
+                 ptr               = b.ptr;
+                 break;
+             }
+@@ -529,6 +551,10 @@ int CheckpointStore::acquire_restore(int32_t slot, RestoreHandle* out) {
+ 
+     const int rc = parallel_io(ptr, (int64_t)slot * stride_bytes_, stride_bytes_, /*write=*/false);
+     if (rc != RAD_OK) {
++        {
++            std::lock_guard<std::mutex> lk(mu_);
++            staging_[(size_t)picked].cached_slot = -1;
++        }
+         finish_restore({ picked, slot, ptr, false });
+         return rc;
+     }
+diff --git a/core/mem/ckpt_store.h b/core/mem/ckpt_store.h
+index 7762e1bfe..8fc32bfc3 100644
+--- a/core/mem/ckpt_store.h
++++ b/core/mem/ckpt_store.h
+@@ -124,7 +124,7 @@ public:
+     /* ---------------- Disk-mode restore path ---------------- */
+ 
+     /* Acquire a pinned staging buffer holding `slot`'s bytes. If `slot` is still in staging
+-     * (in-flight write), returns that staging buffer directly with `out->from_staging = true`
++     * (in-flight write or retained read), returns that staging buffer directly with `out->from_staging = true`
+      * (zero disk read). Otherwise reads from disk into a free staging buffer (outside the lock).
+      *
+      * Same-stream ordering precondition on staging hits (`out->from_staging == true`): if D2H save
+@@ -180,6 +180,7 @@ private:
+     };
+ 
+     struct StagingBuf {
++        int32_t cached_slot = -1;  /* completed read, reusable only when Free */
+         void*    ptr                = nullptr;
+         BufState state              = BufState::Free;
+         int32_t  slot               = -1;
+diff --git a/core/place/mover.cpp b/core/place/mover.cpp
+index 15aeeee86..64cd81226 100644
+--- a/core/place/mover.cpp
++++ b/core/place/mover.cpp
+@@ -393,6 +393,7 @@ int Mover::init(const Program& prog, const Plan& plan, const MoverConfig& cfg, P
+         }
+         stage_stride_ = FileTier::direct_align(widest);
+         if (cfg_.stage_slots > 0 && stage_stride_ > 0) {
++            stage_units_cached_.assign(cfg_.stage_slots, -1);
+             stage_ = reserve("file-tier staging", (int64_t)cfg_.stage_slots * stage_stride_, RAD_MEM_HOST_PINNED);
+             if (!stage_) {
+                 RAD_ERR("mover: no pinned memory for the file tier's %d staging slots of %s",
+@@ -717,10 +718,20 @@ int Mover::resolve_stage_source(int32_t unit, const void** src_out) {
+         if (!file_.ok() || !stage_) return RAD_E_STATE;
+         /* The ring has wrapped: the copies out of its slots may still be queued on the mover or
+          * staging stream, and the pread below would overwrite a source they have not read yet. */
+-        if (stage_next_ == 0 && stats_.ssd_reads > 0) {
++        for (size_t i = 0; i < stage_units_cached_.size(); ++i) {
++            if (stage_units_cached_[i] != unit) continue;
++            *src_out = (char*)stage_ + i * stage_stride_;
++            // A hit can re-arm a slot ahead of the cursor after the last wrap fence.
++            if ((int)i >= stage_next_) stage_reused_ = true;
++            return RAD_OK;
++        }
++        if (stage_reused_ || (stage_next_ == 0 && stats_.ssd_reads > 0)) {
+             if (stage_stream_) RAD_TRY(rad_stream_sync(stage_stream_));
+             RAD_TRY(rad_stream_sync(mover_));
++            stage_reused_ = false;
+         }
++        auto& tag = stage_units_cached_[stage_next_];
++        tag = -1;
+         char* stage = (char*)stage_ + (int64_t)stage_next_ * stage_stride_;
+         stage_next_ = (stage_next_ + 1) % std::max(1, cfg_.stage_slots);
+         /* Weight by weight, each to its own offset in the unit. A container entry holds a
+@@ -755,6 +766,7 @@ int Mover::resolve_stage_source(int32_t unit, const void** src_out) {
+             }
+             RAD_TRY(relayout_weight(wi, ptrs, stage + mu.offset[k]));
+         }
++        tag = unit;
+         ++stats_.ssd_reads;
+         stats_.ssd_bytes += (uint64_t)us.bytes;
+         src = stage;
+diff --git a/core/place/mover.h b/core/place/mover.h
+index 235136f7c..a1535539e 100644
+--- a/core/place/mover.h
++++ b/core/place/mover.h
+@@ -924,6 +924,8 @@ private:
+     void*    stage_ = nullptr;          /* pinned staging ring for file-tier reads */
+     int64_t  stage_stride_ = 0;
+     int      stage_next_ = 0;
++    std::vector<int32_t> stage_units_cached_;  /* immutable file units, -1 while filling */
++    bool stage_reused_ = false;
+ 
+     /* The file stager's two VRAM buffers, one allocation, and the pinned windows it reads
+      * through, each with the event behind the copies out of it. */
+diff --git a/tests/ckpt_store_test.cpp b/tests/ckpt_store_test.cpp
+index 5ebb79a1d..03f851730 100644
+--- a/tests/ckpt_store_test.cpp
++++ b/tests/ckpt_store_test.cpp
+@@ -247,7 +247,7 @@ TEST(restore_hits_in_flight_write_directly_from_staging_without_disk_read) {
+ 
+     constexpr int64_t kSlotBytes = 8192;
+     CheckpointStore store;
+-    REQUIRE_EQ(store.open_disk(td.path.c_str(), kSlotBytes, 4), RAD_OK);
++    REQUIRE_EQ(store.open_disk(td.path.c_str(), kSlotBytes, 1), RAD_OK);
+ 
+     Gate gate;
+     store.set_write_delay_hook([&](int32_t) { gate.block_here(); });
+@@ -288,6 +288,20 @@ TEST(restore_hits_in_flight_write_directly_from_staging_without_disk_read) {
+     CHECK(check_pattern(rh2.ptr, (size_t)kSlotBytes, 0x55));
+     store.finish_restore(rh2);
+ 
++    REQUIRE_EQ(store.acquire_restore(s, &rh2), RAD_OK);
++    CHECK(rh2.from_staging);
++    CHECK_EQ(store.disk_reads(), 1ull);
++    CHECK(check_pattern(rh2.ptr, (size_t)kSlotBytes, 0x55));
++    store.finish_restore(rh2);
++    store.free(s);
++    REQUIRE_EQ(store.alloc(), s);
++    REQUIRE_EQ(store.begin_save(s, &sh), RAD_OK);
++    fill_pattern(sh.ptr, (size_t)kSlotBytes, 0x33);
++    store.commit_save(sh);
++    store.drain();
++    REQUIRE_EQ(store.acquire_restore(s, &rh2), RAD_OK);
++    CHECK(check_pattern(rh2.ptr, (size_t)kSlotBytes, 0x33));
++    store.finish_restore(rh2);
+     store.close();
+ }
+ 
+-- 
+2.53.0
+

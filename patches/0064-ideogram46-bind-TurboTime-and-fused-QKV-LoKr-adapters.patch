@@ -1,0 +1,179 @@
+From c13e511a451a3e4b7b9af739d70201180fc82bb5 Mon Sep 17 00:00:00 2001
+From: radman <radman@localhost>
+Date: Fri, 11 Dec 2026 20:26:39 +0000
+Subject: [PATCH] ideogram46: bind TurboTime and fused QKV LoKr adapters
+
+Radman: candidate
+---
+ arch/ideogram46/ideogram46.cpp |   8 +++
+ core/lora/lokr.cpp             | 123 +++++++++++++++++++++------------
+ 2 files changed, 85 insertions(+), 46 deletions(-)
+
+diff --git a/arch/ideogram46/ideogram46.cpp b/arch/ideogram46/ideogram46.cpp
+index 32d350e9d..97d02c9f6 100644
+--- a/arch/ideogram46/ideogram46.cpp
++++ b/arch/ideogram46/ideogram46.cpp
+@@ -730,6 +730,14 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
+     m.b_prev  = decl_b(b, nm.f("lat_preview"), RAD_BF16, { lane_rows, m.C }, RAD_BUF_PERSIST);
+     m.b_store = decl_b(b, nm.f("cond_store"), RAD_BF16,
+                        { 2 * m.lanes * cond_rows(m.max_refs), gd.n_embd }, RAD_BUF_PERSIST);
++    // ComfyUI stores QKV as one projection; Diffusers stores the same rows as Q, K, V.
++    const int64_t qkv_part = gd.head_dim * gd.n_head_all;
++    RAD_ARCH_TRY(lora_names(b, "transformer.", kLoraDiffusionSpellings, {
++        {"layers.#.attention.qkv", "layers.#.attention.to_q", 0, qkv_part, 0},
++        {"layers.#.attention.qkv", "layers.#.attention.to_k", qkv_part, 2 * qkv_part, 0},
++        {"layers.#.attention.qkv", "layers.#.attention.to_v", 2 * qkv_part, 3 * qkv_part, 0},
++        {"layers.#.attention.o", "layers.#.attention.to_out.0"},
++    }));
+     /* The DiT first: the conditioning pass reads its role embeddings. */
+     RAD_ARCH_TRY(declare_dit(b, meta, m));
+     RAD_ARCH_TRY(declare_te(b, meta, m));
+diff --git a/core/lora/lokr.cpp b/core/lora/lokr.cpp
+index c26ef5382..0135039f5 100644
+--- a/core/lora/lokr.cpp
++++ b/core/lora/lokr.cpp
+@@ -509,6 +509,30 @@ bool kron_rows(const Site& s, const std::string& mod, int64_t A, int64_t C, int6
+     return true;
+ }
+ 
++/* A fused adapter can land on separate checkpoint tensors read by the same GEMM.
++ * Keep the Kronecker factors whole when those tensors reconstruct its rows in order. */
++bool fused_alias_rows(const Site& site, const std::vector<Target>& targets, int64_t rows,
++                      int64_t* y0) {
++    int64_t next = 0;
++    while (next < rows) {
++        const auto alias = std::find_if(targets.begin(), targets.end(),
++            [&](const Target& t) { return t.from_lo == next; });
++        if (alias == targets.end() || alias->from_hi <= next || alias->from_hi > rows)
++            return false;
++        const int64_t count = alias->from_hi - next;
++        const auto part = std::find_if(site.parts.begin(), site.parts.end(), [&](const SitePart& p) {
++            return p.module == alias->module && p.src_lo <= alias->to_lo &&
++                   p.src_hi - alias->to_lo >= count;
++        });
++        if (part == site.parts.end()) return false;
++        const int64_t y = part->y_col + alias->to_lo - part->src_lo;
++        if (next == 0) *y0 = y;
++        if (y != *y0 + next) return false;
++        next = alias->from_hi;
++    }
++    return true;
++}
++
+ /* The (pool, module, summed strength) of every full-factor LoKr module the request names. */
+ struct Copy { size_t pool; const FileModule* module; double strength; };
+ int collect(const Program& p, const std::vector<Strength>& ads, std::map<size_t, Copy>* out, std::string* err) {
+@@ -587,57 +611,64 @@ int declare_full_lokr(Builder& b, const LoraConfig& cfg, const std::vector<Site>
+                 return fail(err, path + ": " + m.key + ": a full LoKr is served with matrix factors and a "
+                                  "bf16 lokr_w2");
+             const int64_t A = m.t[0]->shape[0], B = m.t[0]->shape[1], C = m.t[3]->shape[0], E = m.t[3]->shape[1];
++            const bool fused_alias = std::any_of(ts.begin(), ts.end(), [](const Target& t) {
++                return t.from_lo || t.from_hi || t.to_lo;
++            });
+             for (const Target& target : ts) {
+-                if (target.from_lo || target.from_hi || target.to_lo)
+-                    return fail(err, path + ": " + m.key + ": a full LoKr through a sliced alias is not supported");
+                 bool placed = false;
+                 std::set<int> pools;
+-                for (const auto& s : sites)
+-                    for (const auto& part : s.parts) {
+-                        if (!part_of(part.module, target.module) || !pools.insert(s.pool).second) continue;
+-                        /* The module's rows at this site, whole or as row pieces (RAD_MAP_ROWS: MOSS's
+-                         * ffn_up_gate is read [gate | up] from the checkpoint's [up | gate]). Pieces that
+-                         * move whole W2-high blocks are W1's rows reordered (LokrPool::w1_rows). */
+-                        std::vector<int32_t> w1_rows;
+-                        int64_t y0 = 0;
+-                        if (p.ctx.world_size != 1 || s.K_r != B * E ||
+-                            !kron_rows(s, target.module, A, C, &y0, &w1_rows))
+-                            return fail(err, path + ": " + m.key + ": a full LoKr needs an unsharded site that "
+-                                             "reads the whole module, or row pieces of whole W1 rows (" +
+-                                             target.module + ")");
+-                        const int64_t fwht = s.fwht128_input ? 128 : 0;
+-                        const int64_t G = lokr_group(E, fwht);
+-                        if (G > 1 && B % G)
+-                            return fail(err, path + ": " + m.key + ": W2 is " + std::to_string(E) +
+-                                             " wide, its site's weight is rotated in blocks of " +
+-                                             std::to_string(fwht) + " columns, and W1's " + std::to_string(B) +
+-                                             " columns do not group by " + std::to_string(G));
+-                        LokrPool lp;
+-                        lp.path = path; lp.key = m.key; lp.module = target.module; lp.lora_pool = s.pool;
+-                        lp.A = A; lp.B = B; lp.C = C; lp.E = E; lp.y_col = y0; lp.fwht = fwht; lp.G = G;
+-                        lp.w1_rows = std::move(w1_rows);
+-                        lp.active.assign((size_t)S, 0);
+-                        const std::string stem = "lokr." + std::to_string(p.lokr_pools.size());
+-                        lp.w1 = persist(b, stem + ".w1", RAD_F32, { S, A, B });
+-                        if (!lp.w1) return fail(err, "cannot declare the full LoKr factors of " + m.key);
+-                        std::string mx_why;
+-                        std::string i8_why;
+-                        if (declare_mx(b, cfg, s, &lp, &mx_why)) {
+-                            ++n_mx;
+-                        } else if (s.fwht128_input && declare_i8(b, cfg, s, &lp, &i8_why)) {
+-                            ++n_i8;
+-                        } else {
+-                            if (s.fwht128_input) mx_why = i8_why;
+-                            ++exact_why[mx_why];
+-                            lp.w2 = persist(b, stem + ".w2", RAD_BF16, { S, lp.w2_rows(), lp.w2_cols() });
+-                            if (!lp.w2) return fail(err, "cannot declare the full LoKr factors of " + m.key);
+-                            p.lokr_width = std::max(p.lokr_width, B * C);
+-                        }
+-                        p.lokr_pools.push_back(std::move(lp));
+-                        placed = true;
++                for (const auto& s : sites) {
++                    if (!std::any_of(s.parts.begin(), s.parts.end(), [&](const SitePart& part) {
++                            return part_of(part.module, target.module);
++                        })) continue;
++                    if (pools.count(s.pool)) continue;
++                    /* The module's rows at this site, whole or as row pieces (RAD_MAP_ROWS: MOSS's
++                     * ffn_up_gate is read [gate | up] from the checkpoint's [up | gate]). Pieces that
++                     * move whole W2-high blocks are W1's rows reordered (LokrPool::w1_rows). */
++                    std::vector<int32_t> w1_rows;
++                    int64_t y0 = 0;
++                    if (fused_alias && !fused_alias_rows(s, ts, A * C, &y0)) continue;
++                    if (p.ctx.world_size != 1 || s.K_r != B * E ||
++                        (!fused_alias && !kron_rows(s, target.module, A, C, &y0, &w1_rows)))
++                        return fail(err, path + ": " + m.key + ": a full LoKr needs an unsharded site that "
++                                         "reads the whole module, or row pieces of whole W1 rows (" +
++                                         target.module + ")");
++                    const int64_t fwht = s.fwht128_input ? 128 : 0;
++                    const int64_t G = lokr_group(E, fwht);
++                    if (G > 1 && B % G)
++                        return fail(err, path + ": " + m.key + ": W2 is " + std::to_string(E) +
++                                         " wide, its site's weight is rotated in blocks of " +
++                                         std::to_string(fwht) + " columns, and W1's " + std::to_string(B) +
++                                         " columns do not group by " + std::to_string(G));
++                    LokrPool lp;
++                    lp.path = path; lp.key = m.key; lp.module = target.module; lp.lora_pool = s.pool;
++                    lp.A = A; lp.B = B; lp.C = C; lp.E = E; lp.y_col = y0; lp.fwht = fwht; lp.G = G;
++                    lp.w1_rows = std::move(w1_rows);
++                    lp.active.assign((size_t)S, 0);
++                    const std::string stem = "lokr." + std::to_string(p.lokr_pools.size());
++                    lp.w1 = persist(b, stem + ".w1", RAD_F32, { S, A, B });
++                    if (!lp.w1) return fail(err, "cannot declare the full LoKr factors of " + m.key);
++                    std::string mx_why;
++                    std::string i8_why;
++                    if (declare_mx(b, cfg, s, &lp, &mx_why)) {
++                        ++n_mx;
++                    } else if (s.fwht128_input && declare_i8(b, cfg, s, &lp, &i8_why)) {
++                        ++n_i8;
++                    } else {
++                        if (s.fwht128_input) mx_why = i8_why;
++                        ++exact_why[mx_why];
++                        lp.w2 = persist(b, stem + ".w2", RAD_BF16, { S, lp.w2_rows(), lp.w2_cols() });
++                        if (!lp.w2) return fail(err, "cannot declare the full LoKr factors of " + m.key);
++                        p.lokr_width = std::max(p.lokr_width, B * C);
+                     }
++                    p.lokr_pools.push_back(std::move(lp));
++                    pools.insert(s.pool);
++                    placed = true;
++                }
+                 if (!placed)
+-                    return fail(err, path + ": " + m.key + ": no site reads " + target.module);
++                    return fail(err, path + ": " + m.key + ": no site reads the complete LoKr "
++                                     "projection for " + target.module);
++                if (fused_alias) break;
+             }
+         }
+     }
+-- 
+2.53.0
+

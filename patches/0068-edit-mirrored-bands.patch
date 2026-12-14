@@ -1,0 +1,669 @@
+From a3982901dec12b8b5cf312598025445948da5e18 Mon Sep 17 00:00:00 2001
+From: radman <radman@localhost>
+Date: Fri, 11 Dec 2026 23:10:51 +0000
+Subject: [PATCH] images: mirror Qwen and Ideogram references and trim at
+ output resolution
+
+Radman: carry. Only the server sees original pixels, the reference area, and the raw decoder buffers for both previews and completed edits. The plugin receives preprocessed references. The gateway would need to duplicate both image codecs.
+---
+ core/mm/imaging.cpp      |  18 +++-
+ core/mm/imaging.h        |   3 +
+ core/server/edit_frame.h |  96 +++++++++++++++++++
+ core/server/images.cpp   | 196 +++++++++++++++++++++++----------------
+ tests/arch_test.cpp      |   3 +-
+ tests/images_test.cpp    | 139 +++++++++++++++++++++++++--
+ 6 files changed, 359 insertions(+), 96 deletions(-)
+ create mode 100644 core/server/edit_frame.h
+
+diff --git a/core/mm/imaging.cpp b/core/mm/imaging.cpp
+index a9aab4a2a..732f20c86 100644
+--- a/core/mm/imaging.cpp
++++ b/core/mm/imaging.cpp
+@@ -98,21 +98,30 @@ void run_rows(int rows, const std::function<void(int)>& row) {
+ 
+ }  /* namespace */
+ 
+-static void resize_rgba(const FrameRGBA& src, int32_t w, int32_t h, bool bilinear, FrameRGBA* out, bool cover = false);
++static void resize_rgba(const FrameRGBA& src, int32_t w, int32_t h, bool bilinear, FrameRGBA* out, double step = 0.0);
+ 
+ void resize_lanczos_rgba(const FrameRGBA& src, int32_t w, int32_t h, FrameRGBA* out) {
+     resize_rgba(src, w, h, false, out);
+ }
+ 
+ void resize_cover_rgba(const FrameRGBA& src, int32_t w, int32_t h, FrameRGBA* out) {
+-    resize_rgba(src, w, h, false, out, true);
++    const double step = w > 0 && h > 0 ? std::min(double(src.w) / w, double(src.h) / h) : 0.0;
++    resize_rgba(src, w, h, false, out, step);
++}
++
++void resize_fit_rgba(const FrameRGBA& src, int32_t w, int32_t h, FrameRGBA* out) {
++    if (w <= 0 || h <= 0 || src.w <= 0 || src.h <= 0) { *out = {}; return; }
++    const double step = std::max(double(src.w) / w, double(src.h) / h);
++    w = std::min<int64_t>(w, (int64_t(h) * src.w + src.h - 1) / src.h);
++    h = std::min<int64_t>(h, (int64_t(w) * src.h + src.w - 1) / src.w);
++    resize_rgba(src, w, h, false, out, step);
+ }
+ 
+ void resize_bilinear_rgba(const FrameRGBA& src, int32_t w, int32_t h, FrameRGBA* out) {
+     resize_rgba(src, w, h, true, out);
+ }
+ 
+-static void resize_rgba(const FrameRGBA& src, int32_t w, int32_t h, bool bilinear, FrameRGBA* out, bool cover) {
++static void resize_rgba(const FrameRGBA& src, int32_t w, int32_t h, bool bilinear, FrameRGBA* out, double step) {
+     const int iw = src.w, ih = src.h;
+     if (w <= 0 || h <= 0 || iw <= 0 || ih <= 0) {
+         out->w = 0; out->h = 0; out->rgba.clear();
+@@ -136,8 +145,7 @@ static void resize_rgba(const FrameRGBA& src, int32_t w, int32_t h, bool bilinea
+     });
+     // Sample a centered fractional source window. Rounding the crop to integer
+     // pixels first would give the two axes slightly different scale factors.
+-    const double step = cover ? std::min(double(iw) / w, double(ih) / h) : 0.0;
+-    const bool horiz = cover || w != iw, vert = cover || h != ih;
++    const bool horiz = step > 0 || w != iw, vert = step > 0 || h != ih;
+     const Axis ax = coeffs(iw, w, bilinear, step), ay = coeffs(ih, h, bilinear, step);
+     /* Pick the smaller intermediate buffer when both axes resize (e.g., 16x65536 -> 65536x16),
+      * matching processor.cpp's resize_bicubic_aa_f32. */
+diff --git a/core/mm/imaging.h b/core/mm/imaging.h
+index 1e9f6f3fd..726028106 100644
+--- a/core/mm/imaging.h
++++ b/core/mm/imaging.h
+@@ -20,6 +20,9 @@ namespace mm {
+ void resize_lanczos_rgba(const FrameRGBA& src, int32_t w, int32_t h, FrameRGBA* out);
+ /* Lanczos with one scale for both axes, trimming excess equally from opposite edges. */
+ void resize_cover_rgba(const FrameRGBA& src, int32_t w, int32_t h, FrameRGBA* out);
++/* Fit within the box at one scale, rounding a fractional last pixel outwards.
++ * Returns the actual content dimensions, which can be smaller than the box. */
++void resize_fit_rgba(const FrameRGBA& src, int32_t w, int32_t h, FrameRGBA* out);
+ /* The same for RGB: PIL's LANCZOS on the RGB image, which is the RGBA one at alpha 255. */
+ void resize_lanczos_rgb(const Frame& src, int32_t w, int32_t h, Frame* out);
+ /* The same with PIL's BILINEAR filter (a triangle of support 1, widened when shrinking). */
+diff --git a/core/server/edit_frame.h b/core/server/edit_frame.h
+new file mode 100644
+index 000000000..7ab78f7a1
+--- /dev/null
++++ b/core/server/edit_frame.h
+@@ -0,0 +1,96 @@
++#pragma once
++
++#include "mm/imaging.h"
++#include <algorithm>
++#include <cmath>
++#include <cstring>
++
++namespace rad::server::edit_frame {
++
++// The complete grid and its visible rectangle. Opposite margins may differ by
++// one pixel, so a later 2x edit must scale the original offset as well as size.
++struct Frame {
++    int w, h, x, y, width, height;
++};
++
++inline int up(int n, int grid) { return ((n + grid - 1) / grid) * grid; }
++
++// Largest uniform fit with a complete grid inside the budget, never upsampling.
++// Bounding the long side makes the search monotone even for a 1-pixel short side.
++inline Frame reference(int w, int h, int grid, int64_t budget) {
++    const bool tall = w < h;
++    const int a = std::max(w, h), b = std::min(w, h);
++    auto shorter = [&](int n) { return int((int64_t(n) * b + a - 1) / a); };
++    int lo = 1, hi = a;
++    while (lo < hi) {
++        const int mid = (lo + hi + 1) / 2;
++        if (int64_t(up(mid, grid)) * up(shorter(mid), grid) <= budget) lo = mid;
++        else hi = mid - 1;
++    }
++    const int cw = tall ? shorter(lo) : lo, ch = tall ? lo : shorter(lo);
++    const int pw = up(cw, grid), ph = up(ch, grid);
++    return {pw, ph, (pw - cw) / 2, (ph - ch) / 2, cw, ch};
++}
++
++inline int mirror(int i, int n) {
++    i %= 2 * n;
++    if (i < 0) i += 2 * n;
++    return i < n ? i : 2 * n - 1 - i;
++}
++
++// Symmetric reflection, including the edge pixel, exactly as in the trials.
++// Mirror RGBA together, including the corners and bands wider than the image.
++inline mm::FrameRGBA prepare(const mm::FrameRGBA& src, const Frame& f) {
++    mm::FrameRGBA content;
++    if (src.w != f.width || src.h != f.height) {
++        mm::resize_fit_rgba(src, f.width, f.height, &content);
++        if (content.w != f.width || content.h != f.height)
++            mm::resize_cover_rgba(src, f.width, f.height, &content); // explicit reframe
++    }
++    if (f.width == f.w && f.height == f.h)
++        return content.w ? std::move(content) : src;
++    const auto& in = content.w ? content : src;
++    mm::FrameRGBA out{f.w, f.h, std::vector<uint8_t>(size_t(f.w) * f.h * 4)};
++    for (int y = 0; y < f.h; ++y) {
++        const auto* row = in.rgba.data() + size_t(mirror(y - f.y, in.h)) * in.w * 4;
++        auto* dst = out.rgba.data() + size_t(y) * f.w * 4;
++        std::memcpy(dst + f.x * 4, row, size_t(in.w) * 4);
++        for (int x = 0; x < f.x; ++x)
++            std::memcpy(dst + 4*x, row + 4*mirror(x - f.x, in.w), 4);
++        for (int x = f.x + in.w; x < f.w; ++x)
++            std::memcpy(dst + 4*x, row + 4*mirror(x - f.x, in.w), 4);
++    }
++    return out;
++}
++
++// Express the reference bands in output pixels. Split any further grid slack
++// equally. When the client reframes, only account for the output's own grid.
++inline Frame output(const Frame& ref, int w, int h, int grid, bool same_aspect) {
++    auto axis = [&](int n, int full, int start, int content, int& offset) {
++        const int64_t extra = same_aspect ? (int64_t(n) * (full - content) + content/2) / content : 0;
++        const int total = up(n + int(extra), grid);
++        offset = int((total - n - extra) / 2 + (extra ? (int64_t(n) * start + content/2) / content : 0));
++        return total;
++    };
++    Frame f{};
++    f.w = axis(w, ref.w, ref.x, ref.width, f.x);
++    f.h = axis(h, ref.h, ref.y, ref.height, f.y);
++    f.width = w;
++    f.height = h;
++    return f;
++}
++
++// Compact rows before flattening alpha or encoding PNG/JPEG/WebP. Moving top
++// to bottom is safe even for a one-pixel horizontal overlap.
++inline bool trim(std::vector<uint8_t>& px, int channels, const Frame& f) {
++    if (channels < 1 || px.size() != size_t(f.w) * f.h * channels) return false;
++    if (f.width == f.w && f.height == f.h) return true;
++    const size_t stride = size_t(f.width) * channels;
++    for (int y = 0; y < f.height; ++y)
++        std::memmove(px.data() + size_t(y) * stride,
++                     px.data() + (size_t(y + f.y) * f.w + f.x) * channels, stride);
++    px.resize(size_t(f.height) * stride);
++    return true;
++}
++
++}  // namespace rad::server::edit_frame
+diff --git a/core/server/images.cpp b/core/server/images.cpp
+index 2a80bfd4e..5e0c23279 100644
+--- a/core/server/images.cpp
++++ b/core/server/images.cpp
+@@ -3,8 +3,8 @@
+  *
+  * Request: the prompt goes into the model's own template (ImageGenInfo), including the fixed
+  * system turn the generator drops; a transparent background is requested in the model's trained
+- * wording. Each edit picture is resized to the model's reference area at its own aspect (PIL's
+- * premultiplied Lanczos, as diffusers does) and read twice: as RGBA by the generator's encoder,
++ * wording. Edit references use the model's grid and area budget.
++ * The two readers can use the same frame: as RGBA by the generator's encoder,
+  * and composited on white by the conditioning network's. With a mask, the first picture is
+  * repainted where the mask is transparent; the rest is restored exactly after decoding.
+  *
+@@ -21,6 +21,7 @@
+  * `.completed` event per image.
+  */
+ #include "server.h"
++#include "edit_frame.h"
+ #include "loras.h"
+ #include "media_req.h"
+ #include "oai.h"
+@@ -104,38 +105,6 @@ void dims_for(double area, double ratio, int32_t mult, int32_t* w, int32_t* h) {
+     if (*h < mult) *h = mult;
+ }
+ 
+-/* Fit the reference at a uniform scale. Search nearby 32px grid points together so
+- * rounding the two sides independently does not squeeze a near-matching aspect. */
+-mm::FrameRGBA fit_ideogram_ref(const mm::FrameRGBA& src, int32_t grid, int64_t budget) {
+-    const double area = std::min<double>(budget, int64_t(src.w) * src.h);
+-    const bool wide = src.w >= src.h;
+-    const double ratio = double(std::max(src.w, src.h)) / std::min(src.w, src.h);
+-    // Choose the short side first. A single grid step on the long side has
+-    // the smallest relative effect. Allow small images a finer grid when needed.
+-    const double target = std::sqrt(area / ratio);
+-    const double limit = std::min<double>(budget, std::max(1024.0 * 1024, area * 1.12));
+-    const int start = std::max(grid, int(target * 0.94 / grid) * grid);
+-    const int end = std::max(start, int(std::sqrt(limit / ratio)));
+-    int w = grid, h = grid;
+-    double best = 1e30;
+-    for (int side = start; side <= end; side += grid) {
+-        const int other = std::min(int(std::lround(side * ratio / grid)),
+-                                   int(budget / side / grid)) * grid;
+-        if (other < side) continue;
+-        const double error = std::abs(std::log(double(other) / side / ratio));
+-        const double scale = std::abs(std::log(double(side) * other / area));
+-        const double score = error + 0.004 * scale;
+-        if (score < best) {
+-            w = wide ? other : side;
+-            h = wide ? side : other;
+-            best = score;
+-        }
+-    }
+-    mm::FrameRGBA out;
+-    mm::resize_cover_rgba(src, w, h, &out);
+-    return out;
+-}
+-
+ /* A picture as the generator's encoder reads it: each channel u -> 2 * (u / 255) - 1 in f32, then
+  * bf16 (VaeImageProcessor's preprocess, cast to the VAE's dtype). An RGB model reads the colour
+  * channels and not the alpha, as PIL's convert("RGB") drops it. */
+@@ -544,7 +513,7 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
+     }
+ 
+     /* ---- the size: `width`/`height`, `size` "WxH", or auto (the native area, at the last
+-     * picture's aspect for an edit). Sides are rounded down to the model's multiple. */
++     * picture's aspect for an edit). Qwen and Ideogram keep grid padding internal. */
+     const int32_t mult = (int32_t)info.size_multiple;
+     std::string size = "auto";
+     if (str("size", &size) < 0)
+@@ -557,6 +526,19 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
+     if ((bw > 0) != (bh > 0))
+         return error_response(err_bad(bw ? "height" : "width", "width and height go together"),
+                               req.peer);
++    const bool qwen = info.name == "qwen-image-2.1" || info.name == "qwen-image-2.1-turbo";
++    const bool mirror = edit && (qwen || info.name == "ideogram-4.6-dev") &&
++                        !body.contains("outfill") && info.ref_area > 0;
++    const int ref_grid = info.ref_multiple > 0 ? int(info.ref_multiple) : mult;
++    const int64_t limit = info.max_output_pixels();
++    const bool automatic = !bw && size == "auto";
++    auto plan_ref = [&](const mm::FrameRGBA& src) {
++        return edit_frame::reference(src.w, src.h, ref_grid, info.ref_area);
++    };
++    if (mirror && (int64_t(ref_grid) * ref_grid > info.ref_area || int64_t(mult) * mult > limit))
++        return error_response(err_bad("size", "the model needs at least one grid cell"), req.peer);
++    edit_frame::Frame frame{};
++    int delivered_w = 0, delivered_h = 0;
+     if (bw > 0) {
+         r.w = (int32_t)bw;
+         r.h = (int32_t)bh;
+@@ -569,12 +551,15 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
+                                   req.peer);
+         r.w = (int32_t)a;
+         r.h = (int32_t)b;
+-    } else if (edit && (info.name == "qwen-image-2.1" || info.name == "qwen-image-2.1-turbo") &&
+-               r.images.back().w % mult == 0 && r.images.back().h % mult == 0 &&
+-               int64_t(r.images.back().w) * r.images.back().h <= info.max_output_pixels()) {
+-        // Rescaling a valid canvas to the native area on every edit compounds grid rounding.
+-        r.w = r.images.back().w;
+-        r.h = r.images.back().h;
++    } else if (mirror) {
++        const auto& src = r.has_mask ? r.images.front() : r.images.back();
++        const int64_t pixels = int64_t(src.w) * src.h;
++        const int64_t area = std::min(limit, info.default_width * info.default_height);
++        // Keep repeated edits stable, including a previous result between grid points.
++        const bool keep = pixels <= limit && (qwen || std::abs(pixels - area) * 100 <= 6 * area);
++        const double scale = keep ? 1.0 : std::sqrt(double(area) / pixels);
++        r.w = std::max(1, int(std::lround(src.w * scale)));
++        r.h = std::max(1, int(std::lround(src.h * scale)));
+     } else if (edit) {
+         const mm::FrameRGBA& last = r.images.back();
+         dims_for((double)info.default_width * info.default_height,
+@@ -582,33 +567,6 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
+         /* Rounding the aspect-preserving size to the nearest grid can cross a tight
+          * deployment limit. Trim the longer side by grid units so auto remains usable. */
+         const int64_t max_pixels = info.max_output_pixels();
+-        if (info.name == "ideogram-4.6-dev") {
+-            // Prefer the closest aspect within 6% of the default area. Reuse a matching
+-            // canvas on subsequent edits. Both portrait and landscape use the same rule.
+-            const int64_t area = info.default_width * info.default_height;
+-            const int64_t source_area = int64_t(last.w) * last.h;
+-            if (last.w % mult == 0 && last.h % mult == 0 && source_area <= max_pixels &&
+-                std::abs(source_area - area) * 100 <= 6 * area) {
+-                r.w = last.w;
+-                r.h = last.h;
+-            } else {
+-                const double ratio = double(last.w) / last.h;
+-                double best = 1e30;
+-                const int start = std::max(mult, r.w - 3 * mult), end = r.w + 3 * mult;
+-                for (int w = start; w <= end; w += mult) {
+-                    const int h = std::max(mult, int(std::lround(w / ratio / mult)) * mult);
+-                    const int64_t pixels = int64_t(w) * h;
+-                    if (pixels > max_pixels || std::abs(pixels - area) * 100 > 6 * area) continue;
+-                    const double score = std::abs(std::log(double(w) / h / ratio)) +
+-                                         0.01 * std::abs(double(pixels) / area - 1.0);
+-                    if (score < best) {
+-                        best = score;
+-                        r.w = w;
+-                        r.h = h;
+-                    }
+-                }
+-            }
+-        }
+         if ((int64_t)r.w * r.h > max_pixels) {
+             int32_t& longer = r.w >= r.h ? r.w : r.h;
+             const int32_t shorter = std::min(r.w, r.h);
+@@ -618,8 +576,49 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
+         r.w = (int32_t)info.default_width;
+         r.h = (int32_t)info.default_height;
+     }
+-    r.w = r.w / mult * mult;
+-    r.h = r.h / mult * mult;
++    if (mirror) {
++        const auto& src = r.has_mask ? r.images.front() : r.images.back();
++        const auto ref = plan_ref(src);
++        if (!automatic && (r.w < mult || r.h < mult || int64_t(r.w) * r.h > limit))
++            return error_response(err_bad("size", "each side must be at least " + std::to_string(mult) +
++                                      " pixels and the area at most " + std::to_string(limit)), req.peer);
++        const bool same = automatic || std::abs(int64_t(r.w) * src.h - int64_t(r.h) * src.w) * 2
++                                            <= std::max(src.w, src.h);
++        delivered_w = r.w;
++        delivered_h = r.h;
++        // Never exceed the token limit, including the bands. If a requested
++        // image already fills that limit, fit the whole frame and only then
++        // return the visible part at the requested resolution.
++        const int longest = std::max(r.w, r.h);
++        auto canvas = [&](int side) {
++            const int w = std::max(1, int((int64_t(r.w) * side + longest/2) / longest));
++            const int h = std::max(1, int((int64_t(r.h) * side + longest/2) / longest));
++            return edit_frame::output(ref, w, h, mult, same);
++        };
++        frame = canvas(longest);
++        if (int64_t(frame.w) * frame.h > limit) {
++            int lo = 1, hi = longest;
++            while (lo < hi) {
++                const int mid = (lo + hi + 1) / 2;
++                const auto candidate = canvas(mid);
++                if (int64_t(candidate.w) * candidate.h <= limit) lo = mid;
++                else hi = mid - 1;
++            }
++            frame = canvas(lo);
++            if (automatic && int64_t(delivered_w) * delivered_h > limit) {
++                delivered_w = frame.width;
++                delivered_h = frame.height;
++            }
++        }
++        r.w = frame.w;
++        r.h = frame.h;
++        RAD_INFO("images: edit source %dx%d reference %dx%d at +%d+%d, grid %dx%d visible "
++                 "%dx%d+%d+%d return %dx%d", src.w, src.h, ref.w, ref.h, ref.x, ref.y,
++                 r.w, r.h, frame.width, frame.height, frame.x, frame.y, delivered_w, delivered_h);
++    } else {
++        delivered_w = r.w = r.w / mult * mult;
++        delivered_h = r.h = r.h / mult * mult;
++    }
+     if (r.w <= 0 || r.h <= 0)
+         return error_response(err_bad("size", "each side at least " + std::to_string(mult) +
+                                                   " pixels"), req.peer);
+@@ -791,8 +790,8 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
+             const int32_t ch = std::clamp((int32_t)std::lround(rh / scale), 1, f.h);
+             if (cw == f.w && ch == f.h) mm::resize_lanczos_rgba(f, rw, rh, &rs);
+             else mm::resize_lanczos_rgba(crop_centre(f, cw, ch), rw, rh, &rs);
+-        } else if (info.name == "ideogram-4.6-dev" && info.ref_shrink_only && info.ref_multiple > 0) {
+-            rs = fit_ideogram_ref(f, (int32_t)info.ref_multiple, info.ref_area);
++        } else if (mirror) {
++            rs = edit_frame::prepare(f, plan_ref(f));
+         } else if (info.ref_shrink_only) {
+             /* Shrunk to the reference area only when larger, then cut to the size multiple. */
+             const double area = (double)f.w * f.h;
+@@ -859,8 +858,13 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
+     std::vector<uint8_t> keep_px, src_px;
+     if (r.has_mask) {
+         mm::FrameRGBA src, msk;
+-        mm::resize_lanczos_rgba(r.images[0], r.w, r.h, &src);
+-        mm::resize_lanczos_rgba(r.mask, r.w, r.h, &msk);
++        if (mirror) {
++            src = edit_frame::prepare(r.images[0], frame);
++            msk = edit_frame::prepare(r.mask, frame);
++        } else {
++            mm::resize_lanczos_rgba(r.images[0], r.w, r.h, &src);
++            mm::resize_lanczos_rgba(r.mask, r.w, r.h, &msk);
++        }
+         g->inpaint = true;
+         g->inp_src = to_pixels(src, pch);
+         const int32_t lw = r.w / (int32_t)ls, lh = r.h / (int32_t)ls;
+@@ -882,10 +886,14 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
+         /* The whole picture kept at the start (mask 0) and nothing kept after it. */
+         mm::FrameRGBA src;
+         const auto& f = r.images[0];
+-        const double scale = std::max((double)r.w / f.w, (double)r.h / f.h);
+-        const int32_t cw = std::clamp((int32_t)std::lround(r.w / scale), 1, f.w);
+-        const int32_t ch = std::clamp((int32_t)std::lround(r.h / scale), 1, f.h);
+-        mm::resize_lanczos_rgba(cw == f.w && ch == f.h ? f : crop_centre(f, cw, ch), r.w, r.h, &src);
++        if (mirror) {
++            src = edit_frame::prepare(f, frame);
++        } else {
++            const double scale = std::max((double)r.w / f.w, (double)r.h / f.h);
++            const int32_t cw = std::clamp((int32_t)std::lround(r.w / scale), 1, f.w);
++            const int32_t ch = std::clamp((int32_t)std::lround(r.h / scale), 1, f.h);
++            mm::resize_lanczos_rgba(cw == f.w && ch == f.h ? f : crop_centre(f, cw, ch), r.w, r.h, &src);
++        }
+         g->inpaint = true;
+         g->inp_src = to_pixels(src, pch);
+         g->inp_mask.assign((size_t)(r.w / (int32_t)ls) * (r.h / (int32_t)ls), 0.0f);
+@@ -1147,15 +1155,20 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
+              r.has_mask ? " masked" : "", r.stream ? " streamed" : "", lora_s.c_str());
+ 
+     /* ---- one finished picture to a file */
+-    const std::string size_s = std::to_string(r.w) + "x" + std::to_string(r.h);
++    const std::string size_s = std::to_string(delivered_w) + "x" + std::to_string(delivered_h);
+     const bool flatten = r.format == "jpeg" || r.background == "opaque";
+     const std::string fmt = r.format;
+     const int32_t comp = r.compression;
+-    auto encode = [fmt, comp, keep_px, src_px, flatten, outfill,
++    auto encode = [fmt, comp, keep_px, src_px, flatten, outfill, frame, delivered_w, delivered_h,
+                    outfill_source = std::move(outfill_source)](gen::Image& im, std::string* b64,
+                                                         std::string* why) -> int {
+         std::vector<uint8_t>& px = im.px;
+         const size_t ch = (size_t)im.ch;
++        if (frame.w && (im.w != frame.w || im.h != frame.h || (ch != 3 && ch != 4) ||
++                        px.size() != size_t(im.w) * im.h * ch)) {
++            *why = "the decoder returned a different canvas";
++            return RAD_E_SHAPE;
++        }
+         if (!keep_px.empty() && !im.preview)
+             for (size_t i = 0; i < keep_px.size(); ++i)
+                 if (keep_px[i]) std::memcpy(&px[i * ch], &src_px[i * 4], ch);
+@@ -1177,6 +1190,29 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
+                         dst[c] = (uint8_t)((dst[c] * (32 - edge) + src[c] * edge + 16) / 32);
+                 }
+         }
++        if (frame.w) {
++            if (!edit_frame::trim(px, im.ch, frame)) return RAD_E_SHAPE;
++            im.w = frame.width;
++            im.h = frame.height;
++            if (im.w != delivered_w || im.h != delivered_h) {
++                mm::FrameRGBA input{im.w, im.h, {}}, out;
++                if (ch == 4) input.rgba = std::move(px);
++                else {
++                    input.rgba.assign(size_t(im.w) * im.h * 4, 255);
++                    for (size_t i = 0; i < px.size()/3; ++i)
++                        std::memcpy(input.rgba.data() + 4*i, px.data() + 3*i, 3);
++                }
++                mm::resize_cover_rgba(input, delivered_w, delivered_h, &out);
++                if (ch == 4) px = std::move(out.rgba);
++                else {
++                    px.resize(size_t(delivered_w) * delivered_h * 3);
++                    for (size_t i = 0; i < px.size()/3; ++i)
++                        std::memcpy(px.data() + 3*i, out.rgba.data() + 4*i, 3);
++                }
++                im.w = delivered_w;
++                im.h = delivered_h;
++            }
++        }
+         std::vector<uint8_t> file;
+         int s;
+         if (ch == 3) {
+diff --git a/tests/arch_test.cpp b/tests/arch_test.cpp
+index f05071bdf..71c90cc6b 100644
+--- a/tests/arch_test.cpp
++++ b/tests/arch_test.cpp
+@@ -20114,7 +20114,8 @@ TEST(ideogram46_declares_a_joint_step_generator_on_qwen_positions) {
+     CHECK_EQ(b.generator.ref_latent_scale, 32);
+     CHECK_EQ(b.generator.latent_channels, 128);
+     CHECK_EQ(b.generator.default_steps, 12);
+-    CHECK_EQ(b.generator.default_width, 2048);
++    CHECK_EQ(b.generator.default_width, 1024);
++    CHECK_EQ(b.generator.default_height, 1024);
+     CHECK(b.generator.ln_std == 2.25);
+     CHECK(b.generator.ln_mu == 1.25);
+     CHECK_EQ(b.generator.n_sigmas, 0);
+diff --git a/tests/images_test.cpp b/tests/images_test.cpp
+index 32c378bc6..a16c831f7 100644
+--- a/tests/images_test.cpp
++++ b/tests/images_test.cpp
+@@ -10,6 +10,8 @@
+  */
+ #include "server_fakes.h"
+ #include "server/front.h"
++#include "server/edit_frame.h"
++#include "server/media_req.h"
+ 
+ #include "mm/media.h"
+ 
+@@ -517,6 +519,111 @@ TEST(a_streamed_generation_sends_previews_then_the_image) {
+     CHECK_EQ(s.f->srv->in_flight(), (int64_t)0);
+ }
+ 
++TEST(mirrored_edits_round_trip_every_pixel_and_scale_asymmetric_borders) {
++    using namespace rad::server::edit_frame;
++    for (int w : {1, 2, 31, 32, 33, 61, 64}) {
++        const int h = 35;
++        mm::FrameRGBA src{w, h, std::vector<uint8_t>(w*h*4)};
++        for (size_t k = 0; k < src.rgba.size(); ++k) src.rgba[k] = uint8_t(k % 251);
++        const auto ref = reference(w, h, 32, 1024*1024);
++        auto padded = prepare(src, ref);
++        CHECK_EQ(ref.width, w);
++        CHECK_EQ(ref.height, h);
++        CHECK_EQ(ref.y, 14);
++        CHECK_EQ(padded.rgba[0], src.rgba[(13*w + mirror(-ref.x, w))*4]);
++        CHECK_EQ(padded.rgba[(ref.y-2)*ref.w*4 + ref.x*4], src.rgba[w*4]);
++        REQUIRE(trim(padded.rgba, 4, ref));
++        CHECK(padded.rgba == src.rgba);
++        for (int grid : {16, 32}) {
++            const auto f = output(ref, 2*w, 2*h, grid, true);
++            CHECK_EQ(f.x, 2*ref.x);
++            CHECK_EQ(f.y, 2*ref.y);
++            CHECK_EQ(f.w, 2*ref.w);
++            CHECK_EQ(f.h, 2*ref.h);
++        }
++    }
++    auto big = reference(2203, 3209, 32, 1024*1024);
++    CHECK(big.w * big.h <= 1024*1024);
++    CHECK(big.width < 2203 && big.height < 3209);
++    CHECK(std::abs(big.width * 3209 - big.height * 2203) < 3209);
++    const auto landscape = reference(3209, 2203, 32, 1024*1024);
++    CHECK_EQ(big.w, landscape.h);
++    CHECK_EQ(big.height, landscape.width);
++    const auto over = reference(1023, 1025, 32, 1024*1024);
++    CHECK(over.w * over.h <= 1024*1024);
++    CHECK(over.height < 1025);
++}
++
++TEST(ideogram_and_qwen_return_requested_2x_pixels_for_every_preview_and_final) {
++    if (!mm::decoder_available()) SKIP("image codec unavailable");
++    for (const char* name : {"ideogram-4.6-dev", "qwen-image-2.1", "qwen-image-2.1-turbo"}) {
++        Images s;
++        s.img.inf.name = name;
++        s.img.inf.size_multiple = name[0] == 'i' ? 16 : 32;
++        s.img.inf.ref_multiple = 32;
++        s.img.inf.ref_area = name[0] == 'i' ? 2048*2048 : 1024*1024;
++        HttpRequest q;
++        q.method = "POST";
++        q.path = "/v1/images/edits";
++        q.form = {FormPart{"prompt", "", "", "edit"}, FormPart{"size", "", "", "744x1344"},
++                  FormPart{"stream", "", "", "true"}, FormPart{"partial_images", "", "", "1"},
++                  FormPart{"image[]", "a.png", "image/png", png(113, 70, 255, 255)},
++                  FormPart{"image[]", "b.png", "image/png", png(372, 672, 255, 255)}};
++        auto r = s.f->srv->router().dispatch(q);
++        REQUIRE_EQ(r.status, 200);
++        const auto events = sse_events(drain(r));
++        REQUIRE_EQ(events.size(), size_t(2));
++        CHECK_EQ(s.last().width, 768);
++        CHECK_EQ(s.last().height, 1344);
++        REQUIRE_EQ(s.last().refs.size(), size_t(2));
++        CHECK_EQ(s.last().refs.front().w, 128);
++        CHECK_EQ(s.last().refs.front().h, 96);
++        CHECK_EQ(s.last().refs.back().w, 384);
++        CHECK_EQ(s.last().refs.back().h, 672);
++        for (const auto& e : events) {
++            CHECK_EQ(e.value("size", ""), std::string("744x1344"));
++            std::vector<uint8_t> bytes;
++            REQUIRE(base64_decode(e["b64_json"].get<std::string>(), &bytes));
++            mm::FrameRGBA img;
++            std::string why;
++            REQUIRE_EQ(mm::decode_image_rgba(bytes.data(), bytes.size(), 2048*2048, &img, &why), 0);
++            CHECK_EQ(img.w, 744);
++            CHECK_EQ(img.h, 1344);
++        }
++    }
++}
++
++TEST(qwen_mask_and_grid_limit_preserve_the_requested_frame) {
++    if (!mm::decoder_available()) SKIP("image codec unavailable");
++    Images s;
++    s.img.inf.name = "qwen-image-2.1";
++    s.img.inf.ref_area = 1024*1024;
++    s.img.inf.cond_opts = RAD_GEN_COND_INPAINT;
++    const auto pic = data_url(png(61, 35, 255, 255));
++    auto r = s.post("/v1/images/edits", {{"prompt", "x"}, {"image", pic},
++                                              {"mask", data_url(png(61, 35, 0, 255))}});
++    REQUIRE_EQ(r.status, 200);
++    CHECK_EQ(s.last().inp_src.w, 64);
++    CHECK_EQ(s.last().inp_src.h, 64);
++    const auto body = json::parse(r.body);
++    CHECK_EQ(body.value("size", ""), std::string("61x35"));
++    std::vector<uint8_t> bytes;
++    REQUIRE(base64_decode(body["data"][0]["b64_json"].get<std::string>(), &bytes));
++    mm::FrameRGBA img;
++    std::string why;
++    REQUIRE_EQ(mm::decode_image_rgba(bytes.data(), bytes.size(), 1024*1024, &img, &why), 0);
++    CHECK_EQ(img.rgba[4*29], 0);
++    CHECK_EQ(img.rgba[4*30], 200);
++    CHECK_EQ(img.rgba[4*60], 200);
++    s.img.inf.max_tokens = 64;
++    r = s.post("/v1/images/edits", {{"prompt","x"}, {"image",pic}, {"width",166}, {"height",95}});
++    REQUIRE_EQ(r.status, 200);
++    CHECK(s.last().width * s.last().height <= 64*256);
++    CHECK_EQ(json::parse(r.body).value("size", ""), std::string("166x95"));
++    CHECK_EQ(s.post("/v1/images/edits", {{"prompt","x"}, {"image",pic},
++                                       {"size","166x102"}}).status, 400);
++}
++
+ TEST(ideogram_auto_edits_align_odd_portraits_without_cutting_the_reference) {
+     if (!mm::decoder_available()) SKIP("image codec unavailable");
+     Images s;
+@@ -528,9 +635,11 @@ TEST(ideogram_auto_edits_align_odd_portraits_without_cutting_the_reference) {
+     s.img.inf.ref_area = 2048 * 2048;
+     s.img.inf.ref_shrink_only = true;
+     const auto pic = data_url(png(751, 1001, 255, 255));
+-    REQUIRE_EQ(s.post("/v1/images/edits", {{"prompt", "x"}, {"image", pic}}).status, 200);
+-    CHECK_EQ(s.last().width, 864);
+-    CHECK_EQ(s.last().height, 1152);
++    const auto result = s.post("/v1/images/edits", {{"prompt", "x"}, {"image", pic}});
++    REQUIRE_EQ(result.status, 200);
++    CHECK_EQ(s.last().width, 912);
++    CHECK_EQ(s.last().height, 1216);
++    CHECK_EQ(json::parse(result.body).value("size", ""), std::string("887x1182"));
+     REQUIRE_EQ(s.last().refs.size(), size_t(1));
+     CHECK_EQ(s.last().refs[0].w, 768);
+     CHECK_EQ(s.last().refs[0].h, 1024);
+@@ -546,15 +655,25 @@ TEST(qwen_auto_edits_keep_a_valid_canvas_across_repeated_edits) {
+     s.img.inf.name = "qwen-image-2.1";
+     s.img.inf.default_width = s.img.inf.default_height = 1536;
+     s.img.inf.max_tokens = 9216;
+-    int w = 736, h = 3136;
++    s.img.inf.ref_area = 1024 * 1024;
++    auto input = data_url(png(736, 3136, 255, 255));
+     for (int i = 0; i < 3; ++i) {
+-        const auto pic = data_url(png(w, h, 255, 255));
+-        const auto res = s.post("/v1/images/edits", {{"prompt", "x"}, {"image", pic}});
++        const auto res = s.post("/v1/images/edits", {{"prompt", "x"}, {"image", input}});
+         REQUIRE_EQ(res.status, 200);
+-        w = s.last().width;
+-        h = s.last().height;
+-        CHECK_EQ(w, 736);
+-        CHECK_EQ(h, 3136);
++        CHECK(int64_t(s.last().width) * s.last().height <= s.img.inf.max_output_pixels());
++        const auto& ref = s.last().refs.front();
++        CHECK(int64_t(ref.w) * ref.h <= s.img.inf.ref_area);
++        const auto result = json::parse(res.body);
++        CHECK_EQ(result.value("size", ""), std::string("736x3136"));
++        const std::string b64 = result["data"][0]["b64_json"].get<std::string>();
++        std::vector<uint8_t> file;
++        REQUIRE(base64_decode(b64, &file));
++        mm::FrameRGBA out;
++        std::string why;
++        REQUIRE_EQ(mm::decode_image_rgba(file.data(), file.size(), kMaxSourcePixels, &out, &why), 0);
++        CHECK_EQ(out.w, 736);
++        CHECK_EQ(out.h, 3136);
++        input = "data:image/png;base64," + b64;
+     }
+     const auto pic = data_url(png(1024, 768, 255, 255));
+     REQUIRE_EQ(s.post("/v1/images/edits", {{"prompt", "x"}, {"image", pic},
+-- 
+2.53.0
+

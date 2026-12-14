@@ -77,6 +77,14 @@ pub fn served_ids(gw: &Gateway) -> Option<Vec<String>> {
     l.cards.as_ref().map(|c| c.iter().filter_map(|c| c["id"].as_str().map(String::from)).collect())
 }
 
+/// The advertised `reasoning_effort` levels (gateway.yaml `reasoning-efforts`), the default first.
+fn reasoning(card: &mut Value, efforts: &[String]) {
+    if let Some(first) = efforts.first() {
+        card["reasoning_efforts"] = json!(efforts);
+        card["default_reasoning_effort"] = json!(first);
+    }
+}
+
 fn capabilities(card: &mut Value, ci: &[String], co: &[String]) {
     if !ci.is_empty() || !co.is_empty() {
         card["capabilities"] = json!({ "in": ci, "out": co });
@@ -133,6 +141,7 @@ pub fn cards(gw: &Gateway) -> Vec<Value> {
         } else {
             capabilities(&mut card, &spec.capabilities_in, &spec.capabilities_out);
         }
+        reasoning(&mut card, &cfg.model(base).reasoning_efforts);
         out.push(card);
     }
     for (id, t) in routes.in_order() {
@@ -166,6 +175,7 @@ fn route_card(gw: &Gateway, known: &[String], live: bool, id: &str, t: &Target, 
         card["context_length"] = len;
     }
     capabilities(&mut card, &spec.capabilities_in, &spec.capabilities_out);
+    reasoning(&mut card, &spec.reasoning_efforts);
     Some(card)
 }
 

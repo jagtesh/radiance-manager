@@ -17,7 +17,8 @@ scripts/build-engine     upstream at the submodule's commit + patches/series -> 
 ```
 
 The design and phases are in [docs/PLAN.md](docs/PLAN.md). See [docs/DECISIONS.md](docs/DECISIONS.md)
-for project decisions.
+for project decisions. [Image edits](docs/IMAGE-EDITS.md) covers Qwen and Ideogram sizing,
+mirrored borders and the Ideogram restore regression.
 
 Benchmark results, comparison images and the spike report live in the optional
 [docs/results](docs/results) submodule. Initialize the engine for builds, and fetch

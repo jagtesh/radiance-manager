@@ -1,5 +1,6 @@
 //! MCP tools and durable media jobs. A library of radman-gateway, never a daemon or router.
 //! The host supplies its current model catalog and its normal inference dispatch.
+mod attachments;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -10,6 +11,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::{Notify, Semaphore};
+
+const EDIT_DESCRIPTION: &str = "Edit supplied images (image required)";
+const GENERATE_DESCRIPTION: &str = "Generate an image, optionally guided by reference images in image";
 
 pub const PROTOCOL: &str = "2025-11-25";
 pub const SUPPORTED_PROTOCOLS: &[&str] = &[PROTOCOL, "2025-06-18", "2025-03-26"];
@@ -89,7 +93,7 @@ impl Catalog {
                     {"type":"object","properties":{"base64":{"type":"string","minLength":1},"mime_type":{"type":"string","enum":["image/png","image/jpeg","image/webp"]}},"required":["base64","mime_type"],"additionalProperties":false}
                 ]});
                 properties["image"] = json!({"oneOf":[source.clone(),{"type":"array","minItems":1,"items":source}],
-                    "description":"Image source, or ordered list of sources (order is preserved; forms may be mixed). Examples: \"https://example.org/photo.png\", \"data:image/png;base64,<BASE64_BYTES>\", {\"base64\":\"<BASE64_BYTES>\",\"mime_type\":\"image/png\"}, or a returned image reference copied exactly. Replace <BASE64_BYTES> with actual base64, not a filename. Call directly; no upload required for URLs or inline images. URLs are fetched by the server (no credentials forwarded). For files on the caller's machine use upload_image + binary PUT; filesystem paths are not accepted. PNG/JPEG/WebP, max 100 MiB each. Prefer URLs/references over putting large base64 in context. The engine validates image count."});
+                    "description":"Use the exact attach_ reference shown beside a chat image directly, without upload_image. Image source, or ordered list of sources (order is preserved; forms may be mixed). Examples: \"https://example.org/photo.png\", \"data:image/png;base64,<BASE64_BYTES>\", {\"base64\":\"<BASE64_BYTES>\",\"mime_type\":\"image/png\"}, or a returned image reference copied exactly. Replace <BASE64_BYTES> with actual base64, not a filename. Call directly; no upload required for URLs or inline images. URLs are fetched by the server (no credentials forwarded). For files on the caller's machine use upload_image + binary PUT; filesystem paths are not accepted. PNG/JPEG/WebP, max 100 MiB each. Prefer URLs/references over putting large base64 in context. The engine validates image count."});
                 if edit {
                     required.push("image");
                 }
@@ -125,11 +129,11 @@ impl Catalog {
                 .collect();
             tools.push(json!({"name":if edit {"edit_image"} else {"generate_image"},
                 "description":format!("{}. Call directly; no information/discovery call is needed. {}. Returns images and seeds, or a generation_id to recover with get_generation. Omit optional settings to keep model defaults. Supply image directly as a URL, data URL, {{base64,mime_type}}, returned reference, or mixed ordered list; see image examples. For generate_image omit image for text-only generation; supply it for reference-guided generation. For edit_image image is required. Krea V2: generation references allow freer composition; edits retain the reference layout. In two-image Krea calls put scene first and person second. With image supplied, choose an image-capable model/preset (use the model choices advertised here), or omit model for the configured image-input default.",
-                    if edit {"Edit supplied images (image required)"} else {"Generate an image, optionally guided by reference images in image"}, descriptions.join("; ")),
+                    if edit {EDIT_DESCRIPTION} else {GENERATE_DESCRIPTION}, descriptions.join("; ")),
                 "inputSchema":{"type":"object","properties":properties,"required":required,"additionalProperties":false},
                 "annotations":{"readOnlyHint":false,"destructiveHint":false,"openWorldHint":true}}));
         }
-        tools.push(json!({"name":"upload_image","description":"Prepare a direct binary upload. Call with no arguments, PUT the ORIGINAL local image to upload_url using a file-transfer tool, then pass the returned image reference to generate_image or edit_image. Never read image bytes into model context.",
+        tools.push(json!({"name":"upload_image","description":"Create an EMPTY upload ticket only. This cannot access chat attachments. If you have an image URL or reference, pass it straight to edit_image or generate_image. Only call this tool if you can separately PUT the original file using a file-transfer tool. Use the image field returned by that PUT.",
             "inputSchema":{"type":"object","properties":{},"additionalProperties":false},
             "annotations":{"readOnlyHint":false,"destructiveHint":false,"openWorldHint":false}}));
         tools.push(json!({"name":"get_generation","description":"Recover an existing generation after a pending result or disconnected call. Does not start a generation. Use the generation_id returned earlier.",
@@ -322,6 +326,7 @@ struct Record {
 }
 
 pub struct Service {
+    attachments: Arc<attachments::Attachments>,
     jobs: Mutex<HashMap<String, Arc<Job>>>,
     tickets: tokio::sync::Mutex<HashMap<String, Ticket>>,
     admission: Arc<Semaphore>,
@@ -332,6 +337,7 @@ pub struct Service {
 impl Service {
     pub fn new(max_jobs: usize) -> Self {
         Self {
+            attachments: Arc::default(),
             jobs: Mutex::new(HashMap::new()),
             tickets: tokio::sync::Mutex::new(HashMap::new()),
             admission: Arc::new(Semaphore::new(max_jobs)),
@@ -360,9 +366,9 @@ impl Service {
                 if tickets.len() >= 128 { return tool_error("Too many upload tickets; reuse one or wait for expiry"); }
                 let token = match random_id() { Ok(t) => t, Err(e) => return tool_error(e) };
                 tickets.insert(token.clone(), Ticket { expires: Instant::now()+Duration::from_secs(600), result: None });
-                tool_result(json!({"upload_url":format!("{}/mcp/uploads/{token}",settings.public_url.trim_end_matches('/')),
+                tool_result(json!({"status":"awaiting_upload","upload_url":format!("{}/mcp/uploads/{token}",settings.public_url.trim_end_matches('/')),
                     "method":"PUT","expires_in_seconds":600,"max_bytes":IMAGE_LIMIT,
-                    "instructions":"PUT the original local PNG, JPEG or WebP file using a file-transfer tool. This ticket URL needs no Authorization header. If upload_url is relative, resolve it against your MCP server origin. Pass the response's image reference to generate_image or edit_image; no need to read bytes into model context."}),false)
+                    "instructions":"No image received yet. PUT the original PNG, JPEG or WebP bytes to upload_url without Authorization. Resolve relative URLs against the MCP server origin. Wait for success and use the returned image field. Without a file-transfer tool, use the original accessible image URL or ask for one. Do not create another ticket."}),false)
             }
             "get_generation" => {
                 if args.as_object().is_none_or(|a| a.len()!=1) { return tool_error("get_generation takes only generation_id"); }
@@ -391,9 +397,15 @@ impl Service {
                         Ok(None)=>{}, Err(e)=>return tool_error(e),
                     }
                 }
+                // Keep original arguments for retries. Resolve tickets before saving a job
+                // so a premature edit cannot permanently consume the caller's request_id.
+                let mut body = request.clone();
+                if let Err(e) = self.resolve_uploads(&settings, &mut body).await {
+                    return tool_error(e);
+                }
                 let permit = match self.admission.clone().try_acquire_owned() { Ok(p)=>p,Err(_)=>return tool_result(json!({"error":"MCP active job limit reached; no job was submitted","retry_after":1}),true) };
                 let id = match random_id() { Ok(id)=>id,Err(e)=>return tool_error(e) };
-                let record = Record { generation_id:id.clone(), request:request.clone(),request_id:key,status:"pending".into(),result:Value::Null };
+                let record = Record { generation_id:id.clone(), request,request_id:key,status:"pending".into(),result:Value::Null };
                 if let Err(e) = save_record(&settings.store,&record).await { return tool_error(e); }
                 let job = Arc::new(Job { record:Mutex::new(record),done:Notify::new() });
                 self.jobs.lock().unwrap().insert(id,job.clone());
@@ -402,7 +414,6 @@ impl Service {
                 tokio::spawn(async move {
                     let _permit = permit;
                     let result = async {
-                        let mut body = request;
                         if let Some(refs) = body.as_object_mut().unwrap().remove("_references") {
                             let mut images = vec![];
                             let mut encoded_bytes = body.to_string().len();
@@ -506,6 +517,40 @@ impl Service {
             }
         }
         result
+    }
+
+    async fn resolve_uploads(&self, settings: &Settings, body: &mut Value) -> Result<(), String> {
+        let Some(refs) = body.get_mut("_references").and_then(Value::as_array_mut) else {
+            return Ok(());
+        };
+        let origin = settings.public_url.trim_end_matches('/');
+        let mut remaining = settings.max_request_bytes;
+        for (i, source) in refs.iter_mut().enumerate() {
+            let url = source.as_str().unwrap();
+            if attachments::valid_attachment(url) {
+                let data = self.attachments.resolve(url).ok_or_else(|| format!(
+                    "image[{}]: Unknown or expired attachment. Copy the exact attach_ reference from the chat or reattach the image.", i + 1
+                ))?;
+                remaining = remaining.checked_sub(data.len())
+                    .ok_or("Combined chat attachments exceed the gateway max-body-mib")?;
+                *source = Value::String(data);
+                continue;
+            }
+            let path = url.strip_prefix(origin).unwrap_or(url);
+            let Some(token) = path.strip_prefix("/mcp/uploads/") else {
+                continue;
+            };
+            let tickets = self.tickets.lock().await;
+            let ticket = tickets
+                .get(token)
+                .filter(|t| t.expires > Instant::now())
+                .ok_or_else(|| format!("image[{}]: Unknown or expired upload ticket. Use the image reference from the PUT response or upload again.", i + 1))?;
+            let reference = ticket.result.as_ref().ok_or_else(|| format!(
+                "image[{}]: Empty upload ticket. No job submitted. PUT the file to this ticket first, then use the returned image field. If you cannot transfer files, use the original accessible image URL or ask for one. Do not retry an empty ticket or create more tickets.", i + 1
+            ))?;
+            *source = Value::String(reference.clone());
+        }
+        Ok(())
     }
 
     /// Authenticate a ticket before reading its body and bound concurrent binary transfers.
@@ -638,7 +683,7 @@ fn normalize_source(value: &Value) -> Result<String, String> {
                 .into(),
         );
     };
-    if valid_ref(&source) {
+    if attachments::valid_attachment(&source) || valid_ref(&source) || source.strip_prefix("/mcp/uploads/").is_some_and(valid_id) {
         return Ok(source);
     }
     if let Some(inline) = source.strip_prefix("data:") {
@@ -1201,6 +1246,29 @@ mod tests {
             .await;
         assert_eq!(state(&recovered)["status"], "completed");
     }
+    #[tokio::test]
+    async fn upload_urls_require_a_completed_unexpired_ticket() {
+        let mut f = Fixture::new();
+        f.settings.public_url.clear();
+        let ticket = f.call("upload_image", json!({}), never).await;
+        let url = state(&ticket)["upload_url"].as_str().unwrap();
+        let token = url.strip_prefix("/mcp/uploads/").unwrap();
+        let args = json!({"prompt":"combine","image":url,"request_id":"before-put"});
+        let early = f.call("edit_image", args.clone(), never).await;
+        assert!(state(&early).get("generation_id").is_none());
+        assert!(state(&early)["error"].as_str().unwrap().contains("PUT"));
+        let data = b"\x89PNG\r\n\x1a\nfixture";
+        let uploaded = f.service.upload(&f.settings, token, data).await.unwrap();
+        let done = f.call("edit_image", args.clone(), |_| async { image_response() }).await;
+        assert_eq!(state(&done)["status"], "completed", "{done}");
+        f.service.tickets.lock().await.get_mut(token).unwrap().expires = Instant::now();
+        let replay = f.call("edit_image", args, never).await;
+        assert_eq!(state(&replay)["generation_id"], state(&done)["generation_id"]);
+        let expired = f.call("generate_image", json!({"prompt":"combine","image":url}), never).await;
+        assert!(state(&expired)["error"].as_str().unwrap().contains("expired"));
+        assert_eq!(read_media(&f.settings.store, uploaded["image"].as_str().unwrap()).await.unwrap(), data);
+    }
+
     #[tokio::test]
     async fn upload_retry_and_edit_keep_reference_order_without_context_bytes() {
         let f = Fixture::new();

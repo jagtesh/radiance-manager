@@ -263,9 +263,13 @@ mod tests {
         // krea2-edit: the identity edit, listed; krea2-dual refused.
         assert_eq!((route("krea2-edit").listed, route("krea2-edit").params["mode"].as_str()), (true, Some("identity_edit")));
         assert!(!route("krea2-dual").listed && route("krea2-dual").refuse.contains("no such sampler"));
-        // Every route goes to a model gateway.yaml or radiance.yaml knows.
+        for id in ["qwen4-35b-a3b-iq4r-df2", "qwen4-35b-a3b-alt-iq4r-df2"] {
+            assert_eq!(c.model(id).reasoning_efforts, ["xhigh"]);
+        }
+        assert!(c.model("inkling-2-mini").reasoning_efforts.is_empty());
+        // Keep the targets in sync with the actual model catalogue.
         for (id, r) in &c.routes {
-            assert!(["krea2", "krea2-hq", "qwen-image", "moss", "kroma", "kroma-031", "radiance-swift", "inkling-2-mini"].contains(&r.model.as_str()), "{id}: {}", r.model);
+            assert!(c.models.iter().any(|(model, _)| model == &r.model), "{id}: {}", r.model);
         }
     }
 }

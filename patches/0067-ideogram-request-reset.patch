@@ -1,0 +1,162 @@
+From 88fbb8ec95d3e4df480803bc3126e85e89340fd4 Mon Sep 17 00:00:00 2001
+From: radman <radman@localhost>
+Date: Fri, 11 Dec 2026 23:06:39 +0000
+Subject: [PATCH] gen: reset Ideogram work buffers and newly assigned lanes per
+ request
+
+Radman: carry. After a park a generator can acquire recycled activation pages. Only the engine owns the arena boundary and the ordered pass streams. Neither an HTTP gateway nor an architecture plugin can reset that region before conditioning. Preserve other lanes and persistent adapters.
+---
+ core/engine_gen.cpp       | 16 ++++++++++++++
+ core/gen/ideogram_reset.h | 41 ++++++++++++++++++++++++++++++++++
+ tests/gen_test.cpp        | 46 +++++++++++++++++++++++++++++++++++++++
+ 3 files changed, 103 insertions(+)
+ create mode 100644 core/gen/ideogram_reset.h
+
+diff --git a/core/engine_gen.cpp b/core/engine_gen.cpp
+index 26e1b4105..e03bfb249 100644
+--- a/core/engine_gen.cpp
++++ b/core/engine_gen.cpp
+@@ -8,6 +8,7 @@
+  */
+ #include "engine_priv.h"
+ #include "gen/pass.h"
++#include "gen/ideogram_reset.h"
+ 
+ #include <chrono>
+ #include <thread>
+@@ -97,6 +98,21 @@ int Engine::gen_loop() {
+             drain_ranks();
+             return stop(ps);
+         }
++        if (img_gen_ && b->gen == RAD_GEN_PASS_COND) {
++            for (auto& rk : ranks_) {
++                auto& ctx = rk->ctx;
++                const int rc = gen::reset_ideogram(rk->program, *b, ctx.arena_bytes(),
++                    [&](int64_t offset, int64_t bytes) {
++                        auto* base = static_cast<char*>(ctx.arena_base());
++                        return rad_memset_async(base + offset, 0, bytes, ctx.stream());
++                    });
++                if (rc < 0) {
++                    RAD_ERR("Ideogram request reset failed on rank %d: %s", rk->index, rad_strerror(rc));
++                    drain_ranks();
++                    return stop(rc);
++                }
++            }
++        }
+         /* What the pass reads from the host in plugin buffers (an external conditioning), on each
+          * rank's stream ahead of the pass. */
+         for (const gen::IPassDriver::Upload& u : gen_->uploads()) {
+diff --git a/core/gen/ideogram_reset.h b/core/gen/ideogram_reset.h
+new file mode 100644
+index 000000000..9f2320cf2
+--- /dev/null
++++ b/core/gen/ideogram_reset.h
+@@ -0,0 +1,41 @@
++#pragma once
++
++#include "rad_core.h"
++
++namespace rad::gen {
++
++/* Called between drained passes, before the first conditioning branch of a new
++ * request. The top of the arena is transient and can even be recycled VRAM
++ * after a park. The fixed part also holds adapters and other lanes' live state.
++ * Clear only the three per-lane stores declared by ideogram46 there. */
++template<class Clear>
++int reset_ideogram(const Program& p, const RadBatch& batch, int64_t arena_bytes, Clear clear) {
++    if (batch.gen != RAD_GEN_PASS_COND || p.gen_str.name != "ideogram-4.6-dev" ||
++        !batch.gen_b || batch.gen_b->branch != 0) return RAD_OK;
++    const auto& g = *batch.gen_b;
++    const int64_t lanes = p.generator.max_lanes;
++    const int64_t fixed = p.arena_fixed_bytes;
++    if (!g.lane_h || g.n_lane <= 0 || g.n_lane > lanes || fixed < 0 || fixed > arena_bytes)
++        return RAD_E_STATE;
++    for (int64_t i = 0; i < g.n_lane; ++i)
++        if (g.lane_h[i] < 0 || g.lane_h[i] >= lanes) return RAD_E_STATE;
++    if (arena_bytes > fixed) {
++        const int rc = clear(fixed, arena_bytes - fixed);
++        if (rc < 0) return rc;
++    }
++    for (const auto& b : p.buffers) {
++        if (b.name != "lat_state" && b.name != "lat_preview" && b.name != "cond_store") continue;
++        if (b.decl.kind != RAD_BUF_PERSIST || b.decl.domain == RAD_DOMAIN_HOST ||
++            b.arena_offset < 0 || b.bytes <= 0 || b.bytes > fixed - b.arena_offset ||
++            b.bytes % lanes != 0) return RAD_E_STATE;
++        // Both guidance branches are contiguous inside each conditioning lane.
++        const int64_t stride = b.bytes / lanes;
++        for (int64_t i = 0; i < g.n_lane; ++i) {
++            const int rc = clear(b.arena_offset + g.lane_h[i] * stride, stride);
++            if (rc < 0) return rc;
++        }
++    }
++    return RAD_OK;
++}
++
++}  // namespace rad::gen
+diff --git a/tests/gen_test.cpp b/tests/gen_test.cpp
+index 691cf0a18..012d38c4f 100644
+--- a/tests/gen_test.cpp
++++ b/tests/gen_test.cpp
+@@ -6,6 +6,7 @@
+ using namespace sched_fake;
+ 
+ #include "gen/driver.h"
++#include "gen/ideogram_reset.h"
+ #include "gen/gen.h"
+ #include "gen/upscale.h"
+ 
+@@ -1403,6 +1404,51 @@ TEST(ndtri_is_the_standard_normal_quantile) {
+ 
+ /* The logit-normal schedule: the pipeline's sigmas, f32, at the image's area (its mean moves with
+  * log(pixels / 512^2)), first clamped at log-SNR 18, closing 0, no shift applied after. */
++TEST(ideogram_resets_scratch_and_only_new_lanes_once) {
++    Program p;
++    p.gen_str.name = "ideogram-4.6-dev";
++    p.generator.max_lanes = 2;
++    p.arena_fixed_bytes = 64;
++    p.buffers.resize(5);
++    const char* names[] = {"lat_state", "cond_store", "lat_preview", "lora"};
++    for (int i = 0; i < 4; ++i) {
++        auto& b = p.buffers[i + 1];
++        b.decl.kind = RAD_BUF_PERSIST;
++        b.decl.domain = RAD_DOMAIN_DEVICE;
++        b.name = names[i];
++        b.arena_offset = i * 16;
++        b.bytes = 16;
++    }
++    int32_t lane = 1;
++    RadGenBatch g{};
++    g.lane_h = &lane;
++    g.n_lane = 1;
++    RadBatch b{};
++    b.gen = RAD_GEN_PASS_COND;
++    b.gen_b = &g;
++    std::vector<uint8_t> bytes(96, 123);
++    auto clear = [&](int64_t off, int64_t n) {
++        std::fill(bytes.begin() + off, bytes.begin() + off + n, 0);
++        return RAD_OK;
++    };
++    REQUIRE_EQ(gen::reset_ideogram(p, b, 96, clear), RAD_OK);
++    for (int i = 0; i < 96; ++i)
++        CHECK_EQ(bytes[i], i >= 64 || (i < 48 && i % 16 >= 8) ? 0 : 123);
++    auto fail = [](int64_t, int64_t) { return RAD_E_DEVICE; };
++    CHECK_EQ(gen::reset_ideogram(p, b, 96, fail), RAD_E_DEVICE);
++    lane = 2;
++    CHECK_EQ(gen::reset_ideogram(p, b, 96, fail), RAD_E_STATE);
++    lane = 0;
++    g.branch = 1;
++    CHECK_EQ(gen::reset_ideogram(p, b, 96, fail), RAD_OK);
++    g.branch = 0;
++    b.gen = RAD_GEN_PASS_DENOISE;
++    CHECK_EQ(gen::reset_ideogram(p, b, 96, fail), RAD_OK);
++    b.gen = RAD_GEN_PASS_COND;
++    p.gen_str.name = "other";
++    CHECK_EQ(gen::reset_ideogram(p, b, 96, fail), RAD_OK);
++}
++
+ TEST(the_logit_normal_schedule_is_ideograms) {
+     const RadGeneratorDecl d = ideogram_decl();
+     for (int n : { 1, 4, 12, 30 })
+-- 
+2.53.0
+

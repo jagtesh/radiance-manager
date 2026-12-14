@@ -596,6 +596,12 @@ pub(crate) async fn inference_body(
             if let Some(p) = plan.path {
                 pq = with_path(&pq, p);
             }
+            if cfg.mcp.enabled && parts.uri.path() == "/v1/chat/completions" {
+                let count = gw.mcp.annotate_chat(&mut obj);
+                if count > 0 {
+                    gw.log(&format!("MCP image references available for {count} chat attachment(s)"));
+                }
+            }
             let b = Bytes::from(serde_json::to_vec(&Value::Object(obj)).unwrap());
             proxy(gw, Some(&target.model), parts, pq, b, peer, gone).await
         }

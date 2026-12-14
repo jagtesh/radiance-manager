@@ -185,6 +185,11 @@ pub struct ModelSpec {
     pub capabilities_out: Vec<String>,
     #[serde(default)]
     pub supports_function_calling: bool,
+    /// The `reasoning_effort` levels /v1/models and /model/info advertise for this model, the
+    /// first the one a request naming none gets (radiance.yaml's `reasoning-effort`). Empty:
+    /// none advertised. The engine decides what it accepts (its `reasoning-effort-map`).
+    #[serde(default, deserialize_with = "crate::yaml::strings")]
+    pub reasoning_efforts: Vec<String>,
     /// Image tools: aligned edit references and beside generation references (Krea Identity
     /// Edit V2).
     #[serde(default)]

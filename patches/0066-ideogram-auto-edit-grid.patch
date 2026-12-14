@@ -1,0 +1,267 @@
+From 0fcedcfb583c1481956bed4b09dfcadeb31f9bed Mon Sep 17 00:00:00 2001
+From: radman <radman@localhost>
+Date: Fri, 11 Dec 2026 22:06:14 +0000
+Subject: [PATCH] ideogram46: one megapixel defaults and uniform edit sizing
+
+Radman: carry. The plugin declares the default area. Only the server sees the decoded reference before grid alignment. Fit at one scale and minimize the trim for JSON and multipart edits.
+---
+ arch/ideogram46/ideogram46.cpp |  6 ++--
+ core/mm/imaging.cpp            | 22 ++++++++----
+ core/mm/imaging.h              |  2 ++
+ core/server/images.cpp         | 61 ++++++++++++++++++++++++++++++++++
+ tests/images_test.cpp          | 23 +++++++++++++
+ tests/mm_test.cpp              | 17 ++++++++++
+ 6 files changed, 121 insertions(+), 10 deletions(-)
+
+diff --git a/arch/ideogram46/ideogram46.cpp b/arch/ideogram46/ideogram46.cpp
+index 97d02c9f6..16e2960b8 100644
+--- a/arch/ideogram46/ideogram46.cpp
++++ b/arch/ideogram46/ideogram46.cpp
+@@ -71,7 +71,7 @@ namespace ideogram46 {
+ using namespace rad::arch;
+ 
+ /* ================================================================== the model's constants */
+-/* The largest image: 2048 x 2048 pixels, 16384 latent tokens, also the default. The release goes
++/* The largest image: 2048 x 2048 pixels, 16384 latent tokens. The release goes
+  * to 4096 x 4096; --image-gen-max-pixels lowers it (Model::max_img), never raises it. */
+ enum { kMaxImageTokens = 16384 };
+ /* Reference pictures: four at most, each shrunk to 2048 x 2048 pixels of area when larger
+@@ -762,8 +762,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
+         d.ref_area = kRefArea;
+         d.ref_shrink_only = 1;
+         d.ref_latent_scale = kRefPx;
+-        /* 2048 x 2048, or the largest square under --image-gen-max-pixels. */
+-        const int64_t side = std::min<int64_t>(128, (int64_t)std::sqrt((double)m.max_img));
++        /* Default to one megapixel. Explicit requests retain the full token budget. */
++        const int64_t side = std::min<int64_t>(64, (int64_t)std::sqrt((double)m.max_img));
+         d.default_width = side * 16;
+         d.default_height = side * 16;
+         d.default_steps = 12;
+diff --git a/core/mm/imaging.cpp b/core/mm/imaging.cpp
+index e8bcc7653..a9aab4a2a 100644
+--- a/core/mm/imaging.cpp
++++ b/core/mm/imaging.cpp
+@@ -37,9 +37,10 @@ struct Axis {
+     std::vector<int> kk;       /* [out, ksize] */
+ };
+ 
+-Axis coeffs(int in_size, int out_size, bool bilinear) {
++Axis coeffs(int in_size, int out_size, bool bilinear, double step) {
+     Axis a;
+-    const double scale = (double)in_size / (double)out_size;
++    const double scale = step > 0 ? step : double(in_size) / out_size;
++    const double offset = step > 0 ? (in_size - out_size * scale) * 0.5 : 0.0;
+     double filterscale = scale < 1.0 ? 1.0 : scale;
+     const double support = (bilinear ? 1.0 : 3.0) * filterscale;
+     a.ksize = (int)std::ceil(support) * 2 + 1;
+@@ -47,7 +48,7 @@ Axis coeffs(int in_size, int out_size, bool bilinear) {
+     a.kk.assign((size_t)out_size * a.ksize, 0);
+     std::vector<double> k((size_t)a.ksize);
+     for (int xx = 0; xx < out_size; ++xx) {
+-        const double center = (xx + 0.5) * scale;
++        const double center = offset + (xx + 0.5) * scale;
+         double ww = 0.0;
+         const double ss = 1.0 / filterscale;
+         int xmin = (int)(center - support + 0.5);
+@@ -97,17 +98,21 @@ void run_rows(int rows, const std::function<void(int)>& row) {
+ 
+ }  /* namespace */
+ 
+-static void resize_rgba(const FrameRGBA& src, int32_t w, int32_t h, bool bilinear, FrameRGBA* out);
++static void resize_rgba(const FrameRGBA& src, int32_t w, int32_t h, bool bilinear, FrameRGBA* out, bool cover = false);
+ 
+ void resize_lanczos_rgba(const FrameRGBA& src, int32_t w, int32_t h, FrameRGBA* out) {
+     resize_rgba(src, w, h, false, out);
+ }
+ 
++void resize_cover_rgba(const FrameRGBA& src, int32_t w, int32_t h, FrameRGBA* out) {
++    resize_rgba(src, w, h, false, out, true);
++}
++
+ void resize_bilinear_rgba(const FrameRGBA& src, int32_t w, int32_t h, FrameRGBA* out) {
+     resize_rgba(src, w, h, true, out);
+ }
+ 
+-static void resize_rgba(const FrameRGBA& src, int32_t w, int32_t h, bool bilinear, FrameRGBA* out) {
++static void resize_rgba(const FrameRGBA& src, int32_t w, int32_t h, bool bilinear, FrameRGBA* out, bool cover) {
+     const int iw = src.w, ih = src.h;
+     if (w <= 0 || h <= 0 || iw <= 0 || ih <= 0) {
+         out->w = 0; out->h = 0; out->rgba.clear();
+@@ -129,8 +134,11 @@ static void resize_rgba(const FrameRGBA& src, int32_t w, int32_t h, bool bilinea
+             pre[i * 4 + 3] = (uint8_t)al;
+         }
+     });
+-    const bool horiz = w != iw, vert = h != ih;
+-    const Axis ax = coeffs(iw, w, bilinear), ay = coeffs(ih, h, bilinear);
++    // Sample a centered fractional source window. Rounding the crop to integer
++    // pixels first would give the two axes slightly different scale factors.
++    const double step = cover ? std::min(double(iw) / w, double(ih) / h) : 0.0;
++    const bool horiz = cover || w != iw, vert = cover || h != ih;
++    const Axis ax = coeffs(iw, w, bilinear, step), ay = coeffs(ih, h, bilinear, step);
+     /* Pick the smaller intermediate buffer when both axes resize (e.g., 16x65536 -> 65536x16),
+      * matching processor.cpp's resize_bicubic_aa_f32. */
+     const int y_first = ay.bounds[0];
+diff --git a/core/mm/imaging.h b/core/mm/imaging.h
+index 1dba02fa3..1e9f6f3fd 100644
+--- a/core/mm/imaging.h
++++ b/core/mm/imaging.h
+@@ -18,6 +18,8 @@ namespace mm {
+ 
+ /* `src` resized to w x h. */
+ void resize_lanczos_rgba(const FrameRGBA& src, int32_t w, int32_t h, FrameRGBA* out);
++/* Lanczos with one scale for both axes, trimming excess equally from opposite edges. */
++void resize_cover_rgba(const FrameRGBA& src, int32_t w, int32_t h, FrameRGBA* out);
+ /* The same for RGB: PIL's LANCZOS on the RGB image, which is the RGBA one at alpha 255. */
+ void resize_lanczos_rgb(const Frame& src, int32_t w, int32_t h, Frame* out);
+ /* The same with PIL's BILINEAR filter (a triangle of support 1, widened when shrinking). */
+diff --git a/core/server/images.cpp b/core/server/images.cpp
+index 5a1d81543..2a80bfd4e 100644
+--- a/core/server/images.cpp
++++ b/core/server/images.cpp
+@@ -104,6 +104,38 @@ void dims_for(double area, double ratio, int32_t mult, int32_t* w, int32_t* h) {
+     if (*h < mult) *h = mult;
+ }
+ 
++/* Fit the reference at a uniform scale. Search nearby 32px grid points together so
++ * rounding the two sides independently does not squeeze a near-matching aspect. */
++mm::FrameRGBA fit_ideogram_ref(const mm::FrameRGBA& src, int32_t grid, int64_t budget) {
++    const double area = std::min<double>(budget, int64_t(src.w) * src.h);
++    const bool wide = src.w >= src.h;
++    const double ratio = double(std::max(src.w, src.h)) / std::min(src.w, src.h);
++    // Choose the short side first. A single grid step on the long side has
++    // the smallest relative effect. Allow small images a finer grid when needed.
++    const double target = std::sqrt(area / ratio);
++    const double limit = std::min<double>(budget, std::max(1024.0 * 1024, area * 1.12));
++    const int start = std::max(grid, int(target * 0.94 / grid) * grid);
++    const int end = std::max(start, int(std::sqrt(limit / ratio)));
++    int w = grid, h = grid;
++    double best = 1e30;
++    for (int side = start; side <= end; side += grid) {
++        const int other = std::min(int(std::lround(side * ratio / grid)),
++                                   int(budget / side / grid)) * grid;
++        if (other < side) continue;
++        const double error = std::abs(std::log(double(other) / side / ratio));
++        const double scale = std::abs(std::log(double(side) * other / area));
++        const double score = error + 0.004 * scale;
++        if (score < best) {
++            w = wide ? other : side;
++            h = wide ? side : other;
++            best = score;
++        }
++    }
++    mm::FrameRGBA out;
++    mm::resize_cover_rgba(src, w, h, &out);
++    return out;
++}
++
+ /* A picture as the generator's encoder reads it: each channel u -> 2 * (u / 255) - 1 in f32, then
+  * bf16 (VaeImageProcessor's preprocess, cast to the VAE's dtype). An RGB model reads the colour
+  * channels and not the alpha, as PIL's convert("RGB") drops it. */
+@@ -550,6 +582,33 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
+         /* Rounding the aspect-preserving size to the nearest grid can cross a tight
+          * deployment limit. Trim the longer side by grid units so auto remains usable. */
+         const int64_t max_pixels = info.max_output_pixels();
++        if (info.name == "ideogram-4.6-dev") {
++            // Prefer the closest aspect within 6% of the default area. Reuse a matching
++            // canvas on subsequent edits. Both portrait and landscape use the same rule.
++            const int64_t area = info.default_width * info.default_height;
++            const int64_t source_area = int64_t(last.w) * last.h;
++            if (last.w % mult == 0 && last.h % mult == 0 && source_area <= max_pixels &&
++                std::abs(source_area - area) * 100 <= 6 * area) {
++                r.w = last.w;
++                r.h = last.h;
++            } else {
++                const double ratio = double(last.w) / last.h;
++                double best = 1e30;
++                const int start = std::max(mult, r.w - 3 * mult), end = r.w + 3 * mult;
++                for (int w = start; w <= end; w += mult) {
++                    const int h = std::max(mult, int(std::lround(w / ratio / mult)) * mult);
++                    const int64_t pixels = int64_t(w) * h;
++                    if (pixels > max_pixels || std::abs(pixels - area) * 100 > 6 * area) continue;
++                    const double score = std::abs(std::log(double(w) / h / ratio)) +
++                                         0.01 * std::abs(double(pixels) / area - 1.0);
++                    if (score < best) {
++                        best = score;
++                        r.w = w;
++                        r.h = h;
++                    }
++                }
++            }
++        }
+         if ((int64_t)r.w * r.h > max_pixels) {
+             int32_t& longer = r.w >= r.h ? r.w : r.h;
+             const int32_t shorter = std::min(r.w, r.h);
+@@ -732,6 +791,8 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
+             const int32_t ch = std::clamp((int32_t)std::lround(rh / scale), 1, f.h);
+             if (cw == f.w && ch == f.h) mm::resize_lanczos_rgba(f, rw, rh, &rs);
+             else mm::resize_lanczos_rgba(crop_centre(f, cw, ch), rw, rh, &rs);
++        } else if (info.name == "ideogram-4.6-dev" && info.ref_shrink_only && info.ref_multiple > 0) {
++            rs = fit_ideogram_ref(f, (int32_t)info.ref_multiple, info.ref_area);
+         } else if (info.ref_shrink_only) {
+             /* Shrunk to the reference area only when larger, then cut to the size multiple. */
+             const double area = (double)f.w * f.h;
+diff --git a/tests/images_test.cpp b/tests/images_test.cpp
+index 485f5d2c0..32c378bc6 100644
+--- a/tests/images_test.cpp
++++ b/tests/images_test.cpp
+@@ -517,6 +517,29 @@ TEST(a_streamed_generation_sends_previews_then_the_image) {
+     CHECK_EQ(s.f->srv->in_flight(), (int64_t)0);
+ }
+ 
++TEST(ideogram_auto_edits_align_odd_portraits_without_cutting_the_reference) {
++    if (!mm::decoder_available()) SKIP("image codec unavailable");
++    Images s;
++    s.img.inf.name = "ideogram-4.6-dev";
++    s.img.inf.default_width = s.img.inf.default_height = 1024;
++    s.img.inf.max_tokens = 16384;
++    s.img.inf.size_multiple = 16;
++    s.img.inf.ref_multiple = 32;
++    s.img.inf.ref_area = 2048 * 2048;
++    s.img.inf.ref_shrink_only = true;
++    const auto pic = data_url(png(751, 1001, 255, 255));
++    REQUIRE_EQ(s.post("/v1/images/edits", {{"prompt", "x"}, {"image", pic}}).status, 200);
++    CHECK_EQ(s.last().width, 864);
++    CHECK_EQ(s.last().height, 1152);
++    REQUIRE_EQ(s.last().refs.size(), size_t(1));
++    CHECK_EQ(s.last().refs[0].w, 768);
++    CHECK_EQ(s.last().refs[0].h, 1024);
++    REQUIRE_EQ(s.post("/v1/images/edits", {{"prompt", "x"}, {"image", pic},
++                                          {"size", "1536x1024"}}).status, 200);
++    CHECK_EQ(s.last().width, 1536);
++    CHECK_EQ(s.last().height, 1024);
++}
++
+ TEST(qwen_auto_edits_keep_a_valid_canvas_across_repeated_edits) {
+     if (!mm::decoder_available()) return;
+     Images s;
+diff --git a/tests/mm_test.cpp b/tests/mm_test.cpp
+index e1de775d9..861a0c2c2 100644
+--- a/tests/mm_test.cpp
++++ b/tests/mm_test.cpp
+@@ -1523,6 +1523,23 @@ FrameRGBA rgba_frame(int f, int h, int w) {
+ 
+ }  /* namespace */
+ 
++TEST(cover_keeps_one_scale_and_centers_both_axes) {
++    FrameRGBA in{120, 96, std::vector<uint8_t>(120 * 96 * 4, 255)}, out;
++    for (int y = 0; y < in.h; ++y)
++        for (int x = 0; x < in.w; ++x) {
++            in.rgba[(y * in.w + x) * 4] = uint8_t(x);
++            in.rgba[(y * in.w + x) * 4 + 1] = uint8_t(y);
++        }
++    resize_cover_rgba(in, 96, 96, &out);
++    CHECK_EQ(out.rgba[0], 12);
++    CHECK_EQ(out.rgba[(96 * 96 - 1) * 4], 107);
++    // Height grows while width stays at 120. The x axis still needs the same zoom.
++    resize_cover_rgba(in, 120, 120, &out);
++    const int a = 10 * 120 + 10, b = 110 * 120 + 110;
++    CHECK_EQ(out.rgba[4 * b] - out.rgba[4 * a], 80);
++    CHECK_EQ(out.rgba[4 * b + 1] - out.rgba[4 * a + 1], 80);
++}
++
+ TEST(the_lanczos_resize_is_pillows_bit_for_bit) {
+     const FrameRGBA src = rgba_frame(0, kGoldLanczosSrcH, kGoldLanczosSrcW);
+     for (const GoldLanczos& g : kGoldLanczos) {
+-- 
+2.53.0
+

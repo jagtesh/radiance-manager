@@ -120,6 +120,7 @@ const LORAS: &str = "krea2:\n  loras:\n    realism: example_style_v1.safetensors
                      \x20 profiles:\n    default: {realism: 0.9}\n    aster: {realism: 1.0, aster: 0.8}\n    base: {}\n    edit: {realism: 0.8, edit: 1}\n";
 
 const MODELS: &str = "models:\n\
+                      \x20 example-moe:\n    reasoning-efforts: [xhigh]\n\
                       \x20 swift:\n    display-name: Swift\n    capabilities-in: [text, image]\n    capabilities-out: [text]\n    supports-function-calling: true\n\
                       \x20 krea2:\n    capabilities-in: [text, image]\n    capabilities-out: [image]\n    high-quality: krea2-hq\n    lora-profile: default\n\
                       \x20   edit-lora: edit\n    edit-lora-profile: edit\n    edit-ref-boost: 2\n\
@@ -350,6 +351,26 @@ fn context_length_is_the_engines_and_survives_a_restart() {
     g.ready();
     assert_eq!(g.card("swift").unwrap()["context_length"], 8192);
     assert_eq!(g.card("example-moe").unwrap()["context_length"], 4096);
+}
+
+#[test]
+fn reasoning_discovery_is_model_specific_and_inherited_by_routes() {
+    let mut s = Setup::new("effort");
+    s.routes.push_str("  example-moe-alias:\n    model: example-moe\n");
+    let g = s.start();
+    g.ready();
+    let info = g.get("/model/info").json();
+    let entries = info["data"].as_array().unwrap();
+    for id in ["example-moe", "example-moe-alias"] {
+        let card = g.card(id).unwrap();
+        assert_eq!(card["reasoning_efforts"], json!(["xhigh"]));
+        assert_eq!(card["default_reasoning_effort"], "xhigh");
+        let model = &entries.iter().find(|e| e["model_name"] == id).unwrap()["model_info"];
+        assert_eq!(model["supports_reasoning"], true);
+        assert_eq!(model["supported_reasoning_efforts"], json!(["xhigh"]));
+        assert_eq!(model["default_reasoning_effort"], "xhigh");
+    }
+    assert!(g.card("swift").unwrap().get("reasoning_efforts").is_none());
 }
 
 #[test]
@@ -757,6 +778,36 @@ fn litellm_mcp_rest_discovers_and_calls_the_native_tools() {
     assert_eq!(g.get("/mcp-rest/tools/list").status, 404);
 }
 
+#[test]
+fn chat_attachments_reach_mcp_without_a_put() {
+    let mut s = Setup::new("mcpchat");
+    s.routes = format!("{ROUTES}  revise:\n    model: krea2\n    set: {{fake_mcp_image: true, mode: identity_edit}}\n");
+    let g = s.start();
+    g.ready();
+    let listing = g.mcp(json!({"jsonrpc":"2.0","id":1,"method":"tools/list"})).json();
+    let edit = listing["result"]["tools"].as_array().unwrap().iter().find(|t| t["name"] == "edit_image").unwrap();
+    let a = "data:image/png;base64,iVBORw0KGgpmaXh0dXJl";
+    let b = "data:image/png;base64,iVBORw0KGgpzZWNvbmQ=";
+    let mut chat = json!({"model":"swift","messages":[{"role":"user","content":[
+        {"type":"image_url","image_url":{"url":a}},{"type":"image_url","image_url":{"url":b}},
+        {"type":"text","text":"Combine them"}]}]});
+    let send = |body: &Value| g.post("/v1/chat/completions", body.clone()).json()["received"]["messages"][0]["content"].clone();
+    assert_eq!(send(&chat), chat["messages"][0]["content"]);
+    chat["tools"] = json!([{"type":"function","function":{"name":"mcp__images__editImage_123","description":edit["description"],"parameters":edit["inputSchema"]}}]);
+    let content = send(&chat);
+    assert_eq!(content, send(&chat));
+    let refs: Vec<_> = content[3]["text"].as_str().unwrap().split_whitespace().filter(|w| w.starts_with("attach_")).collect();
+    assert_eq!(refs.len(), 2);
+    assert_ne!(refs[0], refs[1]);
+    let call = |images: Value| g.mcp(json!({"jsonrpc":"2.0","id":2,"method":"tools/call",
+        "params":{"name":"edit_image","arguments":{"model":"revise","image":images,"prompt":"combine"}}})).json();
+    let edited = call(json!([refs[1],refs[0]]));
+    let result = &edited["result"]["structuredContent"];
+    assert_eq!(result["status"], "completed", "{edited}");
+    assert_eq!(result["result"]["request"]["images"], json!([{"image_url":b},{"image_url":a}]));
+    assert_eq!(call(json!("attach_00000000000000000000000000000000"))["result"]["isError"], true);
+}
+
 /// An MCP generation, upload and edit go through the routes, profiles and proxy like any request;
 /// a reload changes the next tools/list.
 #[test]
@@ -790,6 +841,13 @@ fn mcp_upload_generation_edit_and_presets_use_the_normal_dispatch() {
     assert!(result["result"]["request"].get("mode").is_none(), "{result}");
     assert_eq!(result["result"]["request"]["loras"][0], json!({"name": "example_edit_v2", "weight": 1.0}));
     assert_eq!(result["result"]["request"]["images"].as_array().unwrap().len(), 2);
+    // The PUT ticket also works as an edit source without exposing a GET endpoint.
+    assert_eq!(g.req("GET", path, &[], b"").status, 401);
+    let via_ticket = g.mcp(json!({"jsonrpc": "2.0", "id": 6, "method": "tools/call",
+        "params": {"name": "edit_image", "arguments": {"prompt": "combine", "model": "revise", "image": [image, url]}}})).json();
+    let replay = &via_ticket["result"]["structuredContent"];
+    assert_eq!(replay["status"], "completed", "{via_ticket}");
+    assert_eq!(replay["result"]["request"]["images"], result["result"]["request"]["images"]);
     // Reload: gateway.yaml (its routes) re-read, the engine told to re-read its own (SIGHUP).
     s.routes = s.routes.replace("  qwen-edit:", "  renamed-edit:");
     s.write();

@@ -1,0 +1,65 @@
+From 4cc31829edead67f0bf0950e99a1d055d2e73a28 Mon Sep 17 00:00:00 2001
+From: radman <radman@localhost>
+Date: Fri, 11 Dec 2026 21:13:49 +0000
+Subject: [PATCH] images: keep valid Qwen Image canvases stable on auto edits
+
+Radman: candidate. The server resolves geometry after decoding and before handing the request to a plugin. The gateway would have to decode each input again to reproduce this check.
+---
+ core/server/images.cpp |  6 ++++++
+ tests/images_test.cpp  | 23 +++++++++++++++++++++++
+ 2 files changed, 29 insertions(+)
+
+diff --git a/core/server/images.cpp b/core/server/images.cpp
+index 5305d90f1..5a1d81543 100644
+--- a/core/server/images.cpp
++++ b/core/server/images.cpp
+@@ -537,6 +537,12 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
+                                   req.peer);
+         r.w = (int32_t)a;
+         r.h = (int32_t)b;
++    } else if (edit && (info.name == "qwen-image-2.1" || info.name == "qwen-image-2.1-turbo") &&
++               r.images.back().w % mult == 0 && r.images.back().h % mult == 0 &&
++               int64_t(r.images.back().w) * r.images.back().h <= info.max_output_pixels()) {
++        // Rescaling a valid canvas to the native area on every edit compounds grid rounding.
++        r.w = r.images.back().w;
++        r.h = r.images.back().h;
+     } else if (edit) {
+         const mm::FrameRGBA& last = r.images.back();
+         dims_for((double)info.default_width * info.default_height,
+diff --git a/tests/images_test.cpp b/tests/images_test.cpp
+index 7af34ce59..485f5d2c0 100644
+--- a/tests/images_test.cpp
++++ b/tests/images_test.cpp
+@@ -517,6 +517,29 @@ TEST(a_streamed_generation_sends_previews_then_the_image) {
+     CHECK_EQ(s.f->srv->in_flight(), (int64_t)0);
+ }
+ 
++TEST(qwen_auto_edits_keep_a_valid_canvas_across_repeated_edits) {
++    if (!mm::decoder_available()) return;
++    Images s;
++    s.img.inf.name = "qwen-image-2.1";
++    s.img.inf.default_width = s.img.inf.default_height = 1536;
++    s.img.inf.max_tokens = 9216;
++    int w = 736, h = 3136;
++    for (int i = 0; i < 3; ++i) {
++        const auto pic = data_url(png(w, h, 255, 255));
++        const auto res = s.post("/v1/images/edits", {{"prompt", "x"}, {"image", pic}});
++        REQUIRE_EQ(res.status, 200);
++        w = s.last().width;
++        h = s.last().height;
++        CHECK_EQ(w, 736);
++        CHECK_EQ(h, 3136);
++    }
++    const auto pic = data_url(png(1024, 768, 255, 255));
++    REQUIRE_EQ(s.post("/v1/images/edits", {{"prompt", "x"}, {"image", pic},
++                                          {"size", "768x512"}}).status, 200);
++    CHECK_EQ(s.last().width, 768);
++    CHECK_EQ(s.last().height, 512);
++}
++
+ TEST(auto_edit_size_respects_a_tight_pixel_limit_after_rounding) {
+     if (!mm::decoder_available()) SKIP("image codec unavailable");
+     Images s;
+-- 
+2.53.0
+

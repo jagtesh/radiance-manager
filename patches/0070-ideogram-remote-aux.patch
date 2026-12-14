@@ -1,0 +1,693 @@
+From b6cc6f33253345281fec4ee722211aac8d6df549 Mon Sep 17 00:00:00 2001
+From: radman <radman@localhost>
+Date: Mon, 14 Dec 2026 01:29:01 +0000
+Subject: [PATCH] ideogram46: external Q4 text taps and packed remote VAE
+
+Radman: carry. The gateway and architecture plugins cannot change the engine's RGB-only output validation or perform HTTP decoding on the image response worker. Keep local execution as the default.
+---
+ arch/ideogram46/ideogram46.cpp | 272 +++++++++++++++++++--------------
+ core/build/rad_builder.cpp     |   8 +-
+ core/engine_server.cpp         |   3 +
+ core/gen/driver.cpp            |   3 +
+ core/gen/driver.h              |   2 +
+ core/gen/remote.cpp            |  58 ++++++-
+ core/gen/remote.h              |  17 +++
+ core/server/iface.h            |   1 +
+ core/server/images.cpp         |  21 ++-
+ tests/gen_test.cpp             |  18 +++
+ 10 files changed, 277 insertions(+), 126 deletions(-)
+
+diff --git a/arch/ideogram46/ideogram46.cpp b/arch/ideogram46/ideogram46.cpp
+index 16e2960b8..397e73dbf 100644
+--- a/arch/ideogram46/ideogram46.cpp
++++ b/arch/ideogram46/ideogram46.cpp
+@@ -123,6 +123,7 @@ enum : int {
+ };
+ 
+ struct Model {
++    bool remote = false;
+     Names nm{""};
+     Geom  gt{}, gd{};
+     int64_t max_img = kMaxImageTokens, max_refs = kMaxRefs, lanes = kMaxLanes;
+@@ -231,43 +232,48 @@ static int declare_te(RadBuilder* b, const RadModelMeta* meta, Model& m) {
+     Geom& g = m.gt;
+     Names& nm = m.nm;
+     const int64_t T = kMaxText, E = g.n_embd, F = kNTaps * E, D = m.gd.n_embd;
+-    char sections[48];
+-    qwen_te_mrope_sections(meta, sections);
+-    QwenTeCfg cfg{};
+-    cfg.ckpt_pre       = m.te_pre.c_str();
+-    cfg.mrope_sections = sections;
+-    cfg.max_tok        = T;
+-    cfg.linear_max_tok = T;
+-    cfg.use_cross_attn = false;
+-    cfg.shard_tp       = true;
+-    cfg.use_pair       = true;
+-    cfg.i8             = m.i8;
+-    cfg.g8             = m.g8;
+-    RAD_ARCH_TRY(m.te_buf.declare(b, nm, g, cfg));
+-    m.b_taps = decl_b(b, nm.f("te.taps"), RAD_BF16, { T, F });
+-    m.b_tidx = decl_b(b, nm.f("te.rows"), RAD_I32, { T });
+-    m.op_iota = iota_op(b, T, 0, 1, m.b_tidx);
+-    const int n_run = kTaps[kNTaps - 1];
+-    if (g.n_layer < n_run) {
+-        fprintf(stderr, "radiance: ideogram46: the text encoder has %lld layers; its last tap is "
+-                        "after layer %d\n", (long long)g.n_layer, n_run);
+-        return RAD_E_INVAL;
+-    }
+-    if (F != rad_meta_geti(meta, "transformer.llm_features_dim", 53248)) {
+-        fprintf(stderr, "radiance: ideogram46: the DiT reads %lld-wide text features and %d taps "
+-                        "of the text encoder are %lld\n",
+-                (long long)rad_meta_geti(meta, "transformer.llm_features_dim", 0), kNTaps,
+-                (long long)F);
+-        return RAD_E_INVAL;
+-    }
+-    m.te.resize((size_t)n_run);
+-    for (int l = 0; l < n_run; ++l) {
+-        TeLayer& L = m.te[(size_t)l];
+-        for (int t = 0; t < kNTaps; ++t) if (kTaps[t] == l + 1) L.tap = t;
+-        RAD_ARCH_TRY(L.base.declare(b, nm, g, m.te_buf, cfg, l));
+-        if (L.tap >= 0) {
+-            L.op_tap = rows_op(b, "gather_rows", T, E, { m.te_buf.b_tx, m.b_tidx }, { m.b_taps });
+-            if (!L.op_tap) return RAD_E_INVAL;
++    if (m.remote) {
++        if (F != 53248) return RAD_E_SHAPE;
++        m.b_taps = decl_b(b, nm.f("ext_cond"), RAD_BF16, { T, F }, RAD_BUF_PERSIST);
++    } else {
++        char sections[48];
++        qwen_te_mrope_sections(meta, sections);
++        QwenTeCfg cfg{};
++        cfg.ckpt_pre       = m.te_pre.c_str();
++        cfg.mrope_sections = sections;
++        cfg.max_tok        = T;
++        cfg.linear_max_tok = T;
++        cfg.use_cross_attn = false;
++        cfg.shard_tp       = true;
++        cfg.use_pair       = true;
++        cfg.i8             = m.i8;
++        cfg.g8             = m.g8;
++        RAD_ARCH_TRY(m.te_buf.declare(b, nm, g, cfg));
++        m.b_taps = decl_b(b, nm.f("te.taps"), RAD_BF16, { T, F });
++        m.b_tidx = decl_b(b, nm.f("te.rows"), RAD_I32, { T });
++        m.op_iota = iota_op(b, T, 0, 1, m.b_tidx);
++        const int n_run = kTaps[kNTaps - 1];
++        if (g.n_layer < n_run) {
++            fprintf(stderr, "radiance: ideogram46: the text encoder has %lld layers; its last tap is "
++                            "after layer %d\n", (long long)g.n_layer, n_run);
++            return RAD_E_INVAL;
++        }
++        if (F != rad_meta_geti(meta, "transformer.llm_features_dim", 53248)) {
++            fprintf(stderr, "radiance: ideogram46: the DiT reads %lld-wide text features and %d taps "
++                            "of the text encoder are %lld\n",
++                    (long long)rad_meta_geti(meta, "transformer.llm_features_dim", 0), kNTaps,
++                    (long long)F);
++            return RAD_E_INVAL;
++        }
++        m.te.resize((size_t)n_run);
++        for (int l = 0; l < n_run; ++l) {
++            TeLayer& L = m.te[(size_t)l];
++            for (int t = 0; t < kNTaps; ++t) if (kTaps[t] == l + 1) L.tap = t;
++            RAD_ARCH_TRY(L.base.declare(b, nm, g, m.te_buf, cfg, l));
++            if (L.tap >= 0) {
++                L.op_tap = rows_op(b, "gather_rows", T, E, { m.te_buf.b_tx, m.b_tidx }, { m.b_taps });
++                if (!L.op_tap) return RAD_E_INVAL;
++            }
+         }
+     }
+     /* ---- the feature norm (in place), the projection, the role embeddings, into the store */
+@@ -281,7 +287,7 @@ static int declare_te(RadBuilder* b, const RadModelMeta* meta, Model& m) {
+     m.op_ti0 = row_add(b, T, D, m.w_eimg[0], m.b_ctx);
+     m.op_tr0 = row_add(b, T, D, m.w_eref[0], m.b_ctx);
+     m.op_store_t = dit_lane_store(b, T, D, 2 * cond_rows(m.max_refs), "bf16", m.b_ctx, m.b_store);
+-    return m.te_buf.op_embed && m.op_iota && m.op_cn && m.op_cp && m.op_ti0 && m.op_tr0 &&
++    return (m.remote || (m.te_buf.op_embed && m.op_iota)) && m.op_cn && m.op_cp && m.op_ti0 && m.op_tr0 &&
+                    m.op_store_t
+                ? RAD_OK : RAD_E_INVAL;
+ }
+@@ -289,79 +295,86 @@ static int declare_te(RadBuilder* b, const RadModelMeta* meta, Model& m) {
+ /* FLUX.2's VAE encoder for the reference pictures, its mode, 2 x 2 tokens, the BatchNorm, 2 x 2
+  * of those (a 4 x 4 token), and the reference projection into the store. */
+ static int declare_encoder(RadBuilder* b, const RadModelMeta* meta, Model& m) {
+-    Vae& v = m.enc;
+     Names& nm = m.nm;
+-    v.nm = &nm;
+-    v.b = b;
+-    v.scope = "venc";
+-    v.down = true;
+-    v.first_group = kGrpVaeEnc;
+-    v.base_px = ref_tokens_max() * kRefPx * kRefPx;
+-    /* The mid-block attends over the 8x grid: four of the pass's 16x tokens a 16x token (the
+-     * core's picture bounds are in 16 x 16 pixel tokens). */
+-    m.b_ecu = decl_b(b, nm.f("venc.cu"), RAD_I32, { 2 });
+-    m.op_ecu = dit_cu_repeat(b, 4, m.b_ecu);
+-    if (!m.op_ecu) return RAD_E_INVAL;
+-    std::vector<double> ch = meta_list(meta, "vae.block_out_channels");
+-    if (ch.empty()) ch = { 128, 256, 512, 512 };
+-    const int64_t nres = rad_meta_geti(meta, "vae.layers_per_block", 2);
+-    const int64_t groups = rad_meta_geti(meta, "vae.norm_num_groups", 32);
+-    const int64_t zc = rad_meta_geti(meta, "vae.latent_channels", 32);
+-    const double eps = 1e-6;
+-    const int64_t nb = (int64_t)ch.size();
+-    VImg x = v.conv(VImg{ 0, 3, 0 }, (int64_t)ch[0], 3, 1, 1, "same", "vae.encoder.conv_in");
+-    for (int64_t i = 0; i < nb; ++i) {
+-        for (int64_t r = 0; r < nres; ++r)
+-            x = v.resblock_gn(x, (int64_t)ch[(size_t)i],
+-                              nm.f("vae.encoder.down_blocks.%lld.resnets.%lld", (long long)i,
+-                                   (long long)r), groups, eps);
+-        if (i + 1 < nb)
+-            x = v.conv(x, x.ch, 3, 2, 1, "down",
+-                       nm.f("vae.encoder.down_blocks.%lld.downsamplers.0.conv", (long long)i));
++    const int64_t zc = m.C / 4, tok32 = ref_tokens_max();
++    if (m.remote) {
++        m.b_epack2 = decl_b(b, nm.f("ext_ref_lat"), RAD_BF16,
++                            { m.max_refs * tok32, 16 * zc }, RAD_BUF_PERSIST);
++        m.b_eemb = decl_b(b, nm.f("venc.emb"), RAD_BF16, { tok32, m.gd.n_embd });
++    } else {
++        Vae& v = m.enc;
++        v.nm = &nm;
++        v.b = b;
++        v.scope = "venc";
++        v.down = true;
++        v.first_group = kGrpVaeEnc;
++        v.base_px = ref_tokens_max() * kRefPx * kRefPx;
++        /* The mid-block attends over the 8x grid: four of the pass's 16x tokens a 16x token (the
++         * core's picture bounds are in 16 x 16 pixel tokens). */
++        m.b_ecu = decl_b(b, nm.f("venc.cu"), RAD_I32, { 2 });
++        m.op_ecu = dit_cu_repeat(b, 4, m.b_ecu);
++        if (!m.op_ecu) return RAD_E_INVAL;
++        std::vector<double> ch = meta_list(meta, "vae.block_out_channels");
++        if (ch.empty()) ch = { 128, 256, 512, 512 };
++        const int64_t nres = rad_meta_geti(meta, "vae.layers_per_block", 2);
++        const int64_t groups = rad_meta_geti(meta, "vae.norm_num_groups", 32);
++        const int64_t zc = rad_meta_geti(meta, "vae.latent_channels", 32);
++        const double eps = 1e-6;
++        const int64_t nb = (int64_t)ch.size();
++        VImg x = v.conv(VImg{ 0, 3, 0 }, (int64_t)ch[0], 3, 1, 1, "same", "vae.encoder.conv_in");
++        for (int64_t i = 0; i < nb; ++i) {
++            for (int64_t r = 0; r < nres; ++r)
++                x = v.resblock_gn(x, (int64_t)ch[(size_t)i],
++                                  nm.f("vae.encoder.down_blocks.%lld.resnets.%lld", (long long)i,
++                                       (long long)r), groups, eps);
++            if (i + 1 < nb)
++                x = v.conv(x, x.ch, 3, 2, 1, "down",
++                           nm.f("vae.encoder.down_blocks.%lld.downsamplers.0.conv", (long long)i));
++        }
++        x = v.resblock_gn(x, x.ch, "vae.encoder.mid_block.resnets.0", groups, eps);
++        x = v.attention_gn(x, "vae.encoder.mid_block.attentions.0", groups, eps);
++        x = v.resblock_gn(x, x.ch, "vae.encoder.mid_block.resnets.1", groups, eps);
++        x = v.gnorm(x, true, "vae.encoder.conv_norm_out", groups, eps);
++        x = v.conv(x, 2 * zc, 3, 1, 1, "same", "vae.encoder.conv_out");
++        m.enc_q = v.conv(x, 2 * zc, 1, 1, 1, "same", "vae.quant_conv");
++        if (!m.enc_q.buf) return RAD_E_INVAL;
++        RAD_ARCH_TRY(v.attn_reads(m.b_ecu));
++        /* The mode (the first zc channels) as a dense image; its 2 x 2 tokens (a plain
++         * space-to-depth into c 4 + 2 i + j); the BatchNorm in that order; 2 x 2 of those tokens. */
++        const int64_t px8 = v.px_at(m.enc_q.lvl), tok16 = (px8 + 3) / 4, tok32 = (tok16 + 3) / 4;
++        m.b_emode  = decl_b(b, nm.f("venc.mode"), RAD_BF16, { px8, zc });
++        m.b_epack  = decl_b(b, nm.f("venc.pack"), RAD_BF16, { tok16, 4 * zc });
++        m.b_elat   = decl_b(b, nm.f("venc.lat"), RAD_BF16, { tok16, 4 * zc });
++        m.b_epack2 = decl_b(b, nm.f("venc.pack2"), RAD_BF16, { tok32, 16 * zc });
++        m.b_eemb   = decl_b(b, nm.f("venc.emb"), RAD_BF16, { tok32, m.gd.n_embd });
++        std::string ones, zeros;
++        for (int64_t k = 0; k < zc; ++k) { ones += k ? " 1" : "1"; zeros += k ? " 0" : "0"; }
++        static thread_local std::string s_ones, s_zeros;
++        s_ones = ones;
++        s_zeros = zeros;
++        m.op_enc_mode = rw(b, RAD_OP(b, "chan_affine",
++                                     RAD_PARAMS(RAD_RANGE("M", 1, px8), RAD_INT("n", zc),
++                                                RAD_STR("mul", s_ones.c_str()),
++                                                RAD_STR("add", s_zeros.c_str()), RAD_STR("mode", "fma"),
++                                                RAD_STR("dtype", "bf16")),
++                                     RAD_NOWEIGHTS),
++                           { m.enc_q.buf }, { m.b_emode });
++        m.op_enc_zero = dit_fill(b, tok16, 4 * zc, 0.0, m.b_epack);
++        m.op_enc_s2d = dit_s2d_pack(b, tok16, zc, 4 * zc, m.b_emode, m.b_epack);
++        m.w_bnm = wcopy(b, nm.f("vae.bn.mean"), nm.ckpt("vae.bn.running_mean"), RAD_BF16, { 4 * zc },
++                        RAD_ACCESS_PER_REQUEST, kGrpVaeEnc);
++        m.w_bnv = wcopy(b, nm.f("vae.bn.var"), nm.ckpt("vae.bn.running_var"), RAD_BF16, { 4 * zc },
++                        RAD_ACCESS_PER_REQUEST, kGrpVaeEnc);
++        m.bn_eps = rad_meta_getf(meta, "vae.batch_norm_eps", 1e-4);
++        m.op_enc_bn = rw(b, RAD_OP(b, "chan_stats",
++                                   RAD_PARAMS(RAD_RANGE("M", 1, tok16), RAD_INT("n", 4 * zc),
++                                              RAD_STR("mode", "norm"), RAD_INT("var", 1),
++                                              RAD_F64("eps", m.bn_eps), RAD_STR("dtype", "bf16")),
++                                   RAD_WEIGHTS(m.w_bnm, m.w_bnv)),
++                         { m.b_epack }, { m.b_elat });
++        m.op_enc_zero2 = dit_fill(b, tok32, 16 * zc, 0.0, m.b_epack2);
++        m.op_enc_s2d2 = dit_s2d_pack(b, tok32, 4 * zc, 16 * zc, m.b_elat, m.b_epack2);
+     }
+-    x = v.resblock_gn(x, x.ch, "vae.encoder.mid_block.resnets.0", groups, eps);
+-    x = v.attention_gn(x, "vae.encoder.mid_block.attentions.0", groups, eps);
+-    x = v.resblock_gn(x, x.ch, "vae.encoder.mid_block.resnets.1", groups, eps);
+-    x = v.gnorm(x, true, "vae.encoder.conv_norm_out", groups, eps);
+-    x = v.conv(x, 2 * zc, 3, 1, 1, "same", "vae.encoder.conv_out");
+-    m.enc_q = v.conv(x, 2 * zc, 1, 1, 1, "same", "vae.quant_conv");
+-    if (!m.enc_q.buf) return RAD_E_INVAL;
+-    RAD_ARCH_TRY(v.attn_reads(m.b_ecu));
+-    /* The mode (the first zc channels) as a dense image; its 2 x 2 tokens (a plain
+-     * space-to-depth into c 4 + 2 i + j); the BatchNorm in that order; 2 x 2 of those tokens. */
+-    const int64_t px8 = v.px_at(m.enc_q.lvl), tok16 = (px8 + 3) / 4, tok32 = (tok16 + 3) / 4;
+-    m.b_emode  = decl_b(b, nm.f("venc.mode"), RAD_BF16, { px8, zc });
+-    m.b_epack  = decl_b(b, nm.f("venc.pack"), RAD_BF16, { tok16, 4 * zc });
+-    m.b_elat   = decl_b(b, nm.f("venc.lat"), RAD_BF16, { tok16, 4 * zc });
+-    m.b_epack2 = decl_b(b, nm.f("venc.pack2"), RAD_BF16, { tok32, 16 * zc });
+-    m.b_eemb   = decl_b(b, nm.f("venc.emb"), RAD_BF16, { tok32, m.gd.n_embd });
+-    std::string ones, zeros;
+-    for (int64_t k = 0; k < zc; ++k) { ones += k ? " 1" : "1"; zeros += k ? " 0" : "0"; }
+-    static thread_local std::string s_ones, s_zeros;
+-    s_ones = ones;
+-    s_zeros = zeros;
+-    m.op_enc_mode = rw(b, RAD_OP(b, "chan_affine",
+-                                 RAD_PARAMS(RAD_RANGE("M", 1, px8), RAD_INT("n", zc),
+-                                            RAD_STR("mul", s_ones.c_str()),
+-                                            RAD_STR("add", s_zeros.c_str()), RAD_STR("mode", "fma"),
+-                                            RAD_STR("dtype", "bf16")),
+-                                 RAD_NOWEIGHTS),
+-                       { m.enc_q.buf }, { m.b_emode });
+-    m.op_enc_zero = dit_fill(b, tok16, 4 * zc, 0.0, m.b_epack);
+-    m.op_enc_s2d = dit_s2d_pack(b, tok16, zc, 4 * zc, m.b_emode, m.b_epack);
+-    m.w_bnm = wcopy(b, nm.f("vae.bn.mean"), nm.ckpt("vae.bn.running_mean"), RAD_BF16, { 4 * zc },
+-                    RAD_ACCESS_PER_REQUEST, kGrpVaeEnc);
+-    m.w_bnv = wcopy(b, nm.f("vae.bn.var"), nm.ckpt("vae.bn.running_var"), RAD_BF16, { 4 * zc },
+-                    RAD_ACCESS_PER_REQUEST, kGrpVaeEnc);
+-    m.bn_eps = rad_meta_getf(meta, "vae.batch_norm_eps", 1e-4);
+-    m.op_enc_bn = rw(b, RAD_OP(b, "chan_stats",
+-                               RAD_PARAMS(RAD_RANGE("M", 1, tok16), RAD_INT("n", 4 * zc),
+-                                          RAD_STR("mode", "norm"), RAD_INT("var", 1),
+-                                          RAD_F64("eps", m.bn_eps), RAD_STR("dtype", "bf16")),
+-                               RAD_WEIGHTS(m.w_bnm, m.w_bnv)),
+-                     { m.b_epack }, { m.b_elat });
+-    m.op_enc_zero2 = dit_fill(b, tok32, 16 * zc, 0.0, m.b_epack2);
+-    m.op_enc_s2d2 = dit_s2d_pack(b, tok32, 4 * zc, 16 * zc, m.b_elat, m.b_epack2);
+     const int64_t D = m.gd.n_embd;
+     m.op_xr = dense_b(b, m, "dit.x_ref", "transformer.ref_latent_proj", D, 16 * zc, tok32,
+                       m.b_epack2, m.b_eemb, &m.w_xr, &m.b_xr, RAD_ACCESS_PER_REQUEST, kGrpDit);
+@@ -369,8 +382,8 @@ static int declare_encoder(RadBuilder* b, const RadModelMeta* meta, Model& m) {
+     m.op_rr1 = row_add(b, tok32, D, m.w_eref[1], m.b_eemb);
+     m.op_store_r = dit_lane_store(b, tok32, D, 2 * cond_rows(m.max_refs), "bf16", m.b_eemb,
+                                   m.b_store);
+-    return m.op_enc_mode && m.op_enc_zero && m.op_enc_s2d && m.w_bnm && m.w_bnv && m.op_enc_bn &&
+-                   m.op_enc_zero2 && m.op_enc_s2d2 && m.op_xr && m.op_ri0 && m.op_rr1 &&
++    return (m.remote || (m.op_enc_mode && m.op_enc_zero && m.op_enc_s2d && m.w_bnm && m.w_bnv && m.op_enc_bn &&
++                   m.op_enc_zero2 && m.op_enc_s2d2)) && m.op_xr && m.op_ri0 && m.op_rr1 &&
+                    m.op_store_r
+                ? RAD_OK : RAD_E_INVAL;
+ }
+@@ -689,6 +702,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
+     Model& m = g_model[rad_build_slot(ctx)];
+     m = Model{};
+     m.nm = Names(ctx->scope);
++    m.remote = rad_param_geti(meta->options, meta->n_options, "remote-aux", 0) != 0;
+     RAD_ARCH_TRY(check_format(meta));
+     RAD_ARCH_TRY(geom_from(m.gt, meta, ctx, "bf16", RAD_BF16));
+     Names& nm = m.nm;
+@@ -742,7 +756,22 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
+     RAD_ARCH_TRY(declare_dit(b, meta, m));
+     RAD_ARCH_TRY(declare_te(b, meta, m));
+     RAD_ARCH_TRY(declare_encoder(b, meta, m));
+-    RAD_ARCH_TRY(declare_decoder(b, meta, m));
++    if (m.remote) {
++        if (m.C != 128) return RAD_E_SHAPE;
++        // One packed, normalized latent per 16x16 pixels. The HTTP worker runs the VAE.
++        m.b_img = decl_b(b, nm.f("ext_decode"), RAD_BF16, { m.max_img, m.C }, RAD_BUF_PERSIST);
++        static thread_local std::string ones, zeros;
++        ones = "1"; zeros = "0";
++        for (int i = 1; i < m.C; ++i) { ones += " 1"; zeros += " 0"; }
++        m.op_rgb = rw(b, RAD_OP(b, "chan_affine",
++                        RAD_PARAMS(RAD_RANGE("M", 1, m.max_img), RAD_INT("n", m.C),
++                                   RAD_STR("mul", ones.c_str()), RAD_STR("add", zeros.c_str()),
++                                   RAD_STR("mode", "fma"), RAD_STR("dtype", "bf16")), RAD_NOWEIGHTS),
++                      { m.b_state, m.b_prev }, { m.b_img });
++        if (!m.op_rgb) return RAD_E_INVAL;
++    } else {
++        RAD_ARCH_TRY(declare_decoder(b, meta, m));
++    }
+ 
+     if (!ctx->shape_probe) {
+         RadGeneratorDecl d{};
+@@ -843,7 +872,7 @@ static void step_cond(RadCtx* c, const RadBatch* batch, const Model& m) {
+     const int64_t base = (int64_t)G->branch * cond_rows(m.max_refs);
+     const int64_t store_rows = 2 * m.lanes * cond_rows(m.max_refs);
+     const RadOperand lanes = praw(G->lane, RAD_I32, G->n_lane);
+-    step_te(c, batch, m);
++    if (!m.remote) step_te(c, batch, m);
+     RAD_ISSUE_N(c, m.op_cn, T, brows(m.b_taps, T), RAD_W(m.w_cn), brows(m.b_taps, T));
+     RAD_ISSUE_N(c, m.op_cp, T, brows(m.b_taps, T), RAD_W(m.w_cp), RAD_W(m.b_cp), RAD_NONE,
+                 brows(m.b_ctx, T));
+@@ -856,8 +885,10 @@ static void step_cond(RadCtx* c, const RadBatch* batch, const Model& m) {
+     for (int64_t i = 0; i < G->n_px; ++i) {
+         const int32_t off = G->px_h[3 * i], ph = G->px_h[3 * i + 1], pw = G->px_h[3 * i + 2];
+         const uint16_t* px = (const uint16_t*)G->px + (int64_t)off * 3;
+-        const int64_t n = step_encode(c, m, px, ph, pw, G->px_cu + 2 * i);
+-        RAD_ISSUE_N(c, m.op_xr, n, brows(m.b_epack2, n), RAD_W(m.w_xr), RAD_W(m.b_xr), RAD_NONE,
++        const int64_t n = m.remote ? (int64_t)(ph / 32) * (pw / 32)
++                                   : step_encode(c, m, px, ph, pw, G->px_cu + 2 * i);
++        const RadOperand packed = brow_slice(m.b_epack2, m.remote ? row - T : 0, n, 512);
++        RAD_ISSUE_N(c, m.op_xr, n, packed, RAD_W(m.w_xr), RAD_W(m.b_xr), RAD_NONE,
+                     brows(m.b_eemb, n));
+         RAD_ISSUE_N(c, m.op_ri0, n, brows(m.b_eemb, n), RAD_W(m.w_eimg[0]), brows(m.b_eemb, n));
+         RAD_ISSUE_N(c, m.op_rr1, n, brows(m.b_eemb, n), RAD_W(m.w_eref[1]), brows(m.b_eemb, n));
+@@ -970,6 +1001,11 @@ static void step_decode(RadCtx* c, const RadBatch* batch, const Model& m) {
+     const RadGenBatch* G = batch->gen_b;
+     const int64_t H = G->dec_height / 16, W = G->dec_width / 16, n = H * W, C = m.C;
+     const rad_buf src = G->dec_preview ? m.b_prev : m.b_state;
++    if (m.remote) {
++        RAD_ISSUE_N(c, m.op_rgb, n, brow_slice(src, (int64_t)G->dec_lane * m.max_img, n, C),
++                    brows(m.b_img, n));
++        return;
++    }
+     RAD_ISSUE_N(c, m.op_dbn, n, brow_slice(src, (int64_t)G->dec_lane * m.max_img, n, C),
+                 RAD_W(m.w_bnm), RAD_W(m.w_bnv), brows(m.b_dl, n));
+     const int64_t zc = C / 4, H0 = 2 * H, W0 = 2 * W;
+@@ -1004,6 +1040,12 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
+ }  /* namespace ideogram46 */
+ 
+ #ifndef RAD_ARCH_NO_EXPORTS
++static const RadOptionSpec remote_aux = {
++    "remote-aux", RAD_OPT_BOOL, "false", nullptr, 0,
++    "Use the external Ideogram text encoder and packed FLUX.2 VAE for references and output"
++};
++extern "C" int rad_plugin_option_count(void) { return 1; }
++extern "C" const RadOptionSpec* rad_plugin_option_at(int i) { return i == 0 ? &remote_aux : nullptr; }
+ RAD_ARCH_MULTI_INSTANCE()
+ RAD_ARCH_PROBE(ideogram46)
+ RAD_ARCH_PLUGIN_CLAIMS(ideogram46, "0.1.0",
+diff --git a/core/build/rad_builder.cpp b/core/build/rad_builder.cpp
+index 72c2f6340..f9b66eced 100644
+--- a/core/build/rad_builder.cpp
++++ b/core/build/rad_builder.cpp
+@@ -1774,8 +1774,12 @@ int Builder::declare_generator(const RadGeneratorDecl* d) {
+         return RAD_E_INVAL;
+     }
+     const int64_t px = d->max_tokens * d->latent_scale * d->latent_scale;
+-    if (!check_buf("declare_generator", nm, d->image_out, "image_out", RAD_U8,
+-                   px * d->pixel_channels))
++    const bool external = (size_t)d->image_out < prog_.buffers.size() &&
++                          prog_.buffers[d->image_out].name == "ext_decode";
++    if (external && (d->latent_scale != 16 || d->latent_channels != 128 || d->pixel_channels != 3))
++        return RAD_E_SHAPE;
++    if (!check_buf("declare_generator", nm, d->image_out, "image_out", external ? RAD_BF16 : RAD_U8,
++                   external ? d->max_tokens * 128 : px * d->pixel_channels))
+         return RAD_E_INVAL;
+     Program::GenStrings& g = prog_.gen_str;
+     g.name             = nm;
+diff --git a/core/engine_server.cpp b/core/engine_server.cpp
+index 65eb0c657..ae76d7add 100644
+--- a/core/engine_server.cpp
++++ b/core/engine_server.cpp
+@@ -1087,6 +1087,9 @@ int Engine::run_server() {
+             RAD_ERR("images: image-vae-url and image-vae-sha256 go together");
+             return RAD_E_INVAL;
+         }
++        in.external_decode = img_gen_->external_decode();
++        if (in.external_decode && (!img_gen_->takes_ext_refs() || !img_gen_->takes_external()))
++            return RAD_E_INVAL;
+         in.vae_url = cfg_.image_vae_url;
+         in.vae_sha256 = cfg_.image_vae_sha256;
+         /* A remote encoder reads the pictures in place of a vision tower (core/gen/remote.h). */
+diff --git a/core/gen/driver.cpp b/core/gen/driver.cpp
+index 2fa521d26..2bcdea614 100644
+--- a/core/gen/driver.cpp
++++ b/core/gen/driver.cpp
+@@ -158,6 +158,8 @@ int Driver::init(const Program& prog, IKVManager* kv, const std::vector<RankIO>&
+         block_size_ = prog.kv_groups[1].block_size;
+     }
+     /* A plugin whose conditioning is made outside the engine names the buffer it reads it from. */
++    external_decode_ = (size_t)decl_.image_out < prog.buffers.size() &&
++                       prog.buffers[decl_.image_out].name == "ext_decode";
+     ext_buf_ = RAD_NULL_HANDLE;
+     ext_bytes_ = 0;
+     for (size_t i = 1; i < prog.buffers.size(); ++i)
+@@ -1130,6 +1132,7 @@ const RadBatch* Driver::build_decode(int32_t l, bool preview, int step) {
+         G.dec_preview = preview ? 1 : 0;
+     }
+     dec_bytes_ = (int64_t)j->req->width * j->req->height * decl_.pixel_channels;
++    if (external_decode_) dec_bytes_ = j->tokens * 128 * 2;
+     rb_.assign(1, Readback{ decl_.image_out, dec_bytes_, img_host_ });
+     pass_.kind = RAD_GEN_PASS_DECODE;
+     pass_.job = j->id;
+diff --git a/core/gen/driver.h b/core/gen/driver.h
+index 2652eda2d..5c03fd0e6 100644
+--- a/core/gen/driver.h
++++ b/core/gen/driver.h
+@@ -105,6 +105,7 @@ public:
+     /* A COND pass's external conditioning (Branch::ext) into the plugin's `ext_cond`. */
+     const std::vector<Upload>& uploads() const override { return up_; }
+     /* The plugin declares `ext_cond`: its conditioning comes from outside (--image-encoder-url). */
++    bool external_decode() const { return external_decode_; }
+     bool takes_external() const { return ext_buf_ != RAD_NULL_HANDLE; }
+     /* The plugin declares `ext_ref_lat`: its references' latents come from a remote VAE. */
+     bool takes_ext_refs() const { return ref_buf_ != RAD_NULL_HANDLE; }
+@@ -179,6 +180,7 @@ private:
+     int64_t               img_bytes_ = 0;
+     int64_t               dec_bytes_ = 0;
+     std::vector<Upload>   up_;
++    bool external_decode_ = false;
+     rad_buf               ext_buf_ = RAD_NULL_HANDLE;
+     int64_t               ext_bytes_ = 0;
+     bool                  repaints_ = false;
+diff --git a/core/gen/remote.cpp b/core/gen/remote.cpp
+index 804306aa6..3a02a8e09 100644
+--- a/core/gen/remote.cpp
++++ b/core/gen/remote.cpp
+@@ -6,6 +6,7 @@
+ #include "util/json.h"
+ #include "cpp-httplib/httplib.h"
+ 
++#include <algorithm>
+ #include <chrono>
+ #include <cmath>
+ #include <cstring>
+@@ -166,15 +167,17 @@ int remote_condition(const std::string& url, const std::string& prompt, int64_t
+     return RAD_OK;
+ }
+ 
+-int remote_vae_encode(const std::string& url, const std::string& sha256, const RemoteImage& image,
+-                      RemoteLatent* out, std::string* why) {
++static int vae_request(const std::string& url, const std::string& sha256, const RemoteImage& image,
++                       RemoteLatent* out, std::vector<uint8_t>* rgb, std::string* why) {
++    const bool decode = rgb != nullptr;
++    const std::string operation = decode ? "decode" : "encode";
+     auto vfail = [&](int st, const std::string& w) {
+         if (why) *why = "image VAE: " + w;
+         return st;
+     };
+     const size_t slash = url.rfind("http://", 0) == 0 ? url.find('/', 7) : std::string::npos;
+     if (slash == std::string::npos) return vfail(RAD_E_INVAL, "'" + url + "' is not http://HOST:PORT/PATH");
+-    const uint64_t n = (uint64_t)image.w * image.h * 3 * 4;
++    const uint64_t n = (uint64_t)image.w * image.h * (decode ? 128 : 3) * 4;
+     if (image.w < 1 || image.h < 1 || image.rgb.size() * 4 != n)
+         return vfail(RAD_E_INVAL, "a picture's pixels and size disagree");
+     httplib::Client cli(url.substr(0, slash));
+@@ -183,12 +186,13 @@ int remote_vae_encode(const std::string& url, const std::string& sha256, const R
+     cli.set_write_timeout(std::chrono::seconds(60));
+ 
+     Json meta = Json::object();
+-    meta["operation"] = "encode";
++    meta["operation"] = operation;
+     meta["options"] = Json::object();
+     meta["expected_vae_sha256"] = sha256;
+     Json t = Json::object();
+     t["dtype"] = "F32";
+-    t["shape"] = Json::array({ 1, image.h, image.w, 3 });
++    t["shape"] = decode ? Json::array({ 1, 128, image.h, image.w })
++                        : Json::array({ 1, image.h, image.w, 3 });
+     t["data_offsets"] = Json::array({ (uint64_t)0, n });
+     Json th = Json::object();
+     th["input"] = t;
+@@ -220,9 +224,9 @@ int remote_vae_encode(const std::string& url, const std::string& sha256, const R
+     uint64_t a = 0, z = 0;
+     try {
+         const Json md = Json::parse(std::string_view(b.data() + 8, mn));
+-        if (!md.contains("operation") || md["operation"].get<std::string>() != "encode" ||
++        if (!md.contains("operation") || md["operation"].get<std::string>() != operation ||
+             !md.contains("vae_sha256") || md["vae_sha256"].get<std::string>() != sha256)
+-            return vfail(RAD_E_INVAL, "the reply is not an encode by the weights " + sha256);
++            return vfail(RAD_E_INVAL, "unexpected operation or VAE digest, expected " + operation + " by " + sha256);
+         const Json hdr = Json::parse(std::string_view(b.data() + 16 + mn, hn));
+         const Json& o = hdr.at("output");
+         dtype = o.at("dtype").get<std::string>();
+@@ -232,6 +236,21 @@ int remote_vae_encode(const std::string& url, const std::string& sha256, const R
+     } catch (const std::exception& e) {
+         return vfail(RAD_E_INVAL, std::string("the reply: ") + e.what());
+     }
++    if (decode) {
++        const uint64_t H = image.h * 16, W = image.w * 16, count = H * W * 3;
++        if (sh != std::vector<uint64_t>{1, H, W, 3} || dtype != "F32" ||
++            z < a || z - a != count * 4 || z > b.size() - base)
++            return vfail(RAD_E_INVAL, "expected F32 RGB at requested size");
++        std::vector<uint8_t> pixels(count);
++        for (size_t i = 0; i < count; ++i) {
++            float v;
++            std::memcpy(&v, b.data() + base + a + 4 * i, 4);
++            if (!std::isfinite(v)) return vfail(RAD_E_INVAL, "non-finite decoded pixel");
++            pixels[i] = (uint8_t)std::lround(std::clamp(v, 0.f, 1.f) * 255.f);
++        }
++        rgb->swap(pixels);
++        return RAD_OK;
++    }
+     /* [1, C, h, w] or [1, C, 1, h, w] */
+     if (sh.size() == 5 && sh[2] == 1) sh.erase(sh.begin() + 2);
+     const size_t el = dtype == "F32" ? 4 : dtype == "BF16" || dtype == "F16" ? 2 : 0;
+@@ -264,5 +283,30 @@ int remote_vae_encode(const std::string& url, const std::string& sha256, const R
+     return RAD_OK;
+ }
+ 
++int remote_vae_encode(const std::string& url, const std::string& sha256, const RemoteImage& image,
++                      RemoteLatent* out, std::string* why) {
++    return vae_request(url, sha256, image, out, nullptr, why);
++}
++
++int remote_vae_decode(const std::string& url, const std::string& sha256, int w, int h,
++                      std::vector<uint8_t>& data, std::string* why) {
++    if (w <= 0 || h <= 0 || w % 16 || h % 16 || data.size() != (size_t)w * h)
++        return fail(why, RAD_E_SHAPE, "invalid packed latent");
++    RemoteImage wire;
++    wire.w = w / 16;
++    wire.h = h / 16;
++    const size_t n = (size_t)wire.w * wire.h;
++    wire.rgb.resize(n * 128);
++    for (size_t i = 0; i < n; ++i)
++        for (int c = 0; c < 128; ++c) {
++            uint16_t bits;
++            std::memcpy(&bits, data.data() + 2 * (128 * i + c), 2);
++            float v = rad_bf16_to_f32(bits);
++            if (!std::isfinite(v)) return fail(why, RAD_E_INVAL, "non-finite latent");
++            wire.rgb[c * n + i] = v;
++        }
++    return vae_request(url, sha256, wire, nullptr, &data, why);
++}
++
+ }  /* namespace gen */
+ }  /* namespace rad */
+diff --git a/core/gen/remote.h b/core/gen/remote.h
+index d3820722b..f264d7836 100644
+--- a/core/gen/remote.h
++++ b/core/gen/remote.h
+@@ -61,5 +61,22 @@ int remote_condition(const std::string& url, const std::string& prompt, int64_t
+                      RemoteRows* out, std::string* why,
+                      const std::vector<RemoteImage>& images = {}, bool grounded = false);
+ 
++int remote_vae_decode(const std::string& url, const std::string& sha256, int w, int h,
++                      std::vector<uint8_t>& data, std::string* why);
++
++// FLUX.2 returns normalized 16px tokens. Ideogram groups four in channel-major order.
++inline bool pack_ideogram_reference(const RemoteLatent& lat, int w, int h,
++                                    std::vector<uint16_t>& out) {
++    if (w <= 0 || h <= 0 || w % 32 || h % 32 || lat.w != w / 16 || lat.h != h / 16 ||
++        lat.channels != 128 || lat.bf16.size() != (size_t)lat.w * lat.h * 128) return false;
++    for (int y = 0; y < lat.h; y += 2)
++        for (int x = 0; x < lat.w; x += 2)
++            for (int c = 0; c < 128; ++c)
++                for (int dy = 0; dy < 2; ++dy)
++                    for (int dx = 0; dx < 2; ++dx)
++                        out.push_back(lat.bf16[(((size_t)y + dy) * lat.w + x + dx) * 128 + c]);
++    return true;
++}
++
+ }  /* namespace gen */
+ }  /* namespace rad */
+diff --git a/core/server/iface.h b/core/server/iface.h
+index bb137e9d3..9d0fbebf9 100644
+--- a/core/server/iface.h
++++ b/core/server/iface.h
+@@ -695,6 +695,7 @@ struct ImageGenInfo {
+     /* --image-encoder-url: prompts are encoded there (core/gen/remote.h), not tokenised here. */
+     std::string encoder_url;
+     /* --image-vae-url / --image-vae-sha256: an edit's reference pictures are encoded there. */
++    bool external_decode = false;
+     std::string vae_url, vae_sha256;
+ 
+     /* The largest picture a request may ask for, in pixels: max_tokens latent tokens. */
+diff --git a/core/server/images.cpp b/core/server/images.cpp
+index 5e0c23279..8a4e1061f 100644
+--- a/core/server/images.cpp
++++ b/core/server/images.cpp
+@@ -756,7 +756,12 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
+                                         " picture");
+             return RAD_E_INVAL;
+         }
+-        g->ext_ref_lat.insert(g->ext_ref_lat.end(), lat.bf16.begin(), lat.bf16.end());
++        if (info.external_decode) {
++            if (!gen::pack_ideogram_reference(lat, pic.w, pic.h, g->ext_ref_lat)) {
++                *err = err_bad("image", "expected 128 channels at 1/16 resolution");
++                return RAD_E_SHAPE;
++            }
++        } else g->ext_ref_lat.insert(g->ext_ref_lat.end(), lat.bf16.begin(), lat.bf16.end());
+         return RAD_OK;
+     };
+     /* `strength`: image to image. The picture is the starting point, not a reference: no
+@@ -1049,6 +1054,9 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
+          * pictures' vision rows staying in the rows where the template puts them. */
+         const bool grounded = edit && info.refs_fit_output && !remote_pics.empty();
+         std::string text = prompt;
++        if (info.external_decode)
++            text = replace_all(edit && !init_only && !outfill.w ? info.tmpl_edit : info.tmpl_text,
++                               "{prompt}", prompt);
+         if (grounded) {
+             std::string imgs;
+             for (size_t i = 0; i < remote_pics.size(); ++i) {
+@@ -1064,6 +1072,10 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
+             *err = s == RAD_E_IO ? err_overloaded(why) : err_bad(field, why);
+             return s;
+         }
++        if (info.external_decode && (rows.width != 53248 || rows.rows > 1024)) {
++            *err = err_bad(field, "expected 13 Ideogram hidden states per token");
++            return RAD_E_SHAPE;
++        }
+         out->ext = std::move(rows.bf16);
+         out->tokens.assign((size_t)rows.rows, 0);
+         out->n_drop = 0;
+@@ -1159,10 +1171,15 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
+     const bool flatten = r.format == "jpeg" || r.background == "opaque";
+     const std::string fmt = r.format;
+     const int32_t comp = r.compression;
+-    auto encode = [fmt, comp, keep_px, src_px, flatten, outfill, frame, delivered_w, delivered_h,
++    auto encode = [decode_url = info.external_decode ? info.vae_url : std::string{},
++                   vae_hash = info.vae_sha256, fmt, comp, keep_px, src_px, flatten, outfill, frame, delivered_w, delivered_h,
+                    outfill_source = std::move(outfill_source)](gen::Image& im, std::string* b64,
+                                                         std::string* why) -> int {
+         std::vector<uint8_t>& px = im.px;
++        if (!decode_url.empty()) {
++            const int rc = gen::remote_vae_decode(decode_url, vae_hash, im.w, im.h, px, why);
++            if (rc < 0) return rc;
++        }
+         const size_t ch = (size_t)im.ch;
+         if (frame.w && (im.w != frame.w || im.h != frame.h || (ch != 3 && ch != 4) ||
+                         px.size() != size_t(im.w) * im.h * ch)) {
+diff --git a/tests/gen_test.cpp b/tests/gen_test.cpp
+index 012d38c4f..64de8114e 100644
+--- a/tests/gen_test.cpp
++++ b/tests/gen_test.cpp
+@@ -6,6 +6,7 @@
+ using namespace sched_fake;
+ 
+ #include "gen/driver.h"
++#include "gen/remote.h"
+ #include "gen/ideogram_reset.h"
+ #include "gen/gen.h"
+ #include "gen/upscale.h"
+@@ -1577,3 +1578,20 @@ TEST(an_upscale_keeps_the_alpha_and_refuses_what_it_cannot_run) {
+ }
+ 
+ RAD_TEST_MAIN()
++
++TEST(ideogram_external_reference_preserves_channel_and_picture_order) {
++    gen::RemoteLatent lat;
++    lat.w = 4; lat.h = 2; lat.channels = 128;
++    for (int i = 0; i < 1024; ++i) lat.bf16.push_back((uint16_t)i);
++    std::vector<uint16_t> out{999};
++    CHECK(!gen::pack_ideogram_reference(lat, 32, 64, out));
++    CHECK(gen::pack_ideogram_reference(lat, 64, 32, out));
++    CHECK_EQ(out.size(), 1025u);
++    CHECK_EQ(out[0], 999);
++    CHECK_EQ(out[1], 0);
++    CHECK_EQ(out[2], 128);
++    CHECK_EQ(out[3], 512);
++    CHECK_EQ(out[4], 640);
++    CHECK_EQ(out[5], 1);
++    CHECK_EQ(out[513], 256);
++}
+-- 
+2.53.0
+

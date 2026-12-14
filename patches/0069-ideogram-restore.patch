@@ -1,0 +1,37 @@
+From 2f6b3b9a34f2bd7238f3cac03c37ca12967443bc Mon Sep 17 00:00:00 2001
+From: radman <radman@localhost>
+Date: Fri, 11 Dec 2026 23:43:43 +0000
+Subject: [PATCH] engine: clear cached GPU allocations before restoring
+ Ideogram
+
+Radman: carry. A partial park for Qwen Image followed by a Turbo 8
+edit left the first 64 MiB of the weight pool reading the same data
+as a different restored chunk. The embeddings already contained
+non-finite values before denoising. A lane reset alone could not fix it.
+
+Trim unused allocation handles on the affected cards under the existing
+card pause before page-in. Active mappings, model instances and adapters
+stay loaded. This changes neither normal requests nor the fleet budget.
+The gateway and plugins do not control the device allocator or have
+access to the remap barrier.
+---
+ core/engine.cpp | 3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/core/engine.cpp b/core/engine.cpp
+index cae886a38..8857df73d 100644
+--- a/core/engine.cpp
++++ b/core/engine.cpp
+@@ -886,6 +886,9 @@ int Engine::page_back_in(int64_t* left) {
+     std::vector<PageSpan> refill;
+     {
+         TpCardPause pause(rank_devices());
++        if (!ranks_.empty() && ranks_[0]->program.gen_str.name == "ideogram-4.6-dev") {
++            for (int d : rank_devices()) dev_vmem_trim(d);
++        }
+         if (const int rc = dev_page_in_begin(owner_, left, &refill); rc < 0) return rc;
+     }
+     /* The refill's writes wait for the begin's clears of recycled chunks, which run beside its
+-- 
+2.53.0
+

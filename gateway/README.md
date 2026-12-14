@@ -80,6 +80,20 @@ Public (with a key, unless `keys-file` is empty):
 - `/upstream/{anything}/{path}`: `path` to the engine, unchanged.
 - `/health`: the gateway's own, always `OK`.
 
+When a client such as Cherry Studio sends Radman's image tool descriptions with
+`/v1/chat/completions`, the gateway adds an `attach_` reference beside each inline
+PNG, JPEG or WebP in user messages. The model can pass these references directly in
+the `image` argument of `edit_image` or `generate_image`, including an ordered list.
+Chat and MCP must go through the same gateway process. Treat references as private.
+The gateway caches the inline data in memory for ten minutes after the last chat
+submission containing it, evicting older entries above 256 images or 128 MiB.
+Restarting the gateway clears this cache.
+
+For a separate file transfer, `upload_image` creates an empty ticket. PUT the original
+file bytes to `upload_url` and use the response's `image` field. The ticket URL itself
+works after a successful PUT until the ticket expires. An empty ticket is rejected
+before job creation, so the caller can complete the PUT and retry the same request ID.
+
 Refused with 403 in every spelling (encoded, doubled slashes, dot segments, any case): `/admin/*`,
 `/diagnostics`, `/reset_prefix_cache`, `/sessions`, `/load_lora_adapter`, `/unload_lora_adapter`,
 with or without `/v1`. Through the gateway every caller would reach the engine as its operator.
@@ -179,6 +193,10 @@ The engine's cards, in its order, refreshed on each request while the engine is 
 engine has ever answered, the list is the `models:` names of gateway.yaml. On each card:
 
 - `name`, `description` and `capabilities {in, out}` (plus `architecture`) come from gateway.yaml.
+- `reasoning-efforts` on a model sets `reasoning_efforts` on its cards and
+  `supported_reasoning_efforts` on its LiteLLM entries. Both report the first level as
+  `default_reasoning_effort`. Omit the list for models without an advertised set.
+  Keep the engine's defaults and template in sync with these fields.
 - `state` is the engine's (cold, loading, resident, parked, ...).
 - `context_length` is the engine's `max_model_len`. The engine reports it only while the model is
   loaded, so the last value seen is kept in `model-meta-file`.

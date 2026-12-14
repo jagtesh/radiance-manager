@@ -37,3 +37,33 @@
 0061-lora-lora-alias-a-text-adapter-s-module-paths-read-i.patch
 0062-lora-a-generator-s-narrower-rank-pairs-down-to-a-six.patch
 0063-lora-full-LoKr-through-a-rotated-int8-GEMM-over-row-.patch
+
+# Ideogram 4.6 Diffusers LoRA and ComfyUI fused-QKV LoKr
+0064-ideogram46-bind-TurboTime-and-fused-QKV-LoKr-adapters.patch
+
+# Preserve legal Qwen Image canvases across successive edits
+0065-qwen-stable-auto-edit.patch
+
+# Ideogram edit aspect and one megapixel defaults
+0066-ideogram-auto-edit-grid.patch
+
+# Start Ideogram requests with clean work buffers and assigned lanes
+0067-ideogram-request-reset.patch
+
+# Independent reference and visible edit dimensions
+0068-edit-mirrored-bands.patch
+
+# Release spare GPU allocations before restoring Ideogram
+0069-ideogram-restore.patch
+
+# External Ideogram conditioning and VAE
+0070-ideogram-remote-aux.patch
+0071-demand-routing.patch
+0072-ideogram-packed-readback.patch
+0073-container-router.patch
+
+# Yield fleet-wide and reuse completed checkpoint writes
+0074-foreground-and-checkpoint-routing.patch
+
+0075-encoder-reply-limit.patch
+0076-lora-alias-config-test.patch

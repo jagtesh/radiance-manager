@@ -1,0 +1,55 @@
+From 5827255260cce3bda7ab2f08e10f37f21535d43d Mon Sep 17 00:00:00 2001
+From: radman <radman@localhost>
+Date: Mon, 14 Dec 2026 01:37:41 +0000
+Subject: [PATCH] ideogram46: copy packed latents within the 64-channel GPU
+ limit
+
+Radman: carry
+---
+ arch/ideogram46/ideogram46.cpp | 15 ++++++++++-----
+ 1 file changed, 10 insertions(+), 5 deletions(-)
+
+diff --git a/arch/ideogram46/ideogram46.cpp b/arch/ideogram46/ideogram46.cpp
+index 397e73dbf..15b728040 100644
+--- a/arch/ideogram46/ideogram46.cpp
++++ b/arch/ideogram46/ideogram46.cpp
+@@ -762,9 +762,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
+         m.b_img = decl_b(b, nm.f("ext_decode"), RAD_BF16, { m.max_img, m.C }, RAD_BUF_PERSIST);
+         static thread_local std::string ones, zeros;
+         ones = "1"; zeros = "0";
+-        for (int i = 1; i < m.C; ++i) { ones += " 1"; zeros += " 0"; }
++        for (int i = 1; i < 64; ++i) { ones += " 1"; zeros += " 0"; }
+         m.op_rgb = rw(b, RAD_OP(b, "chan_affine",
+-                        RAD_PARAMS(RAD_RANGE("M", 1, m.max_img), RAD_INT("n", m.C),
++                        RAD_PARAMS(RAD_RANGE("M", 1, 2 * m.max_img), RAD_INT("n", 64),
+                                    RAD_STR("mul", ones.c_str()), RAD_STR("add", zeros.c_str()),
+                                    RAD_STR("mode", "fma"), RAD_STR("dtype", "bf16")), RAD_NOWEIGHTS),
+                       { m.b_state, m.b_prev }, { m.b_img });
+@@ -817,7 +817,10 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
+                                             rad_meta_geti(meta, "text_config.pad_token_id", 151643));
+         RAD_ARCH_TRY(rad_declare_generator(b, &d));
+     }
+-    rad_note(b, "rank %d/%d: Ideogram 4.6 -- text encoder %d of %lld layers, DiT %zu blocks "
++    if (m.remote)
++        rad_note(b, "rank %d/%d: Ideogram 4.6 -- remote text encoder and VAE, DiT %zu blocks",
++                 m.gt.rank, m.gt.world, m.blocks.size());
++    else rad_note(b, "rank %d/%d: Ideogram 4.6 -- text encoder %d of %lld layers, DiT %zu blocks "
+                 "(%lld heads a rank, ff %lld), %s linears",
+              m.gt.rank, m.gt.world, kTaps[kNTaps - 1], (long long)m.gt.n_layer, m.blocks.size(),
+              (long long)gd.n_head, (long long)gd.n_ff,
+@@ -1002,8 +1005,10 @@ static void step_decode(RadCtx* c, const RadBatch* batch, const Model& m) {
+     const int64_t H = G->dec_height / 16, W = G->dec_width / 16, n = H * W, C = m.C;
+     const rad_buf src = G->dec_preview ? m.b_prev : m.b_state;
+     if (m.remote) {
+-        RAD_ISSUE_N(c, m.op_rgb, n, brow_slice(src, (int64_t)G->dec_lane * m.max_img, n, C),
+-                    brows(m.b_img, n));
++        // chan_affine has at most 64 coefficients. Each packed token spans two dense rows.
++        auto* lane = static_cast<uint16_t*>(rad_buf_ptr(c, src)) + G->dec_lane * m.max_img * C;
++        RAD_ISSUE_N(c, m.op_rgb, 2 * n, RAD_P_T2(lane, RAD_BF16, 2 * n, 64),
++                    RAD_P_T2(rad_buf_ptr(c, m.b_img), RAD_BF16, 2 * n, 64));
+         return;
+     }
+     RAD_ISSUE_N(c, m.op_dbn, n, brow_slice(src, (int64_t)G->dec_lane * m.max_img, n, C),
+-- 
+2.53.0
+

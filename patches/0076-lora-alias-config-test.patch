@@ -1,0 +1,35 @@
+From 4559bbff8e6c7ae2a41f2199f89977d39b59c18a Mon Sep 17 00:00:00 2001
+From: radman <radman@localhost>
+Date: Mon, 14 Dec 2026 13:24:05 +0000
+Subject: [PATCH] tests: supply a valid argument for --lora-alias in option
+ coverage
+
+Radman: carry
+---
+ tests/config_test.cpp | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/tests/config_test.cpp b/tests/config_test.cpp
+index 86fd8c630..c96dfe64c 100644
+--- a/tests/config_test.cpp
++++ b/tests/config_test.cpp
+@@ -707,7 +707,7 @@ std::vector<std::pair<std::string, std::string>> usage_options() {
+         /* The help starts after the padded column; a metavariable is upper case. */
+         const bool is_arg = !arg.empty() && line.find(name + " " + arg) == 2 &&
+                             std::all_of(arg.begin(), arg.end(), [](char ch) {
+-                                return (ch >= 'A' && ch <= 'Z') || ch == '_';
++                                return (ch >= 'A' && ch <= 'Z') || ch == '_' || ch == '=';
+                             });
+         out.emplace_back(name, is_arg ? arg : "");
+     }
+@@ -842,6 +842,7 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
+         { "--lora-fast", { "on" } },
+         { "--lora", { "a=/adapters/a" } },
+         { "--lora-dir", { "/" } },
++        { "--lora-alias", { "self_attn.q_proj.linear=attn.wq_du" } },
+         { "--max-loras", { "2", "--lora-target-modules", "q_proj" } },
+         { "--max-lora-rank", { "32", "--lora", "a=/adapters/a" } },
+         { "--lora-target-modules", { "q_proj,v_proj", "--max-loras", "1" } },
+-- 
+2.53.0
+

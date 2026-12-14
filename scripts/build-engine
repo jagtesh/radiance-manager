@@ -26,14 +26,31 @@ if [ ! -d "$SRC" ]; then
     mkdir -p "$ROOT/build"
     git -C "$ROOT/upstream" worktree add --detach "$SRC" "$BASE" >/dev/null
 fi
-# Back to the pinned commit, then the series, so a patch that was removed or edited is not left in.
-git -C "$SRC" am --abort 2>/dev/null || true
-git -C "$SRC" reset -q --hard "$BASE"
-if [ -s "$ROOT/patches/series" ]; then
-    grep -vE '^[[:space:]]*(#|$)' "$ROOT/patches/series" | while read -r p; do
-        git -C "$SRC" -c user.name=radman -c user.email=radman@localhost am -q --3way "$ROOT/patches/$p" \
-            || { echo "build-engine: patches/$p does not apply to $BASE" >&2; exit 1; }
-    done
+# --verify-prepared avoids restamping shared headers in an already patched tree.
+# Replay the complete series into an isolated index and require identical tracked files.
+if [ "${1:-}" = "--verify-prepared" ]; then
+    (
+        cd "$SRC"
+        test -z "$(git status --porcelain)" || { echo "build-engine: dirty source" >&2; exit 1; }
+        tmp=$(mktemp -d)
+        trap 'rm -f "$tmp/index"; rmdir "$tmp"' EXIT
+        export GIT_INDEX_FILE="$tmp/index"
+        git read-tree "$BASE"
+        grep -vE '^[[:space:]]*(#|$)' "$ROOT/patches/series" | while read -r p; do
+            git apply -q --cached --3way --whitespace=nowarn "$ROOT/patches/$p" || exit 1
+        done
+        git diff --cached --exit-code --stat HEAD
+    )
+else
+    # Back to the pinned commit, then the series, so a patch that was removed or edited is not left in.
+    git -C "$SRC" am --abort 2>/dev/null || true
+    git -C "$SRC" reset -q --hard "$BASE"
+    if [ -s "$ROOT/patches/series" ]; then
+        grep -vE '^[[:space:]]*(#|$)' "$ROOT/patches/series" | while read -r p; do
+            git -C "$SRC" -c user.name=radman -c user.email=radman@localhost am -q --3way "$ROOT/patches/$p" \
+                || { echo "build-engine: patches/$p does not apply to $BASE" >&2; exit 1; }
+        done
+    fi
 fi
 # RADMAN_NO_CCACHE=1 leaves an existing tree's compile commands as they are (adding the launcher
 # to a tree built without it recompiles everything once, the kernel files included).
@@ -56,7 +73,15 @@ for PL in "$ROOT"/plugins/*/; do
         -DCMAKE_HIP_COMPILER="$ROCM_PATH/lib/llvm/bin/clang++" >/dev/null
     "$ROOT/scripts/build-tree" "$ROOT/build/$N"
     for D in kernels architectures quantizers; do
-        [ -d "$ROOT/build/$N/radiance_home/$D" ] && cp -p "$ROOT/build/$N/radiance_home/$D"/*.so "$OUT/radiance_home/$D/"
+        # A live engine can still have the old library mapped. Never truncate it.
+        for lib in "$ROOT/build/$N/radiance_home/$D"/*.so; do
+            [ -f "$lib" ] || continue
+            dst="$OUT/radiance_home/$D/${lib##*/}"
+            if cmp -s "$lib" "$dst"; then continue; fi
+            tmp=$(mktemp "$dst.XXXXXXXX")
+            cp -p "$lib" "$tmp"
+            mv -f "$tmp" "$dst"
+        done
     done
     echo "build-engine: plugin $N"
 done

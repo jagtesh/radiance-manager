@@ -65,6 +65,11 @@ fn model_info(m: &Gateway) -> Resp {
         if mode == "chat" && model.supports_function_calling {
             info["supports_function_calling"] = json!(true);
         }
+        if mode == "chat" && !model.reasoning_efforts.is_empty() {
+            info["supports_reasoning"] = json!(true);
+            info["supported_reasoning_efforts"] = json!(model.reasoning_efforts);
+            info["default_reasoning_effort"] = card["default_reasoning_effort"].clone();
+        }
         if !output.is_empty() {
             info["supported_output_modalities"] = json!(output);
         }
