@@ -1,0 +1,1693 @@
+From 018f9f8aa71023b458e4b64817ce2283b94039fd Mon Sep 17 00:00:00 2001
+From: Jagtesh Chadha <27375+jagtesh@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 12:40:01 +0000
+Subject: [PATCH] lora: split FP8 base merge from runtime overlay adapters
+ (--lora-fp8-base)
+
+Radman: candidate
+
+Neither plugins/libradium (device compute kernels only) nor gateway/
+(stateless HTTP profile-to-adapter translator) has access to LoraConfig,
+program declaration (lora_declare), pass issuance (Ctx::issue), runtime
+LoRA slot tables (SlotTable / Engine::gen_lora_request), or device paging
+tracking in Engine::park(). Implementing split FP8-base baking + runtime
+overlay execution and guarding park() invalidation therefore belongs in
+core/.
+
+1. Add --lora-fp8-base LIST (LoraConfig::fp8_base / fp8_split()) paired
+   with --lora-fast fp8. When non-empty, declare_fp8 keeps Fp8MergePool
+   at a single shared slot (fp.S = 1) while retaining runtime LoraPool
+   arrays (S = --max-loras) across all promoted sites, and sizes FP8
+   buffers using fp.S rather than S.
+2. Extend lora::pack_modules() with optional fp8_site_mods so runtime
+   packing sends only overlay deltas to FP8-merged pools while feeding
+   cached base + overlay deltas to non-FP8 pools, preventing duplicate
+   application on FP8-merged weights.
+3. Factor prepare_full_lokr() and upload_full_lokr() out of
+   copy_full_lokr() so non-FP8 exact BF16 full-factor LoKr modules
+   are cached in host memory once per FP8-base build and reused across
+   overlay switches without re-opening large LoKr files.
+4. Update Ctx::issue() to read slot 0 of shared single-slot FP8 tables
+   and execute issue_lora() on the overlaid GEMM when lora_site >= 0,
+   and add SlotTable::evict_all_idle() for atomic FP8 base switches.
+5. In Engine::gen_lora_request(), partition adapters into fp8_base vs
+   runtime overlay, reuse the baked FP8 base when fp8_key matches,
+   optimize H2D A-matrix upload for compact active ranks, and invalidate
+   fp8_base state atomically on rebuild/unload.
+6. Add dev_page_any_out() and check Engine::park_fp8_weight_ranges()
+   in both Engine::park() paths so partial parks inside top-of-arena
+   transient scratch do not invalidate resident FP8/runtime LoRA slots.
+7. Add unit and device tests across config_test, gen_lora_test,
+   generator_lora_engine_test, and device_test.
+---
+ core/config.cpp                      |  45 +++
+ core/device/device.h                 |   3 +
+ core/device/paging.cpp               |  18 +
+ core/engine.cpp                      |  28 +-
+ core/engine.h                        |   8 +
+ core/engine_lora.cpp                 | 513 ++++++++++++++++++++++++++-
+ core/lora/config.h                   |   9 +
+ core/lora/declare.cpp                |  40 ++-
+ core/lora/lokr.cpp                   | 105 +++---
+ core/lora/lokr.h                     |  19 +
+ core/lora/lora.cpp                   |  90 +++--
+ core/lora/lora.h                     |   7 +-
+ core/lora/slots.cpp                  |  12 +
+ core/lora/slots.h                    |   4 +
+ core/runtime/issue.cpp               |  13 +-
+ tests/config_test.cpp                |  26 ++
+ tests/device_test.cpp                |  23 ++
+ tests/gen_lora_test.cpp              | 159 +++++++++
+ tests/generator_lora_engine_test.cpp |  35 ++
+ 19 files changed, 1042 insertions(+), 115 deletions(-)
+
+diff --git a/core/config.cpp b/core/config.cpp
+index 21551631a..1e340a59d 100644
+--- a/core/config.cpp
++++ b/core/config.cpp
+@@ -489,6 +489,37 @@ bool parse_lora_targets(const char*, const char* v, Config* c, ParseCtx*) {
+     return true;
+ }
+ 
++bool parse_lora_fp8_base(const char* f, const char* v, Config* c, ParseCtx*) {
++    std::vector<std::string> names;
++    std::set<std::string> seen;
++    std::string cur;
++    auto flush = [&]() {
++        size_t lo = 0, hi = cur.size();
++        while (lo < hi && (cur[lo] == ' ' || cur[lo] == '\t')) ++lo;
++        while (hi > lo && (cur[hi - 1] == ' ' || cur[hi - 1] == '\t')) --hi;
++        if (lo < hi) {
++            std::string item = cur.substr(lo, hi - lo);
++            if (seen.insert(item).second) names.push_back(std::move(item));
++        }
++        cur.clear();
++    };
++    for (const char* q = v;; ++q) {
++        const unsigned char ch = (unsigned char)*q;
++        if (ch == ',' || !ch) {
++            flush();
++            if (!ch) break;
++        } else if (ch == '/' || ch == '|' || ch == '*' || ch <= 0x1f || ch == 0x7f) {
++            RAD_ERR("%s takes adapter names; '%s' holds invalid character '%c'", f, v, *q);
++            return false;
++        } else {
++            cur += *q;
++        }
++    }
++    if (names.empty()) { RAD_ERR("%s names no adapter", f); return false; }
++    c->lora.fp8_base = std::move(names);
++    return true;
++}
++
+ bool parse_draft_min_accept(const char* f, const char* v, Config* c, ParseCtx*) {
+     double d = 0;
+     if (!parse_num(f, v, &d)) return false;
+@@ -988,6 +1019,12 @@ const std::vector<ConfigOpt>& config_opts() {
+                         default:                        return std::string("off");
+                     }
+                 }),
++        opt_custom("--lora-fp8-base", "LIST",
++                "comma-separated adapter names fused into a single shared FP8\n"
++                "                                    base slot under --lora-fast fp8; other adapters run as\n"
++                "                                    runtime LoRA overlays without re-merging MXFP4 weights",
++                parse_lora_fp8_base,
++                [](const Config& c) { return joined_vec(c.lora.fp8_base, "all (full merge)"); }),
+         opt_custom("--lora-alias", "FROM=TO",
+                 "a text adapter's module path spelled another way than the\n"
+                 "                                    checkpoint's: dotted components FROM read as TO\n"
+@@ -2135,6 +2172,14 @@ int config_parse(int argc, char** argv, Config* c) {
+                     rank_given ? "--max-lora-rank" : "--lora-target-modules");
+             return RAD_E_INVAL;
+         }
++        if (!L.fp8_base.empty() && !L.fp8_merge()) {
++            RAD_ERR("--lora-fp8-base requires --lora-fast fp8");
++            return RAD_E_INVAL;
++        }
++        if (!L.fp8_base.empty() && !L.enabled()) {
++            RAD_ERR("--lora-fp8-base sizes runtime LoRA slots, and there are none: give --lora or --max-loras");
++            return RAD_E_INVAL;
++        }
+         if (!L.dir.empty()) {
+             struct stat sb{};
+             if (stat(L.dir.c_str(), &sb) != 0 || !S_ISDIR(sb.st_mode)) {
+diff --git a/core/device/device.h b/core/device/device.h
+index 5d8d0aeab..9f25ebb7d 100644
+--- a/core/device/device.h
++++ b/core/device/device.h
+@@ -805,6 +805,9 @@ void    dev_page_source(const void* dst, int file, int64_t foff, int64_t wb, int
+  * not loaded verbatim from a container, not refilled by the owner, and not inside `discard`). */
+ int64_t dev_page_uncopied(int owner,
+                           const std::vector<std::pair<const void*, int64_t>>& discard = {});
++/* True iff any chunk owned by `owner` overlapping `ranges` is currently paged out (Chunk::out). */
++bool    dev_page_any_out(int owner,
++                         const std::vector<std::pair<const void*, int64_t>>& ranges);
+ /* A restore that serves at once: like dev_page_in, but a sealed chunk parked in host memory stays
+  * there, read in place over the link, until dev_page_promote moves it; *left is how much. */
+ int dev_page_in_live(int owner, int64_t* left, std::vector<PageSpan>* refill = nullptr,
+diff --git a/core/device/paging.cpp b/core/device/paging.cpp
+index 5bf9fa1b2..0c7c11e73 100644
+--- a/core/device/paging.cpp
++++ b/core/device/paging.cpp
+@@ -1573,6 +1573,24 @@ int64_t dev_page_uncopied(int owner,
+     return n;
+ }
+ 
++bool dev_page_any_out(int owner, const std::vector<std::pair<const void*, int64_t>>& ranges) {
++    if (ranges.empty()) return false;
++    bool hit = false;
++    std::lock_guard<std::mutex> lk(g_mu);
++    for_owned_chunks(owner, [&](char* base, Page& pg, size_t i) {
++        if (hit || !pg.ch[i].out) return;
++        const char* lo = base + pg.off(i);
++        const char* hi = lo + pg.len(i);
++        for (const auto& [r, len] : ranges) {
++            if (len <= 0) continue;
++            const char* rlo = static_cast<const char*>(r);
++            const char* rhi = rlo + len;
++            if (lo < rhi && hi > rlo) { hit = true; return; }
++        }
++    });
++    return hit;
++}
++
+ int64_t dev_page_drop_copies(int owner) {
+     int64_t n = 0;
+     std::vector<Gone> gone;
+diff --git a/core/engine.cpp b/core/engine.cpp
+index 3a97def39..1838ac720 100644
+--- a/core/engine.cpp
++++ b/core/engine.cpp
+@@ -434,6 +434,26 @@ int64_t Engine::park_uncopied_bytes() const {
+     return dev_page_uncopied(owner_, spare);
+ }
+ 
++void Engine::park_fp8_weight_ranges(std::vector<std::pair<const void*, int64_t>>* out) const {
++    if (!out) return;
++    for (const auto& r : ranks_) {
++        if (!r || !r->ctx.arena_base()) continue;
++        const Program& P = r->program;
++        if (P.fp8_merge_pools.empty()) continue;
++        const char* base = static_cast<const char*>(r->ctx.arena_base());
++        const int64_t fixed = P.arena_fixed_bytes;
++        for (const Fp8MergePool& fp : P.fp8_merge_pools) {
++            for (rad_buf bh : { fp.fp8_w, fp.fp8_s }) {
++                if (bh == 0 || bh >= P.buffers.size()) continue;
++                const BufferInfo& bi = P.buffers[bh];
++                if (bi.decl.domain != RAD_DOMAIN_DEVICE || bi.decl.kind != RAD_BUF_PERSIST) continue;
++                const int64_t len = std::min(bi.bytes, std::max<int64_t>(0, fixed - bi.arena_offset));
++                if (len > 0) out->push_back({ base + bi.arena_offset, len });
++            }
++        }
++    }
++}
++
+ int Engine::park(int64_t drain_ms, const PageOut& req, PageResult* got, std::string* why) {
+     using clk = std::chrono::steady_clock;
+     const auto secs = [](clk::time_point a, clk::time_point b) {
+@@ -454,6 +474,9 @@ int Engine::park(int64_t drain_ms, const PageOut& req, PageResult* got, std::str
+         EngineScope es(owner_, cfg_.served_model_name.c_str());
+         const int rc = page_out();
+         got->out_s = secs(t0, clk::now());
++        std::vector<std::pair<const void*, int64_t>> fp8_ranges;
++        park_fp8_weight_ranges(&fp8_ranges);
++        if (!fp8_ranges.empty() && dev_page_any_out(owner_, fp8_ranges)) lora_invalidate_all();
+         if (rc < 0) {
+             *why = std::string("paging out failed: ") + rad_dev_last_error();
+             return rc;
+@@ -563,7 +586,6 @@ int Engine::park(int64_t drain_ms, const PageOut& req, PageResult* got, std::str
+         }
+         if (unback_rc >= 0 && !spare.empty()) dev_page_discard(owner_, spare);
+     }
+-    if (unback_rc >= 0 && discarded_fp8) lora_invalidate_all();
+     if (unback_rc < 0) return refuse(unback_rc, unback_op);
+     xflex_restore_.clear();
+     (void)xflex_settle();
+@@ -583,6 +605,10 @@ int Engine::park(int64_t drain_ms, const PageOut& req, PageResult* got, std::str
+     got->quiet_s = secs(t0, t1);
+     got->slab_s = secs(t1, t2);
+     got->out_s = secs(t2, clk::now());
++    std::vector<std::pair<const void*, int64_t>> fp8_ranges;
++    park_fp8_weight_ranges(&fp8_ranges);
++    if (discarded_fp8 && !fp8_ranges.empty() && dev_page_any_out(owner_, fp8_ranges))
++        lora_invalidate_all();
+     if (rc < 0) {
+         /* Whatever left comes back, and the model serves as before. */
+         *why = std::string("paging out failed: ") + rad_dev_last_error();
+diff --git a/core/engine.h b/core/engine.h
+index e29fdebc0..ad4f70a41 100644
+--- a/core/engine.h
++++ b/core/engine.h
+@@ -39,6 +39,7 @@
+ #include "format/table_copy.h"
+ #include "format/table_share.h"
+ #include "lora/adapter.h"
++#include "lora/lokr.h"
+ #include "lora/slots.h"
+ #include "fleet/broker.h"
+ #include "place/expert_restore.h"
+@@ -585,6 +586,12 @@ private:
+     bool                        lora_gen_ = false;
+     std::unique_ptr<lora::KeyMap> lora_keys_;
+     std::vector<LoraSlotState>  lora_slot_state_;
++    std::string                 fp8_base_key_;
++    std::map<std::string, lora::Composite> fp8_base_non_fp8_comp_;
++    std::map<std::string, std::vector<float>> fp8_base_biases_;
++    std::vector<lora::PreparedFullLokr> fp8_base_lokr_;
++    bool                        fp8_base_has_lokr_ = false;
++    lora::ComposeReport         fp8_base_report_;
+     mutable std::mutex          lora_lib_mu_;
+     struct AdapterEntry {
+         std::string path;
+@@ -671,6 +678,7 @@ private:
+     void park_arena_discard_ranges(std::vector<std::pair<const void*, int64_t>>* out,
+                                    bool* discarded_fp8,
+                                    bool require_loan_free) const;
++    void park_fp8_weight_ranges(std::vector<std::pair<const void*, int64_t>>* out) const;
+     int configure_kv();
+     /* Resolves --checkpoint-slots auto for snapshots of `slot` bytes (`what` names their kind;
+      * `stored`, appended to the line, what --checkpoint-dtype narrowed). */
+diff --git a/core/engine_lora.cpp b/core/engine_lora.cpp
+index 70d5a7d71..a9c854439 100644
+--- a/core/engine_lora.cpp
++++ b/core/engine_lora.cpp
+@@ -98,6 +98,120 @@ std::string format_compose_note(const lora::ComposeReport& rep, int rank) {
+     return n;
+ }
+ 
++bool combo_key_has_adapter(const std::string& k, const std::string& name) {
++    size_t at = 0;
++    while (at <= k.size()) {
++        const size_t plus = std::min(k.find('|', at), k.size());
++        const std::string part = k.substr(at, plus - at);
++        if (part.substr(0, part.rfind('*')) == name) return true;
++        at = plus + 1;
++    }
++    return false;
++}
++
++bool module_in_set(const std::string& mod, const std::set<std::string>& set) {
++    if (set.count(mod)) return true;
++    if (mod.starts_with("model.") && !mod.starts_with("model.language_model.") &&
++        set.count("model.language_model." + mod.substr(6)))
++        return true;
++    if (mod.starts_with("model.language_model.") &&
++        set.count("model." + mod.substr(21)))
++        return true;
++    return false;
++}
++
++void mm_f32(const float* A, const float* B, float* C, int64_t M, int64_t K, int64_t N) {
++    std::fill(C, C + M * N, 0.0f);
++    for (int64_t i = 0; i < M; ++i)
++        for (int64_t k = 0; k < K; ++k) {
++            const float a = A[i * K + k];
++            if (a == 0.0f) continue;
++            for (int64_t j = 0; j < N; ++j) C[i * N + j] += a * B[k * N + j];
++        }
++}
++
++void mm_tn_f32(const float* A, const float* B, float* C, int64_t M, int64_t K, int64_t N) {
++    std::fill(C, C + M * N, 0.0f);
++    for (int64_t k = 0; k < K; ++k)
++        for (int64_t i = 0; i < M; ++i) {
++            const float a = A[k * M + i];
++            if (a == 0.0f) continue;
++            for (int64_t j = 0; j < N; ++j) C[i * N + j] += a * B[k * N + j];
++        }
++}
++
++int combine_composites(const lora::Composite& a, const lora::Composite& b, int max_rank,
++                       lora::Composite* out, double* kept, std::string* err) {
++    if (a.r == 0) { *out = b; *kept = 1.0; return RAD_OK; }
++    if (b.r == 0) { *out = a; *kept = 1.0; return RAD_OK; }
++    if (a.rows != b.rows || a.K != b.K) {
++        if (err) *err = fmt("composite shape mismatch ([%lld,%lld] vs [%lld,%lld])",
++                            (long long)a.rows, (long long)a.K, (long long)b.rows, (long long)b.K);
++        return RAD_E_SHAPE;
++    }
++    const int64_t rows = a.rows, K = a.K, r_sum = a.r + b.r;
++    out->rows = rows;
++    out->K = K;
++    out->rank_adapter.clear();
++    out->tA = StTensor{};
++    out->tB = StTensor{};
++    out->tPieces.clear();
++    if (r_sum <= max_rank) {
++        out->r = r_sum;
++        out->B.resize((size_t)(rows * r_sum));
++        out->A.resize((size_t)(r_sum * K));
++        for (int64_t row = 0; row < rows; ++row) {
++            float* dst = out->B.data() + row * r_sum;
++            std::memcpy(dst, a.B.data() + row * a.r, (size_t)a.r * sizeof(float));
++            std::memcpy(dst + a.r, b.B.data() + row * b.r, (size_t)b.r * sizeof(float));
++        }
++        std::memcpy(out->A.data(), a.A.data(), (size_t)(a.r * K) * sizeof(float));
++        std::memcpy(out->A.data() + a.r * K, b.A.data(), (size_t)(b.r * K) * sizeof(float));
++        *kept = 1.0;
++        return RAD_OK;
++    }
++    lora::Delta sum;
++    sum.N = rows;
++    sum.K = K;
++    sum.rank_bound = r_sum;
++    sum.energy = -1.0;
++    sum.low_rank = false;
++    sum.apply = [&a, &b, rows, K](const float* X, int64_t l, float* Y) {
++        std::vector<float> ta((size_t)(a.r * l)), tb((size_t)(b.r * l)), yb((size_t)(rows * l));
++        mm_f32(a.A.data(), X, ta.data(), a.r, K, l);
++        mm_f32(a.B.data(), ta.data(), Y, rows, a.r, l);
++        mm_f32(b.A.data(), X, tb.data(), b.r, K, l);
++        mm_f32(b.B.data(), tb.data(), yb.data(), rows, b.r, l);
++        for (size_t i = 0; i < (size_t)(rows * l); ++i) Y[i] += yb[i];
++    };
++    sum.apply_t = [&a, &b, rows, K](const float* Y, int64_t l, float* X) {
++        std::vector<float> ta((size_t)(a.r * l)), tb((size_t)(b.r * l)), xb((size_t)(K * l));
++        mm_tn_f32(a.B.data(), Y, ta.data(), a.r, rows, l);
++        mm_tn_f32(a.A.data(), ta.data(), X, K, a.r, l);
++        mm_tn_f32(b.B.data(), Y, tb.data(), b.r, rows, l);
++        mm_tn_f32(b.A.data(), tb.data(), xb.data(), K, b.r, l);
++        for (size_t i = 0; i < (size_t)(K * l); ++i) X[i] += xb[i];
++    };
++    lora::truncate(sum, max_rank, &out->B, &out->A, kept);
++    out->r = K > 0 ? (int64_t)(out->A.size() / (size_t)K) : 0;
++    return RAD_OK;
++}
++
++void merge_compose_reports(const lora::ComposeReport& base, const lora::ComposeReport& overlay,
++                           lora::ComposeReport* out) {
++    *out = base;
++    out->modules += overlay.modules;
++    out->exact += overlay.exact;
++    out->scale_separable = false;
++    if (overlay.worst_kept < out->worst_kept) {
++        out->worst_kept = overlay.worst_kept;
++        out->worst_module = overlay.worst_module;
++    }
++    if (out->over_rank.empty()) out->over_rank = overlay.over_rank;
++    out->unplaced.insert(out->unplaced.end(), overlay.unplaced.begin(), overlay.unplaced.end());
++    out->skipped.insert(out->skipped.end(), overlay.skipped.begin(), overlay.skipped.end());
++}
++
+ }  /* namespace */
+ 
+ int Engine::lora_targets() {
+@@ -351,7 +465,9 @@ int Engine::lora_copy(int slot, const std::vector<std::vector<lora::PackedSite>>
+                                ps.scale.size(), (long long)(ab / 2), (long long)(bb / 2), (long long)(sb / 4));
+                     return RAD_E_STATE;
+                 }
+-                if (rad_memcpy_async(da, ps.a.data(), ab, st) < 0 ||
++                const int64_t ab_used = (ps.r_used > 0 && ps.r_used < lp.R) ? 2 * ps.r_used * lp.K : ab;
++                if (rad_memcpy_async(da, ps.a.data(), ab_used, st) < 0 ||
++                    (ab_used < ab && rad_memset_async(da + ab_used, 0, ab - ab_used, st) < 0) ||
+                     rad_memcpy_async(db, ps.b.data(), bb, st) < 0 ||
+                     rad_memcpy_async(ds, ps.scale.data(), sb, st) < 0)
+                     return RAD_E_DEVICE;
+@@ -435,22 +551,22 @@ int Engine::lora_unload(const std::string& name, std::string* err, int* in_fligh
+     *in_flight = 0;
+     std::set<std::string> unloaded_keys;
+     for (const std::string& k : lora_table_.names()) {
+-        if (k == "__base__") continue;
+-        bool uses = false;
+-        size_t at = 0;
+-        while (at <= k.size()) {
+-            const size_t plus = std::min(k.find('|', at), k.size());
+-            const std::string part = k.substr(at, plus - at);
+-            if (part.substr(0, part.rfind('*')) == name) uses = true;
+-            at = plus + 1;
+-        }
+-        if (!uses) continue;
++        if (k == "__base__" || !combo_key_has_adapter(k, name)) continue;
+         int n = 0;
+         std::string e;
+         lora_table_.unload(k, &n, &e);
+         unloaded_keys.insert(k);
+         *in_flight += n;
+     }
++    if (*in_flight == 0 && !fp8_base_key_.empty() && fp8_base_key_ != "__base__" &&
++        combo_key_has_adapter(fp8_base_key_, name)) {
++        fp8_base_key_.clear();
++        fp8_base_non_fp8_comp_.clear();
++        fp8_base_biases_.clear();
++        fp8_base_lokr_.clear();
++        fp8_base_has_lokr_ = false;
++        fp8_base_report_ = {};
++    }
+     /* Also check LoraSlotState::base_adapters so a slot holding `name` at weight 0.0 from a
+      * superset in-place r_scale update is properly drained and cleared. */
+     for (LoraSlotState& st : lora_slot_state_) {
+@@ -568,6 +684,14 @@ int Engine::gen_lora_start() {
+             RAD_ERR("lora-fast fp8: initial base merge into slot 0 failed: %s", err.c_str());
+             return RAD_E_DEVICE;
+         }
++        if (cfg_.lora.fp8_split()) {
++            fp8_base_key_ = "__base__";
++            fp8_base_non_fp8_comp_.clear();
++            fp8_base_biases_.clear();
++            fp8_base_lokr_.assign(ranks_.size(), {});
++            fp8_base_has_lokr_ = false;
++            fp8_base_report_ = {};
++        }
+         lora_table_.publish(0, "__base__", "");
+     }
+     for (const auto& [name, path] : cfg_.lora.adapters) {
+@@ -718,6 +842,7 @@ int Engine::gen_lora_request(const std::vector<LoraUse>& uses_in, int32_t* slot,
+         if (w != 0.0) uses.push_back({ n, w });
+     }
+     const bool has_fp8_merge = !ranks_.empty() && !ranks_[0]->program.fp8_merge_pools.empty();
++    const bool fp8_split = has_fp8_merge && cfg_.lora.fp8_split();
+     if (uses.empty()) {
+         if (validate_only) {
+             *err = "expected a nonzero adapter combination";
+@@ -730,6 +855,20 @@ int Engine::gen_lora_request(const std::vector<LoraUse>& uses_in, int32_t* slot,
+         if (all_held) { *err = "all adapter slots are in use"; return RAD_E_FULL; }
+         std::lock_guard<std::mutex> lk(lora_mu_);
+         if (lora_table_.acquire("__base__", slot, &base_uid, hold) == RAD_OK) return RAD_OK;
++        const bool need_fp8_merge = !fp8_split || fp8_base_key_ != "__base__";
++        if (fp8_split && need_fp8_merge) {
++            if (lora_table_.evict_all_idle() != RAD_OK) {
++                *err = "the shared FP8 base is held by a running request; retry when it finishes";
++                return RAD_E_FULL;
++            }
++            for (LoraSlotState& st : lora_slot_state_) st = LoraSlotState{};
++            fp8_base_key_.clear();
++            fp8_base_non_fp8_comp_.clear();
++            fp8_base_biases_.clear();
++            fp8_base_lokr_.clear();
++            fp8_base_has_lokr_ = false;
++            fp8_base_report_ = {};
++        }
+         const auto give_up = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+         int sl = -1;
+         for (;;) {
+@@ -783,9 +922,18 @@ int Engine::gen_lora_request(const std::vector<LoraUse>& uses_in, int32_t* slot,
+         }
+         if (sl >= 0 && (size_t)sl < lora_slot_state_.size())
+             lora_slot_state_[(size_t)sl] = LoraSlotState{};
+-        if (const int rc = fp8_merge_slot(sl, {}, {}, err); rc < 0) {
+-            unload_base();
+-            return rc;
++        if (need_fp8_merge) {
++            const int fp8_sl = fp8_split ? 0 : sl;
++            if (const int rc = fp8_merge_slot(fp8_sl, {}, {}, err); rc < 0) {
++                unload_base();
++                return rc;
++            }
++            if (fp8_split) {
++                fp8_base_key_ = "__base__";
++                fp8_base_lokr_.assign(ranks_.size(), {});
++                fp8_base_has_lokr_ = false;
++                fp8_base_report_ = {};
++            }
+         }
+         lora_table_.publish(sl, "__base__", "");
+         if (lora_table_.acquire("__base__", slot, &base_uid, hold) != RAD_OK) {
+@@ -826,6 +974,337 @@ int Engine::gen_lora_request(const std::vector<LoraUse>& uses_in, int32_t* slot,
+     const int rank = cfg_.lora.rank(true);
+     const auto give_up = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+ 
++    /* ---- Split FP8-base + runtime overlay path (--lora-fp8-base) ---- */
++    if (!validate_only && fp8_split) {
++        std::vector<size_t> fp8_idx, overlay_idx;
++        for (size_t i = 0; i < uses.size(); ++i) {
++            if (cfg_.lora.is_fp8_base(uses[i].name)) fp8_idx.push_back(i);
++            else overlay_idx.push_back(i);
++        }
++        auto t_open0 = std::chrono::steady_clock::now();
++        std::vector<size_t> keep_overlay;
++        for (size_t idx : overlay_idx) {
++            auto& source = sources[idx];
++            if (!source.file) {
++                const FileRevision* expected = source.revision ? &*source.revision : nullptr;
++                RAD_TRY(snapshot_gen_adapter(source.path, &source.file, err, expected));
++            }
++            bool has_lokr = false;
++            for (const lora::FileModule& m : source.file->modules())
++                if (lora::is_full_lokr(m)) { has_lokr = true; break; }
++            if (has_lokr) fp8_idx.push_back(idx);
++            else keep_overlay.push_back(idx);
++        }
++        overlay_idx = std::move(keep_overlay);
++        std::sort(fp8_idx.begin(), fp8_idx.end());
++        double open_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_open0).count();
++
++        std::vector<LoraUse> fp8_uses;
++        std::vector<std::string> fp8_versions;
++        fp8_uses.reserve(fp8_idx.size());
++        fp8_versions.reserve(fp8_idx.size());
++        for (size_t idx : fp8_idx) {
++            fp8_uses.push_back(uses[idx]);
++            fp8_versions.push_back(std::to_string(sources[idx].version));
++        }
++        const std::string fp8_key = fp8_uses.empty() ? std::string("__base__") : combo_key(fp8_uses, fp8_versions);
++        const bool fp8_hit = (fp8_key == fp8_base_key_);
++
++        if (!fp8_hit) {
++            if (lora_table_.evict_all_idle() != RAD_OK) {
++                *err = "the shared FP8 base is held by a running request; retry when one finishes";
++                return RAD_E_FULL;
++            }
++            for (LoraSlotState& st : lora_slot_state_) st = LoraSlotState{};
++        }
++        int sl = -1;
++        for (;;) {
++            bool cooling = false;
++            const int s = lora_table_.reserve(key, &sl, &cooling, err);
++            if (s >= 0) break;
++            if (s == RAD_E_FULL && !cooling) {
++                std::string ev;
++                if (lora_table_.evict_idle(&ev) == RAD_OK) {
++                    for (LoraSlotState& st : lora_slot_state_)
++                        if (st.valid && st.combo_key == ev) st = LoraSlotState{};
++                    continue;
++                }
++                *err = fmt("all %d adapter slots are held by running requests with other adapters "
++                           "(--max-loras); retry when one finishes", cfg_.lora.slots());
++                return RAD_E_FULL;
++            }
++            if (s != RAD_E_FULL || stopping_.load(std::memory_order_acquire) ||
++                std::chrono::steady_clock::now() >= give_up)
++                return s;
++            std::this_thread::sleep_for(std::chrono::milliseconds(2));
++        }
++
++        std::set<std::string> non_fp8_mods, fp8_mods, row_mixers;
++        for (const auto& r : ranks_) {
++            for (const lora::Site& s : r->lora_sites)
++                for (const lora::SiteSource& src : s.sources) {
++                    if (!src.targeted) continue;
++                    const size_t at = src.module.find('@');
++                    const std::string base = at == std::string::npos ? src.module : src.module.substr(0, at);
++                    if (s.fp8_merged) fp8_mods.insert(base);
++                    else non_fp8_mods.insert(base);
++                }
++            for (const auto& [w, repl] : r->program.lora_replacements)
++                if (repl.row_mixer) row_mixers.insert(repl.module);
++        }
++
++        double comp_ms = 0.0, ms_fp8 = 0.0;
++        if (!fp8_hit) {
++            fp8_base_key_.clear();
++            fp8_base_non_fp8_comp_.clear();
++            fp8_base_biases_.clear();
++            fp8_base_lokr_.clear();
++            fp8_base_has_lokr_ = false;
++            fp8_base_report_ = {};
++
++            const auto tf_open0 = std::chrono::steady_clock::now();
++            std::vector<lora::Strength> fp8_ss;
++            fp8_ss.reserve(fp8_idx.size());
++            for (size_t idx : fp8_idx) {
++                auto& source = sources[idx];
++                if (!source.file) {
++                    const FileRevision* expected = source.revision ? &*source.revision : nullptr;
++                    RAD_TRY(snapshot_gen_adapter(source.path, &source.file, err, expected));
++                }
++                fp8_ss.push_back({ uses[idx].name, source.file, uses[idx].weight });
++            }
++            open_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tf_open0).count();
++
++            std::set<std::string> fp8_lokr_keys;
++            for (const lora::Strength& a : fp8_ss) {
++                if (!a.file) continue;
++                std::error_code ec;
++                const auto cp = std::filesystem::weakly_canonical(a.file->path(), ec);
++                const std::string cpath = ec ? a.file->path() : cp.string();
++                for (const lora::FileModule& m : a.file->modules()) {
++                    if (!lora::is_full_lokr(m)) continue;
++                    std::string why;
++                    const auto ts = lora_keys_->resolve(m.key, &why);
++                    if (ts.empty()) continue;
++                    bool all_fp8 = true;
++                    for (const lora::Target& t : ts)
++                        if (!fp8_mods.count(t.module) || non_fp8_mods.count(t.module)) { all_fp8 = false; break; }
++                    if (all_fp8) fp8_lokr_keys.insert(cpath + '\n' + m.key);
++                }
++            }
++            const std::set<std::string>* skip_lokr = fp8_lokr_keys.empty() ? nullptr : &fp8_lokr_keys;
++            for (const auto& r : ranks_) RAD_TRY(lora::validate_full_lokr(r->program, fp8_ss, err, skip_lokr));
++            bool any_lokr = false;
++            for (const lora::Strength& a : fp8_ss)
++                for (const lora::FileModule& m : a.file->modules())
++                    if (lora::is_full_lokr(m)) { any_lokr = true; break; }
++
++            const auto tf_comp0 = std::chrono::steady_clock::now();
++            std::vector<lora::PreparedFullLokr> new_lokr(ranks_.size());
++            for (size_t ri = 0; ri < ranks_.size(); ++ri)
++                RAD_TRY(lora::prepare_full_lokr(ranks_[ri]->program, fp8_ss, &new_lokr[ri], err, skip_lokr));
++            std::map<std::string, std::vector<float>> new_biases;
++            std::vector<std::string> fp8_bias_skipped;
++            RAD_TRY(lora::compose_biases(*lora_keys_, fp8_ss, gen_bias_modules_, &fp8_bias_skipped, &new_biases, err));
++            std::map<std::string, lora::Composite> fp8_comp;
++            lora::ComposeReport fp8_rep;
++            if (!fp8_ss.empty())
++                RAD_TRY(lora::compose(*lora_keys_, fp8_ss, rank, &fp8_comp, &fp8_rep, err,
++                                      /*separate_full_lokr=*/true));
++            fp8_rep.skipped.insert(fp8_rep.skipped.end(), fp8_bias_skipped.begin(), fp8_bias_skipped.end());
++            comp_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tf_comp0).count();
++
++            const auto tf_merge0 = std::chrono::steady_clock::now();
++            RAD_TRY(fp8_merge_slot(0, fp8_comp, fp8_ss, err));
++            ms_fp8 = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tf_merge0).count();
++
++            fp8_ss.clear();
++            fp8_ss.shrink_to_fit();
++            for (size_t idx : fp8_idx) sources[idx].file.reset();
++
++            for (auto& [mod, c] : fp8_comp)
++                if (module_in_set(mod, non_fp8_mods) || module_in_set(mod, row_mixers))
++                    fp8_base_non_fp8_comp_.emplace(mod, std::move(c));
++            fp8_base_biases_ = std::move(new_biases);
++            fp8_base_lokr_ = std::move(new_lokr);
++            fp8_base_has_lokr_ = any_lokr;
++            fp8_base_report_ = std::move(fp8_rep);
++            fp8_base_key_ = fp8_key;
++        }
++
++        const auto tov_comp0 = std::chrono::steady_clock::now();
++        std::vector<lora::Strength> overlay_ss;
++        overlay_ss.reserve(overlay_idx.size());
++        for (size_t idx : overlay_idx)
++            overlay_ss.push_back({ uses[idx].name, sources[idx].file, uses[idx].weight });
++        std::map<std::string, std::vector<float>> overlay_biases;
++        std::map<std::string, lora::Composite> overlay_comp;
++        lora::ComposeReport overlay_rep;
++        if (!overlay_ss.empty()) {
++            std::vector<std::string> ov_bias_skipped;
++            RAD_TRY(lora::compose_biases(*lora_keys_, overlay_ss, gen_bias_modules_, &ov_bias_skipped,
++                                         &overlay_biases, err));
++            RAD_TRY(lora::compose(*lora_keys_, overlay_ss, rank, &overlay_comp, &overlay_rep, err,
++                                  /*separate_full_lokr=*/true));
++            overlay_rep.skipped.insert(overlay_rep.skipped.end(), ov_bias_skipped.begin(), ov_bias_skipped.end());
++            overlay_ss.clear();
++            overlay_ss.shrink_to_fit();
++            for (size_t idx : overlay_idx) sources[idx].file.reset();
++        }
++        if (fp8_base_report_.modules == 0 && overlay_rep.modules == 0 &&
++            fp8_base_biases_.empty() && overlay_biases.empty() && !fp8_base_has_lokr_) {
++            *err = "none of the adapters' modules is a module of this model" +
++                   (!overlay_rep.unplaced.empty() ? " (" + overlay_rep.unplaced[0] + ")"
++                    : !fp8_base_report_.unplaced.empty() ? " (" + fp8_base_report_.unplaced[0] + ")"
++                                                         : std::string());
++            return RAD_E_NOTFOUND;
++        }
++
++        lora::ComposeReport rep;
++        if (fp8_key == "__base__") rep = overlay_rep;
++        else if (overlay_idx.empty()) rep = fp8_base_report_;
++        else merge_compose_reports(fp8_base_report_, overlay_rep, &rep);
++
++        std::map<std::string, lora::Composite> non_fp8_comp = fp8_base_non_fp8_comp_;
++        for (const auto& [mod, oc] : overlay_comp) {
++            if (!module_in_set(mod, non_fp8_mods) && !module_in_set(mod, row_mixers)) continue;
++            if (auto it = non_fp8_comp.find(mod); it != non_fp8_comp.end()) {
++                lora::Composite merged;
++                double kept = 1.0;
++                RAD_TRY(combine_composites(it->second, oc, rank, &merged, &kept, err));
++                if (kept < 0.9999) {
++                    if (rep.exact > 0) --rep.exact;
++                    if (kept < rep.worst_kept) { rep.worst_kept = kept; rep.worst_module = mod; }
++                }
++                it->second = std::move(merged);
++            } else {
++                non_fp8_comp.emplace(mod, oc);
++            }
++        }
++        std::map<std::string, std::vector<float>> biases = fp8_base_biases_;
++        for (const auto& [mod, delta] : overlay_biases) {
++            auto [it, ins] = biases.emplace(mod, delta);
++            if (!ins) {
++                const size_t n = std::min(it->second.size(), delta.size());
++                for (size_t i = 0; i < n; ++i) it->second[i] += delta[i];
++                if (delta.size() > it->second.size())
++                    it->second.insert(it->second.end(), delta.begin() + (ptrdiff_t)n, delta.end());
++            }
++        }
++        const auto t_pack0 = std::chrono::steady_clock::now();
++        comp_ms += std::chrono::duration<double, std::milli>(t_pack0 - tov_comp0).count();
++
++        std::map<std::string, lora::AdModule> non_fp8_mods_map = lora::as_modules(non_fp8_comp, *lora_keys_);
++        std::map<std::string, lora::AdModule> overlay_mods_map = lora::as_modules(overlay_comp, *lora_keys_);
++        std::vector<std::vector<lora::PackedSite>> packed(ranks_.size());
++        std::vector<lora::AdapterInfo> placement(ranks_.size());
++        for (size_t ri = 0; ri < ranks_.size(); ++ri) {
++            const int s = lora::pack_modules(ranks_[ri]->lora_sites, rank, non_fp8_mods_map, &placement[ri],
++                                             &packed[ri], err, /*compact=*/true, &overlay_mods_map);
++            if (s < 0) {
++                if (ranks_.size() > 1) *err = fmt("rank %zu: ", ri) + *err;
++                return s;
++            }
++            packed[ri].resize(ranks_[ri]->program.lora_pools.size());
++        }
++        non_fp8_mods_map.clear();
++        overlay_mods_map.clear();
++        overlay_comp.clear();
++        LoraReplacements replacements;
++        RAD_TRY(gen_lora_prepare_replacements(non_fp8_comp, biases, &replacements, err));
++        non_fp8_comp.clear();
++
++        auto unload_slot = [&] {
++            const size_t S = (size_t)cfg_.lora.slots();
++            for (auto& rp : ranks_) {
++                Program& P = rp->program;
++                for (LokrPool& lp : P.lokr_pools)
++                    if ((size_t)sl < lp.active.size()) lp.active[(size_t)sl] = 0;
++                for (size_t p = 0; p * S + (size_t)sl < P.lora_rused.size(); ++p)
++                    P.lora_rused[p * S + (size_t)sl] = 0;
++            }
++            if (sl >= 0 && (size_t)sl < lora_slot_state_.size())
++                lora_slot_state_[(size_t)sl] = LoraSlotState{};
++        };
++
++        const auto t_upload0 = std::chrono::steady_clock::now();
++        if (const int rc = lora_copy(sl, packed, err, &replacements); rc < 0) {
++            unload_slot();
++            return rc;
++        }
++        const auto t_upload1 = std::chrono::steady_clock::now();
++
++        for (size_t ri = 0; ri < ranks_.size(); ++ri) {
++            Program& P = ranks_[ri]->program;
++            const size_t S = (size_t)cfg_.lora.slots();
++            for (size_t p = 0; p < P.lora_pools.size() && p < packed[ri].size(); ++p)
++                if (p * S + (size_t)sl < P.lora_rused.size())
++                    P.lora_rused[p * S + (size_t)sl] = packed[ri][p].empty ? 0 : (int32_t)packed[ri][p].r_used;
++        }
++        const auto t_lokr = std::chrono::steady_clock::now();
++        for (size_t ri = 0; ri < ranks_.size(); ++ri) {
++            auto& rp = ranks_[ri];
++            if (ri >= fp8_base_lokr_.size() || fp8_base_lokr_[ri].entries.empty()) {
++                for (LokrPool& lp : rp->program.lokr_pools)
++                    if ((size_t)sl < lp.active.size()) lp.active[(size_t)sl] = 0;
++                continue;
++            }
++            int rc = RAD_OK;
++            {
++                TpStepLock step_lock({ rp->device }, true);
++                if (rad_dev_set(rp->device) < 0) {
++                    rc = RAD_E_DEVICE;
++                } else {
++                    RadStream st{};
++                    if (rad_stream_create(&st, 0) < 0) {
++                        *err = "no copy stream for the full LoKr factors";
++                        rc = RAD_E_DEVICE;
++                    } else {
++                        rc = lora::upload_full_lokr(rp->program, sl, fp8_base_lokr_[ri], st, err);
++                        rad_stream_destroy(st);
++                    }
++                }
++            }
++            if (rc < 0) { unload_slot(); return rc; }
++        }
++        if (sl >= 0 && (size_t)sl < lora_slot_state_.size())
++            lora_slot_state_[(size_t)sl] = LoraSlotState{};
++        int64_t lokr_sites = 0, lokr_mx = 0;
++        for (const LokrPool& lp : ranks_[0]->program.lokr_pools) {
++            lokr_sites += lp.active[(size_t)sl] != 0;
++            lokr_mx += lp.active[(size_t)sl] != 0 && (lp.mx || lp.i8);
++        }
++        const double ms_lokr =
++            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_lokr).count();
++        lora_table_.publish(sl, key, "");
++        const auto t_done = std::chrono::steady_clock::now();
++        const double ms        = std::chrono::duration<double, std::milli>(t_done - t0).count();
++        const double pack_ms   = std::chrono::duration<double, std::milli>(t_upload0 - t_pack0).count();
++        const double upload_ms = std::chrono::duration<double, std::milli>(t_upload1 - t_upload0).count();
++        const std::string n = format_compose_note(rep, rank);
++        const std::string fp8_tag = fp8_hit ? std::string("fp8_base reused (0 ms)")
++                                            : fmt("fp8_base rebuilt (%.0f ms)", ms_fp8);
++        RAD_INFO("lora: slot %d <- %s: %lld modules (%lld exact) in %.0f ms "
++                 "(open %.0f / compose %.0f / pack %.0f / upload %.0f ms, %s)%s%s",
++                 sl, key.c_str(), (long long)rep.modules, (long long)rep.exact, ms,
++                 open_ms, comp_ms, pack_ms, upload_ms, fp8_tag.c_str(),
++                 n.empty() ? "" : "; ", n.c_str());
++        if (lokr_sites > 0)
++            RAD_INFO("lokr: slot %d: %s, factored: %lld exact, %lld through "
++                     "krea2_lokr_mx (%.0f ms of the above)", sl,
++                     fp8_hit ? "cached full-factor modules" : "full-factor modules",
++                     (long long)(lokr_sites - lokr_mx), (long long)lokr_mx, ms_lokr);
++        if (!fp8_hit)
++            RAD_INFO("lora-fast fp8: slot 0 <- %s: fused %zu MXFP4 weights in %.0f ms",
++                     fp8_key.c_str(), ranks_[0]->program.fp8_merge_pools.size(), ms_fp8);
++        if (note) *note = n;
++        if (lora_table_.acquire(key, slot, &uid, hold) != RAD_OK) {
++            *err = "the combination's slot was taken back before the request could hold it; retry";
++            return RAD_E_STATE;
++        }
++        return RAD_OK;
++    }
++
+     /* ---- Fast path: in-place r_scale update on an idle VRAM slot holding an exact match or
+      * superset of the requested adapters (preferring exact matches over supersets). Both A and B
+      * remain verbatim in VRAM; only ~350 KiB of per-rank f32 r_scale is uploaded. Disabled under
+@@ -1194,6 +1673,12 @@ void Engine::lora_invalidate_all() {
+     std::lock_guard<std::mutex> lk(lora_mu_);
+     lora_table_.reset(cfg_.lora.slots(), &lora_epoch_);
+     lora_slot_state_.assign((size_t)cfg_.lora.slots(), LoraSlotState{});
++    fp8_base_key_.clear();
++    fp8_base_non_fp8_comp_.clear();
++    fp8_base_biases_.clear();
++    fp8_base_lokr_.clear();
++    fp8_base_has_lokr_ = false;
++    fp8_base_report_ = {};
+     for (auto& rp : ranks_) {
+         Program& P = rp->program;
+         for (LokrPool& lp : P.lokr_pools) std::fill(lp.active.begin(), lp.active.end(), (uint8_t)0);
+diff --git a/core/lora/config.h b/core/lora/config.h
+index 19c7faa8c..560dbdddb 100644
+--- a/core/lora/config.h
++++ b/core/lora/config.h
+@@ -35,8 +35,17 @@ struct LoraConfig {
+      *        replacing the base MXFP4 VRAM copy and running denoise on gemm_nt_q fp8a8 */
+     enum class LoraFast : int { Off = 0, On = 1, Fp8 = 2 };
+     LoraFast fast = LoraFast::Off;
++    /* --lora-fp8-base: adapter names fused into the single shared FP8 weight table; all other
++     * adapters run as runtime overlays (LoraPool) without re-merging MXFP4 base weights. */
++    std::vector<std::string> fp8_base;
+     bool fast_lokr() const { return fast != LoraFast::Off; }
+     bool fp8_merge() const { return fast == LoraFast::Fp8; }
++    bool fp8_split() const { return fp8_merge() && !fp8_base.empty(); }
++    bool is_fp8_base(const std::string& name) const {
++        for (const std::string& b : fp8_base)
++            if (b == name) return true;
++        return false;
++    }
+     static constexpr int kDefaultRank = 16, kDefaultGenRank = 64;
+     int rank(bool generator) const {
+         return max_rank > 0 ? max_rank : generator ? kDefaultGenRank : kDefaultRank;
+diff --git a/core/lora/declare.cpp b/core/lora/declare.cpp
+index 96ca496e3..17a79f607 100644
+--- a/core/lora/declare.cpp
++++ b/core/lora/declare.cpp
+@@ -195,6 +195,7 @@ int lora_declare(Builder& b, const LoraDeclare& d) {
+     P.fp8_merge_stage_bytes = 0;
+     P.fp8_merge_pools.clear();
+     P.fp8_merge_sites.clear();
++    const bool fp8_split = d.cfg->fp8_split();
+     if (gen && d.cfg->fp8_merge() && b.op_declared("mxfp4_merge_fp8")) {
+         const RadParam mp[] = { RAD_INT("N", 128), RAD_INT("K", 128) };
+         const rad_op merge_op = b.decl_op_detached("mxfp4_merge_fp8", mp, 2);
+@@ -334,7 +335,7 @@ int lora_declare(Builder& b, const LoraDeclare& d) {
+                 fp.w_ref = w_ref;
+                 fp.N = pool_N;
+                 fp.K = pool_K;
+-                fp.S = S;
++                fp.S = fp8_split ? 1 : S;
+                 fp.slices = std::move(pool_slices);
+                 P.fp8_merge_pools.push_back(std::move(fp));
+ 
+@@ -358,18 +359,20 @@ int lora_declare(Builder& b, const LoraDeclare& d) {
+                     P.fp8_merge_sites.push_back(fs);
+                     x.fp8_merged = true;
+                     x.fp8_pool = fp_idx;
+-                    x.pool = -1;
++                    if (!fp8_split) x.pool = -1;
+                 }
+             }
+-            std::map<int32_t, int32_t> remap;
+-            std::vector<std::string> new_weights;
+-            for (lora::Site& x : sites) {
+-                if (x.fp8_merged || x.pool < 0) continue;
+-                auto [it, ins] = remap.emplace(x.pool, (int32_t)new_weights.size());
+-                if (ins) new_weights.push_back(pool_weights[(size_t)x.pool]);
+-                x.pool = it->second;
++            if (!fp8_split) {
++                std::map<int32_t, int32_t> remap;
++                std::vector<std::string> new_weights;
++                for (lora::Site& x : sites) {
++                    if (x.fp8_merged || x.pool < 0) continue;
++                    auto [it, ins] = remap.emplace(x.pool, (int32_t)new_weights.size());
++                    if (ins) new_weights.push_back(pool_weights[(size_t)x.pool]);
++                    x.pool = it->second;
++                }
++                pool_weights = std::move(new_weights);
+             }
+-            pool_weights = std::move(new_weights);
+         }
+     }
+ 
+@@ -413,7 +416,7 @@ int lora_declare(Builder& b, const LoraDeclare& d) {
+     if (gen) {
+         rows = 0;
+         for (const lora::Site& x : sites)
+-            if (!x.fp8_merged && x.gemm > 0 && x.gemm < P.ops.size())
++            if (x.pool >= 0 && x.gemm > 0 && x.gemm < P.ops.size())
+                 rows = std::max(rows, P.ops[x.gemm].range_hi);
+         rows = std::min<int64_t>(rows, kGenChunk);
+     }
+@@ -436,7 +439,7 @@ int lora_declare(Builder& b, const LoraDeclare& d) {
+     std::map<int64_t, int32_t> t_by_r;
+     P.lora_t.clear();
+     for (const lora::Site& x : sites) {
+-        if (x.fp8_merged || t_by_r.count(x.R)) continue;
++        if (x.pool < 0 || t_by_r.count(x.R)) continue;
+         LoraScratch sc;
+         sc.R = x.R;
+         const int64_t sh[2] = { rows, x.R };
+@@ -470,7 +473,7 @@ int lora_declare(Builder& b, const LoraDeclare& d) {
+     int n_refused = 0;
+     std::vector<char> dropped(sites.size(), 0);
+     for (lora::Site& x : sites) {
+-        if (x.fp8_merged) continue;
++        if (x.pool < 0) continue;
+         const uint32_t gh = x.gemm;
+         if (gh == 0 || gh >= P.ops.size()) return RAD_E_STATE;
+         if (!b.op_resolved(gh)) continue;   /* never handed to the plugin, so never issued */
+@@ -627,8 +630,8 @@ int lora_declare(Builder& b, const LoraDeclare& d) {
+         int64_t fp8_slot_bytes = 0;
+         int64_t stage_bytes = 0;
+         for (Fp8MergePool& fp : P.fp8_merge_pools) {
+-            const int64_t ws[2] = { S * fp.N, fp.K };
+-            const int64_t ss[2] = { S * (fp.N / 128), fp.K / 128 };
++            const int64_t ws[2] = { fp.S * fp.N, fp.K };
++            const int64_t ss[2] = { fp.S * (fp.N / 128), fp.K / 128 };
+             fp.fp8_w = decl_persist(b, "lora." + fp.weight + ".fp8_w", RAD_F8E4M3, 2, ws);
+             fp.fp8_s = decl_persist(b, "lora." + fp.weight + ".fp8_s", RAD_BF16, 2, ss);
+             if (!fp.fp8_w || !fp.fp8_s) {
+@@ -650,10 +653,11 @@ int lora_declare(Builder& b, const LoraDeclare& d) {
+             return RAD_E_STATE;
+         }
+         P.fp8_merge_stage_bytes = stage_bytes;
++        const int64_t fp8_S = P.fp8_merge_pools[0].S;
+         if (d.sites_out)
+-            RAD_INFO("lora-fast fp8: %zu MXFP4 weights replaced across %d slots (%s/slot, %s total, stage %s)",
+-                     P.fp8_merge_pools.size(), S, humanb(fp8_slot_bytes).c_str(),
+-                     humanb(fp8_slot_bytes * S).c_str(), humanb(stage_bytes).c_str());
++            RAD_INFO("lora-fast fp8: %zu MXFP4 weights replaced across %lld slots (%s/slot, %s total, stage %s)",
++                     P.fp8_merge_pools.size(), (long long)fp8_S, humanb(fp8_slot_bytes).c_str(),
++                     humanb(fp8_slot_bytes * fp8_S).c_str(), humanb(stage_bytes).c_str());
+     }
+     if (gen) {
+         std::set<uint32_t> resolved;
+diff --git a/core/lora/lokr.cpp b/core/lora/lokr.cpp
+index bdf7eeed7..b3d0edbe5 100644
+--- a/core/lora/lokr.cpp
++++ b/core/lora/lokr.cpp
+@@ -758,17 +758,15 @@ int validate_full_lokr(const Program& p, const std::vector<Strength>& ads, std::
+     return collect(p, ads, &copies, err, skip_keys);
+ }
+ 
+-int copy_full_lokr(Program& p, int slot, const std::vector<Strength>& ads, RadStream stream, std::string* err,
+-                   const std::set<std::string>* skip_keys) {
++int prepare_full_lokr(const Program& p, const std::vector<Strength>& ads, PreparedFullLokr* out,
++                      std::string* err, const std::set<std::string>* skip_keys) {
++    out->entries.clear();
+     std::map<size_t, Copy> copies;
+     RAD_TRY(collect(p, ads, &copies, err, skip_keys));
+-    for (auto& lp : p.lokr_pools) lp.active[(size_t)slot] = 0;
+-    /* krea2_lokr_mx: W2 to MXFP4 and through its GEMM's relayout, one module a worker, on every
+-     * load (a module's W2 does not depend on its strength; W1 carries it). */
+     std::vector<const Copy*> list;
+     for (const auto& [k, cp] : copies) list.push_back(&cp);
+-    struct Stored { std::vector<uint8_t> plane[3]; std::string err; };
+-    std::vector<Stored> stored(list.size());
++    out->entries.resize(list.size());
++    std::vector<std::string> errs(list.size());
+     {
+         size_t n_mx = 0;
+         for (const Copy* c : list) n_mx += p.lokr_pools[c->pool].mx || p.lokr_pools[c->pool].i8;
+@@ -782,67 +780,82 @@ int copy_full_lokr(Program& p, int slot, const std::vector<Strength>& ads, RadSt
+                     if (lp.i8) {
+                         std::vector<float> w2;
+                         rotated_w2_f32(lp, *list[i]->module->t[3], &w2);
+-                        if (i8_store(p, lp, w2, stored[i].plane, &stored[i].err) != RAD_OK && stored[i].err.empty())
+-                            stored[i].err = "its int8 encode failed";
++                        if (i8_store(p, lp, w2, out->entries[i].plane, &errs[i]) != RAD_OK && errs[i].empty())
++                            errs[i] = "its int8 encode failed";
+                         continue;
+                     }
+-                    if (lp.mx && mx_store(p, lp, *list[i]->module->t[3], stored[i].plane, &stored[i].err) != RAD_OK &&
+-                        stored[i].err.empty())
+-                        stored[i].err = "its MXFP4 encode failed";
++                    if (lp.mx && mx_store(p, lp, *list[i]->module->t[3], out->entries[i].plane, &errs[i]) != RAD_OK &&
++                        errs[i].empty())
++                        errs[i] = "its MXFP4 encode failed";
+                 }
+             });
+         for (auto& t : th) t.join();
+     }
+-    /* The host factors live until the sync below. A failure after a copy was issued waits for
+-     * the stream too: the copies read w1s, w2s and the stored planes, which go with this frame,
+-     * and the caller destroys the stream next. A stream that does not drain may still be reading
+-     * them, and freeing them under it is not survivable: stop, as the generator loop does
+-     * (engine_gen.cpp). The slot's modules stay inactive. */
+-    auto drain = [&] {
+-        if (const int rc = rad_stream_sync(stream); rc < 0)
+-            fatal("full LoKr: the factor copies did not drain (%s); refusing to free their host "
+-                  "buffers under the card", rad_strerror(rc));
+-    };
+-    std::vector<std::vector<float>> w1s;
+-    std::vector<std::vector<uint16_t>> w2s;
+-    w1s.reserve(copies.size());
+-    w2s.reserve(copies.size());
+-    auto failed = [&](const std::string& why) {
+-        drain();
+-        return fail(err, why);
+-    };
+     for (size_t i = 0; i < list.size(); ++i) {
+         const Copy& cp = *list[i];
+         const LokrPool& lp = p.lokr_pools[cp.pool];
+         const FileModule& m = *cp.module;
+-        if (!stored[i].err.empty()) return failed("full LoKr " + lp.module + ": " + stored[i].err);
+-        std::vector<float>& w1 = w1s.emplace_back((size_t)(lp.A * lp.B));
+-        for (int64_t i = 0; i < lp.A; ++i) {
+-            const int64_t src = lp.w1_rows.empty() ? i : lp.w1_rows[(size_t)i];
++        if (!errs[i].empty()) return fail(err, "full LoKr " + lp.module + ": " + errs[i]);
++        PreparedFullLokr::Entry& e = out->entries[i];
++        e.pool = cp.pool;
++        e.w1.resize((size_t)(lp.A * lp.B));
++        for (int64_t r = 0; r < lp.A; ++r) {
++            const int64_t src = lp.w1_rows.empty() ? r : lp.w1_rows[(size_t)r];
+             for (int64_t j = 0; j < lp.B; ++j)
+-                w1[(size_t)(i * lp.B + j)] = (float)(cp.strength * rad_load_f32(m.t[0]->data, m.t[0]->dtype, src * lp.B + j));
++                e.w1[(size_t)(r * lp.B + j)] = (float)(cp.strength * rad_load_f32(m.t[0]->data, m.t[0]->dtype, src * lp.B + j));
+         }
+-        int rc = rad_memcpy_async((char*)p.buffers[lp.w1].ptr + (size_t)slot * w1.size() * 4, w1.data(),
+-                                  w1.size() * 4, stream);
++        if (!lp.mx && !lp.i8) {
++            if (lp.fwht > 0 || lp.G > 1) {
++                rotated_w2(lp, *m.t[3], &e.w2);
++            } else {
++                const int64_t w2_elems = lp.w2_rows() * lp.w2_cols();
++                e.w2.resize((size_t)w2_elems);
++                std::memcpy(e.w2.data(), m.t[3]->data, (size_t)w2_elems * sizeof(uint16_t));
++            }
++        }
++    }
++    return RAD_OK;
++}
++
++int upload_full_lokr(Program& p, int slot, const PreparedFullLokr& prep, RadStream stream,
++                     std::string* err) {
++    for (auto& lp : p.lokr_pools) lp.active[(size_t)slot] = 0;
++    /* The host factors stay valid until the sync below. A failure after a copy was issued waits for
++     * the stream too: stop if the stream does not drain so nothing frees or mutates under it. */
++    auto drain = [&] {
++        if (const int rc = rad_stream_sync(stream); rc < 0)
++            fatal("full LoKr: the factor copies did not drain (%s); refusing to free their host "
++                  "buffers under the card", rad_strerror(rc));
++    };
++    for (const PreparedFullLokr::Entry& e : prep.entries) {
++        const LokrPool& lp = p.lokr_pools[e.pool];
++        int rc = rad_memcpy_async((char*)p.buffers[lp.w1].ptr + (size_t)slot * e.w1.size() * 4, e.w1.data(),
++                                  e.w1.size() * 4, stream);
+         if (lp.mx || lp.i8) {
+             for (int k = 0; k < (lp.mx ? 3 : 2) && rc >= 0; ++k)
+                 rc = rad_memcpy_async((char*)p.buffers[lp.mx_plane[k]].ptr + slot * lp.mx_stride(k),
+-                                      stored[i].plane[k].data(), lp.mx_bytes[k], stream);
++                                      e.plane[k].data(), lp.mx_bytes[k], stream);
+         } else {
+             const int64_t w2_bytes = lp.w2_rows() * lp.w2_cols() * 2;
+-            const void* src2 = m.t[3]->data;
+-            if (lp.fwht > 0 || lp.G > 1) {
+-                rotated_w2(lp, *m.t[3], &w2s.emplace_back());
+-                src2 = w2s.back().data();
+-            }
+             if (rc >= 0)
+-                rc = rad_memcpy_async((char*)p.buffers[lp.w2].ptr + (size_t)slot * w2_bytes, src2, w2_bytes, stream);
++                rc = rad_memcpy_async((char*)p.buffers[lp.w2].ptr + (size_t)slot * w2_bytes, e.w2.data(), w2_bytes, stream);
++        }
++        if (rc < 0) {
++            drain();
++            return fail(err, "full LoKr " + lp.module + ": the copy to the card failed");
+         }
+-        if (rc < 0) return failed("full LoKr " + lp.module + ": the copy to the card failed");
+     }
+     drain();
+-    for (const auto& [k, cp] : copies) p.lokr_pools[k].active[(size_t)slot] = 1;
++    for (const PreparedFullLokr::Entry& e : prep.entries)
++        p.lokr_pools[e.pool].active[(size_t)slot] = 1;
+     return RAD_OK;
+ }
+ 
++int copy_full_lokr(Program& p, int slot, const std::vector<Strength>& ads, RadStream stream, std::string* err,
++                   const std::set<std::string>* skip_keys) {
++    PreparedFullLokr prep;
++    RAD_TRY(prepare_full_lokr(p, ads, &prep, err, skip_keys));
++    return upload_full_lokr(p, slot, prep, stream, err);
++}
++
+ }  /* namespace rad::lora */
+diff --git a/core/lora/lokr.h b/core/lora/lokr.h
+index 17e656303..5d957a9f7 100644
+--- a/core/lora/lokr.h
++++ b/core/lora/lokr.h
+@@ -62,6 +62,25 @@ int declare_lokr_site(Builder& b, const Site& s, uint32_t a_dtype, uint32_t y_dt
+ int validate_full_lokr(const Program& p, const std::vector<Strength>& ads, std::string* err,
+                        const std::set<std::string>* skip_keys = nullptr);
+ 
++/* Host-side prepared full-factor LoKr tensors for one rank, so split --lora-fp8-base mode
++ * can re-upload cached non-FP8 exact BF16 LoKr factors into new overlay slots without keeping the
++ * large LoKr safetensors file mapped. */
++struct PreparedFullLokr {
++    struct Entry {
++        size_t pool = 0;
++        std::vector<float> w1;
++        std::vector<uint16_t> w2;
++        std::vector<uint8_t> plane[3];
++    };
++    std::vector<Entry> entries;
++};
++
++int prepare_full_lokr(const Program& p, const std::vector<Strength>& ads, PreparedFullLokr* out,
++                      std::string* err, const std::set<std::string>* skip_keys = nullptr);
++
++int upload_full_lokr(Program& p, int slot, const PreparedFullLokr& prep, RadStream stream,
++                     std::string* err);
++
+ /* The request's full-factor LoKr modules into `slot` on `stream` (W1 times its summed strength,
+  * W2 as stored or in its site's rotated basis); the pools of modules it does not name are marked
+  * inactive in that slot. Syncs `stream` before it returns. */
+diff --git a/core/lora/lora.cpp b/core/lora/lora.cpp
+index dbcf6fa2e..b72f4e431 100644
+--- a/core/lora/lora.cpp
++++ b/core/lora/lora.cpp
+@@ -1109,33 +1109,38 @@ void pack_fwht128_row(uint16_t* dst, const StTensor& factor, int64_t offset, int
+ 
+ int pack_modules(const std::vector<Site>& sites, int max_rank,
+                  const std::map<std::string, AdModule>& mods, AdapterInfo* info,
+-                 std::vector<PackedSite>* packed, std::string* err, bool compact) {
++                 std::vector<PackedSite>* packed, std::string* err, bool compact,
++                 const std::map<std::string, AdModule>* fp8_site_mods) {
+     /* ---- the sites, by pool: the representative of each pool and where its modules sit. */
+     int32_t n_pools = 0;
+     for (const Site& s : sites) {
+         if (s.max_rank != max_rank)
+             return fail(err, RAD_E_INVAL, fmt("sites were built at max rank %d, the load asks %d",
+                                               s.max_rank, max_rank));
+-        if (s.fp8_merged) continue;
+-        if (s.pool < 0) return fail(err, RAD_E_INVAL, "site '" + s.weight + "' has no pool");
++        if (s.pool < 0) {
++            if (s.fp8_merged) continue;
++            return fail(err, RAD_E_INVAL, "site '" + s.weight + "' has no pool");
++        }
+         n_pools = std::max(n_pools, s.pool + 1);
+     }
+     std::vector<const Site*> rep((size_t)n_pools, nullptr);
+     for (const Site& s : sites) {
+-        if (s.fp8_merged) continue;
++        if (s.pool < 0) continue;
+         const Site*& r = rep[(size_t)s.pool];
+         if (!r) r = &s;
+         else if (!same_layout(*r, s))
+             return fail(err, RAD_E_STATE, "pool of '" + s.weight + "' holds sites of two layouts");
+     }
+     std::unordered_map<std::string, std::vector<Slot>> where;
++    std::unordered_map<std::string, std::vector<Slot>> where_fp8_pools;
+     for (int32_t p = 0; p < n_pools; ++p) {
+         /* A pool whose only GEMM could carry no adapter ops (lora_declare drops it) holds
+          * nothing. */
+         if (!rep[(size_t)p]) continue;
+         const Site& s = *rep[(size_t)p];
++        auto& dst = (fp8_site_mods && s.fp8_merged) ? where_fp8_pools : where;
+         for (size_t i = 0; i < s.sources.size(); ++i)
+-            if (s.sources[i].targeted) where[s.sources[i].module].push_back({ p, (int32_t)i });
++            if (s.sources[i].targeted) dst[s.sources[i].module].push_back({ p, (int32_t)i });
+     }
+     std::set<std::string> where_fp8;
+     for (const Site& s : sites) {
+@@ -1146,30 +1151,47 @@ int pack_modules(const std::vector<Site>& sites, int max_rank,
+ 
+     /* ---- module -> base spelling (VLM bases keep the text model under model.language_model.) */
+     std::map<std::pair<int32_t, int32_t>, const AdModule*> placed;   /* (pool, source) -> module */
+-    for (auto& kv : mods) {
+-        const AdModule& am = kv.second;
+-        std::vector<std::string> cand{ am.name };
+-        if (am.name.starts_with("model.") && !am.name.starts_with("model.language_model."))
+-            cand.push_back("model.language_model." + am.name.substr(6));
+-        if (am.name.starts_with("model.language_model."))
+-            cand.push_back("model." + am.name.substr(21));
+-        std::vector<std::string> hit;
+-        for (const std::string& c : cand)
+-            if (where.count(c) || where_fp8.count(c)) hit.push_back(c);
+-        AdapterInfo::Module mi;
+-        mi.name = am.name;
+-        mi.rank = am.rank;
+-        mi.alpha = am.alpha;
+-        mi.scale = am.scale;
+-        if (hit.size() > 1)
+-            return fail(err, RAD_E_INVAL, fmt("module %s matches both %s and %s in the base; the "
+-                                              "spelling is ambiguous", am.name.c_str(),
+-                                              hit[0].c_str(), hit[1].c_str()));
+-        if (hit.empty()) {
+-            info->absent.push_back(am.name);
+-        } else {
++    std::set<std::string> seen_absent;
++    auto place_map = [&](const std::map<std::string, AdModule>& map_in,
++                         const std::unordered_map<std::string, std::vector<Slot>>& target_where,
++                         const std::unordered_map<std::string, std::vector<Slot>>& other_where,
++                         bool record_fp8_only) -> int {
++        for (const auto& kv : map_in) {
++            const AdModule& am = kv.second;
++            std::vector<std::string> cand{ am.name };
++            if (am.name.starts_with("model.") && !am.name.starts_with("model.language_model."))
++                cand.push_back("model.language_model." + am.name.substr(6));
++            if (am.name.starts_with("model.language_model."))
++                cand.push_back("model." + am.name.substr(21));
++            std::vector<std::string> hit;
++            for (const std::string& c : cand)
++                if (target_where.count(c) || other_where.count(c) || where_fp8.count(c))
++                    hit.push_back(c);
++            if (hit.size() > 1)
++                return fail(err, RAD_E_INVAL, fmt("module %s matches both %s and %s in the base; the "
++                                                  "spelling is ambiguous", am.name.c_str(),
++                                                  hit[0].c_str(), hit[1].c_str()));
++            if (hit.empty()) {
++                if (seen_absent.insert(am.name).second) info->absent.push_back(am.name);
++                if (record_fp8_only && !fp8_site_mods) {
++                    AdapterInfo::Module mi;
++                    mi.name = am.name;
++                    mi.rank = am.rank;
++                    mi.alpha = am.alpha;
++                    mi.scale = am.scale;
++                    info->modules.push_back(mi);
++                }
++                continue;
++            }
++            const auto wit = target_where.find(hit[0]);
++            if (wit == target_where.end() && !record_fp8_only) continue;
++            AdapterInfo::Module mi;
++            mi.name = am.name;
+             mi.base = hit[0];
+-            if (const auto wit = where.find(hit[0]); wit != where.end()) {
++            mi.rank = am.rank;
++            mi.alpha = am.alpha;
++            mi.scale = am.scale;
++            if (wit != target_where.end()) {
+                 for (const Slot& sl : wit->second) {
+                     const AdModule*& to = placed[{ sl.pool, sl.source }];
+                     if (to)
+@@ -1181,8 +1203,18 @@ int pack_modules(const std::vector<Site>& sites, int max_rank,
+                 }
+             }
+             if (where_fp8.count(hit[0])) mi.fp8_merged = true;
++            if (wit != target_where.end() || mi.fp8_merged) info->modules.push_back(mi);
+         }
+-        info->modules.push_back(mi);
++        return RAD_OK;
++    };
++    if (!fp8_site_mods) {
++        const int rc = place_map(mods, where, where_fp8_pools, true);
++        if (rc < 0) return rc;
++    } else {
++        const int rc1 = place_map(mods, where, where_fp8_pools, false);
++        if (rc1 < 0) return rc1;
++        const int rc2 = place_map(*fp8_site_mods, where_fp8_pools, where, true);
++        if (rc2 < 0) return rc2;
+     }
+ 
+     /* ---- pack, pool by pool (parallel across independent pools) */
+diff --git a/core/lora/lora.h b/core/lora/lora.h
+index 06eb7d5f2..e42b4da81 100644
+--- a/core/lora/lora.h
++++ b/core/lora/lora.h
+@@ -216,10 +216,13 @@ bool match_slot_adapters(const std::vector<std::pair<std::string, uint64_t>>& sl
+ /* load_adapter's second half, for any source of factors: `mods` (by name) packed into one
+  * PackedSite per pool of `sites`, in the slot layout of the pool's sites. Fills info->modules and
+  * info->absent. `compact`: the modules of a pool take consecutive ranks from j = 0, in source
+- * order, instead of a block of max_rank each, so a pass may run only the first r_used of them. */
++ * order, instead of a block of max_rank each, so a pass may run only the first r_used of them.
++ * When `fp8_site_mods` is non-null (split --lora-fp8-base mode), `mods` feeds only non-FP8 pools
++ * while `*fp8_site_mods` feeds pools marked `fp8_merged`. */
+ int pack_modules(const std::vector<Site>& sites, int max_rank,
+                  const std::map<std::string, AdModule>& mods, AdapterInfo* info,
+-                 std::vector<PackedSite>* packed, std::string* err, bool compact = false);
++                 std::vector<PackedSite>* packed, std::string* err, bool compact = false,
++                 const std::map<std::string, AdModule>* fp8_site_mods = nullptr);
+ 
+ /* Capture every resolved original reader once, at the end of declaration. A missing reader on
+  * a TP rank imposes no requirement; an existing reader without adapter wiring does. */
+diff --git a/core/lora/slots.cpp b/core/lora/slots.cpp
+index 1a4d62965..8bc4b0fde 100644
+--- a/core/lora/slots.cpp
++++ b/core/lora/slots.cpp
+@@ -151,6 +151,18 @@ int SlotTable::evict_idle(std::string* evicted) {
+     return RAD_OK;
+ }
+ 
++int SlotTable::evict_all_idle(std::vector<std::string>* evicted) {
++    std::lock_guard<std::mutex> lk(mu_);
++    for (const Slot& x : slots_)
++        if (x.uid != 0 && (x.draining || refs_.count(x.uid))) return RAD_E_FULL;
++    for (Slot& x : slots_) {
++        if (x.uid == 0) continue;
++        if (evicted) evicted->push_back(x.name);
++        free_slot(x, " for FP8 base switch");
++    }
++    return RAD_OK;
++}
++
+ int SlotTable::reclaim_idle_slot(const std::string& name, const std::string& new_name,
+                                  int* slot, std::string* err) {
+     std::lock_guard<std::mutex> lk(mu_);
+diff --git a/core/lora/slots.h b/core/lora/slots.h
+index 9a0632912..2d848ab19 100644
+--- a/core/lora/slots.h
++++ b/core/lora/slots.h
+@@ -68,6 +68,10 @@ public:
+      * none free; its name in *evicted. RAD_E_FULL when every loaded slot is held. */
+     int  evict_idle(std::string* evicted);
+ 
++    /* Atomically evict every occupied slot if no request holds any slot; returns RAD_E_FULL and
++     * leaves all slots intact if any slot is held or draining. */
++    int  evict_all_idle(std::vector<std::string>* evicted = nullptr);
++
+     /* Atomically unpublish `name` if it is loaded, not draining, has no in-flight requests, AND
+      * `new_name` is not already loaded or draining (so we never destroy an idle slot when
+      * `reserve_slot()` would reject `new_name`). Returns RAD_OK with `*slot` set on success. */
+diff --git a/core/runtime/issue.cpp b/core/runtime/issue.cpp
+index dbda2e051..69cd59d18 100644
+--- a/core/runtime/issue.cpp
++++ b/core/runtime/issue.cpp
+@@ -555,23 +555,26 @@ int Ctx::issue(rad_op h, const RadOperand* opd, int n_opd, int64_t n) {
+                                   "LoRA does not reach; leave its module out of --lora-target-modules");
+         const Fp8MergeSite& fs = program_->fp8_merge_sites[(size_t)plans_[h].fp8_merge_site];
+         const Fp8MergePool& fp = program_->fp8_merge_pools[(size_t)fs.pool];
+-        if (gen_lora_slot_ < 0 || gen_lora_slot_ >= fp.S)
++        const bool shared_fp8 = fp.S == 1 && plans_[h].lora_site >= 0;
++        const int64_t fp8_sl = shared_fp8 ? 0 : (int64_t)gen_lora_slot_;
++        if (gen_lora_slot_ < 0 || fp8_sl < 0 || fp8_sl >= fp.S)
+             return abort_step_msg(h, RAD_E_STATE,
+                                   fmt("fp8_merge site: slot %d out of range [0, %lld)", gen_lora_slot_, (long long)fp.S));
+         if (fs.opd_a < 0 || fs.opd_a >= n_opd || fs.opd_a_scale < 0 || fs.opd_a_scale >= n_opd ||
+             fs.opd_y < 0 || fs.opd_y >= n_opd)
+             return abort_step_msg(h, RAD_E_STATE, "fp8_merge site: missing GEMM operands");
+-        const int64_t sl = gen_lora_slot_;
+         const RadOperand fo[7] = {
+             opd[fs.opd_a],
+             opd[fs.opd_a_scale],
+-            RAD_B_N(fp.fp8_w, sl * fp.N * fp.K, fp.N),
+-            RAD_B_N(fp.fp8_s, sl * (fp.N / 128) * (fp.K / 128), fp.N / 128),
++            RAD_B_N(fp.fp8_w, fp8_sl * fp.N * fp.K, fp.N),
++            RAD_B_N(fp.fp8_s, fp8_sl * (fp.N / 128) * (fp.K / 128), fp.N / 128),
+             opd[fs.opd_y],
+             RAD_NONE,
+             RAD_NONE,
+         };
+-        return issue_body(fs.fp8_gemm, fo, 7, n);
++        const int rc = issue_body(fs.fp8_gemm, fo, 7, n);
++        if (rc < 0 || plans_[h].lora_site < 0) return rc;
++        return issue_lora(h, opd, n_opd, n);
+     }
+     if (!staging_) {
+         const int rc = issue_body(h, opd, n_opd, n);
+diff --git a/tests/config_test.cpp b/tests/config_test.cpp
+index a08807722..836933fb2 100644
+--- a/tests/config_test.cpp
++++ b/tests/config_test.cpp
+@@ -842,6 +842,7 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
+         { "--lora-fast", { "on" } },
+         { "--lora-fast", { "off" } },
+         { "--lora-fast", { "fp8" } },
++        { "--lora-fp8-base", { "style_a,style_b", "--lora-fast", "fp8", "--max-loras", "2" } },
+         { "--lora", { "a=/adapters/a" } },
+         { "--lora-dir", { "/" } },
+         { "--lora-alias", { "self_attn.q_proj.linear=attn.wq_du" } },
+@@ -2325,4 +2326,29 @@ TEST(autodiagnose_flag_and_mutual_exclusion) {
+     CHECK_EQ(parse_fresh({ "--autodiagnose", "--kld-record", "/tmp/r" }), RAD_E_INVAL);
+ }
+ 
++TEST(lora_fp8_base_flag_validation_and_dedup) {
++    Config c;
++    CHECK_EQ(parse({ "--lora-fast", "fp8", "--max-loras", "2",
++                     "--lora-fp8-base", " example_style_v1 , example_style_v2 , example_style_v1 " },
++                   &c),
++             RAD_OK);
++    CHECK(c.lora.fp8_split());
++    REQUIRE_EQ(c.lora.fp8_base.size(), (size_t)2);
++    CHECK_EQ(c.lora.fp8_base[0], "example_style_v1");
++    CHECK_EQ(c.lora.fp8_base[1], "example_style_v2");
++    CHECK(c.lora.is_fp8_base("example_style_v1"));
++    CHECK(c.lora.is_fp8_base("example_style_v2"));
++    CHECK(!c.lora.is_fp8_base("aster"));
++
++    CHECK_EQ(parse_fresh({ "--max-loras", "2", "--lora-fp8-base", "realism" }), RAD_E_INVAL);
++    CHECK_EQ(parse_fresh({ "--lora-fast", "on", "--max-loras", "2", "--lora-fp8-base", "realism" }),
++             RAD_E_INVAL);
++    CHECK_EQ(parse_fresh({ "--lora-fast", "fp8", "--lora-fp8-base", "realism" }), RAD_E_INVAL);
++    CHECK_EQ(parse_fresh({ "--lora-fast", "fp8", "--max-loras", "2", "--lora-fp8-base", "" }), RAD_E_INVAL);
++    CHECK_EQ(parse_fresh({ "--lora-fast", "fp8", "--max-loras", "2", "--lora-fp8-base", "bad/name" }),
++             RAD_E_INVAL);
++    CHECK_EQ(parse_fresh({ "--lora-fast", "fp8", "--max-loras", "2", "--lora-fp8-base", "bad|name" }),
++             RAD_E_INVAL);
++}
++
+ RAD_TEST_MAIN()
+diff --git a/tests/device_test.cpp b/tests/device_test.cpp
+index 7761356bc..ad762e0e2 100644
+--- a/tests/device_test.cpp
++++ b/tests/device_test.cpp
+@@ -2577,6 +2577,29 @@ TEST(dev_page_uncopied_skips_discard_ranges_without_mutating_state) {
+     CHECK_EQ(rad::dev_page_uncopied(a.owner), total);
+ }
+ 
++TEST(dev_page_any_out_checks_overlap_accurately) {
++    if (!need_vmem()) return;
++    Paged a(9113, kParkBytes, 73u);
++    CHECK_OK(a.upload());
++    CHECK(!rad::dev_page_any_out(a.owner, { { a.d, kParkBytes } }));
++
++    rad::PageOut part;
++    part.want[0] = kParkChunk;
++    rad::PageResult res = page_out_ok(a, part);
++    REQUIRE(res.freed[0] >= kParkChunk);
++    REQUIRE(res.freed[0] < kParkBytes);
++    const int64_t resident_prefix = kParkBytes - res.freed[0];
++    if (resident_prefix > 0) {
++        CHECK(!rad::dev_page_any_out(a.owner, { { a.d, resident_prefix } }));
++    }
++    CHECK(rad::dev_page_any_out(a.owner, { { (const char*)a.d + kParkBytes - kParkChunk, kParkChunk } }));
++    CHECK(rad::dev_page_any_out(a.owner, { { a.d, kParkBytes } }));
++
++    std::vector<rad::PageSpan> spans;
++    CHECK_OK(rad::dev_page_in(a.owner, &spans));
++    CHECK(!rad::dev_page_any_out(a.owner, { { a.d, kParkBytes } }));
++}
++
+ TEST(spare_host_memory_keeps_weights_after_reserving_the_adapter) {
+     if (!need_vmem_host()) return;
+     for (int copies : {1, 2}) {
+diff --git a/tests/gen_lora_test.cpp b/tests/gen_lora_test.cpp
+index 08bfa5126..8627c44b3 100644
+--- a/tests/gen_lora_test.cpp
++++ b/tests/gen_lora_test.cpp
+@@ -1405,4 +1405,163 @@ TEST(lora_fast_fp8_promotes_affine_mxfp4_site) {
+     CHECK(!on_prog.weights[wc].replaced_fp8);
+ }
+ 
++TEST(lora_fast_fp8_split_declares_single_fp8_slot_and_overlay_pools) {
++    Registry reg;
++    if (reg.load_dir(home() + "/kernels", { "libradium", "libr4d", "libref" }) < 0 ||
++        reg.check_complete() < 0 || !reg.schema("mxfp4_merge_fp8"))
++        SKIP("libradium/libr4d kernels unavailable");
++
++    const RadModelMeta meta = gen_meta();
++    const RadBuildCtx ctx = ctx_for(0, 1);
++    AR::Geom g{};
++    REQUIRE_EQ(AR::geom_from(g, &meta, &ctx, "bf16", RAD_BF16), RAD_OK);
++    g.mxfp4 = true;
++
++    Builder b(reg, meta, ctx);
++    b.program().generator.layout = RAD_GEN_LAYOUT_JOINT_STEP;
++    const RadEncoding mx = rad_enc_affine(RAD_FP4E2M1, RAD_E8M0, 1, 32);
++    b.set_sources([mx](const std::string& name, const Program&, WeightSource* ws) {
++        if (name == "transformer.transformer_blocks.0.attn.to_q.weight" ||
++            name == "transformer.transformer_blocks.0.attn.to_k.weight") {
++            ws->enc = mx;
++            ws->rank = 2;
++            ws->shape[0] = 128;
++            ws->shape[1] = 256;
++            return RAD_OK;
++        }
++        if (name == "dit.0.qkv.weight" || name == "dit.0.o.weight" ||
++            name == "transformer.transformer_blocks.0.attn.to_out.0.weight") {
++            ws->enc = mx;
++            ws->rank = 2;
++            ws->shape[0] = 256;
++            ws->shape[1] = 256;
++            return RAD_OK;
++        }
++        return RAD_E_NOTFOUND;
++    });
++    REQUIRE_EQ(AR::lora_names((RadBuilder*)&b, "transformer.", AR::kLoraDiffusionSpellings,
++                              { { "blocks.#.attn.qkv", "transformer_blocks.#.attn.to_q", 0, 128, 0 },
++                                { "blocks.#.attn.qkv", "transformer_blocks.#.attn.to_k", 128, 256, 0 },
++                                { "blocks.#.attn.out_proj", "transformer_blocks.#.attn.to_out.0" } }),
++               RAD_OK);
++
++    AR::Names nm("");
++    AR::ActQ a{};
++    a.q = AR::decl_b((RadBuilder*)&b, "act.q", RAD_F8E4M3, { g.max_tok, 256 });
++    a.s = AR::decl_b((RadBuilder*)&b, "act.s", RAD_F32, { g.max_tok, 2 });
++    a.x = AR::decl_b((RadBuilder*)&b, "act.x", RAD_BF16, { g.max_tok, 256 });
++    const rad_buf y_qkv = AR::decl_b((RadBuilder*)&b, "act.y_qkv", RAD_BF16, { g.max_tok, 256 });
++    const rad_buf y = AR::decl_b((RadBuilder*)&b, "act.y", RAD_BF16, { g.max_tok, 256 });
++    REQUIRE(a.q && a.s && a.x && y_qkv && y);
++
++    AR::LinearQ qkv{}, lin{};
++    REQUIRE_EQ(qkv.declare((RadBuilder*)&b, nm, g, "dit.0.qkv", 256, 256, RAD_SHARD_ROW,
++                           AR::grp_layer(0),
++                           { "transformer.transformer_blocks.0.attn.to_q.weight",
++                             "transformer.transformer_blocks.0.attn.to_k.weight" },
++                           a, y_qkv, 0, { 128, 128 }),
++               RAD_OK);
++    REQUIRE_EQ(lin.declare((RadBuilder*)&b, nm, g, "dit.0.o", 256, 256, RAD_SHARD_COL,
++                           AR::grp_layer(0),
++                           { "transformer.transformer_blocks.0.attn.to_out.0.weight" }, a, y),
++               RAD_OK);
++
++    LoraConfig cfg;
++    cfg.max_loras = 2;
++    cfg.max_rank = 64;
++    cfg.fast = LoraConfig::LoraFast::Fp8;
++    cfg.fp8_base = { "realism", "openkrea2" };
++    REQUIRE(cfg.fp8_split());
++    LoraDeclare ld;
++    ld.cfg = &cfg;
++    ld.targets = { "*" };
++    std::vector<lora::Site> sites;
++    ld.sites_out = &sites;
++    REQUIRE_EQ(lora_declare(b, ld), RAD_OK);
++
++    const Program& P = b.program();
++    REQUIRE_EQ(P.fp8_merge_pools.size(), (size_t)2);
++    REQUIRE_EQ(P.fp8_merge_sites.size(), (size_t)2);
++    REQUIRE_EQ(P.lora_pools.size(), (size_t)2);
++    REQUIRE_EQ(P.lora_sites.size(), (size_t)2);
++    for (const Fp8MergePool& fp : P.fp8_merge_pools) {
++        CHECK_EQ(fp.S, 1);
++        CHECK_EQ(P.buffers[fp.fp8_w].decl.shape[0], fp.N);
++    }
++    for (const LoraPool& lp : P.lora_pools) CHECK_EQ(lp.S, 2);
++    for (const Fp8MergeSite& fs : P.fp8_merge_sites) {
++        CHECK(P.ops[fs.gemm].fp8_merge_site >= 0);
++        CHECK(P.ops[fs.gemm].lora_site >= 0);
++    }
++}
++
++TEST(pack_modules_fp8_site_mods_separates_overlay_from_non_fp8) {
++    auto make_site = [](int32_t pool, bool fp8_merged, const std::string& w, const std::string& m) {
++        lora::Site s;
++        s.weight = w;
++        s.K_r = 16;
++        s.K_full = 16;
++        s.N_r = 16;
++        s.R = 8;
++        s.max_rank = 8;
++        s.n_modules = 1;
++        s.pool = pool;
++        s.fp8_merged = fp8_merged;
++        s.parts_resolved = true;
++        s.parts = { { m, 0, 16, 0, 0, 0 } };
++        s.sources = { { m, 0, true, 0, 1 } };
++        s.part_total = { 16 };
++        s.part_lo = { 0 };
++        s.part_hi = { 16 };
++        s.part_y = { 0 };
++        return s;
++    };
++    std::vector<lora::Site> sites = {
++        make_site(0, false, "w.bf16", "blk.bf16"),
++        make_site(1, true,  "w.fp8",  "blk.fp8"),
++    };
++    Program prog;
++    const lora::KeyMap km(prog, sites);
++
++    std::map<std::string, lora::Composite> non_fp8_comp, overlay_comp;
++    auto fill_comp = [](lora::Composite& c, int64_t r, float v) {
++        c.rows = 16; c.K = 16; c.r = r;
++        c.A.assign((size_t)(r * 16), v);
++        c.B.assign((size_t)(16 * r), 1.0f);
++    };
++    fill_comp(non_fp8_comp["blk.bf16"], 4, 2.0f);
++    fill_comp(non_fp8_comp["blk.fp8"],  6, 9.0f);  /* must NOT bleed into fp8 pool 1 */
++    fill_comp(overlay_comp["blk.fp8"],  2, 3.0f);  /* overlay only on fp8 pool 1 */
++
++    auto non_fp8_mods = lora::as_modules(non_fp8_comp, km);
++    auto overlay_mods = lora::as_modules(overlay_comp, km);
++
++    lora::AdapterInfo info;
++    std::vector<lora::PackedSite> packed;
++    std::string err;
++    REQUIRE_EQ(lora::pack_modules(sites, 8, non_fp8_mods, &info, &packed, &err,
++                                  /*compact=*/true, &overlay_mods),
++               RAD_OK);
++    REQUIRE_EQ(packed.size(), (size_t)2);
++    CHECK(!packed[0].empty);
++    CHECK_EQ(packed[0].r_used, 4);
++    CHECK_NEAR(rad_bf16_to_f32(packed[0].a[0]), 2.0f, 0.05f);
++    CHECK(!packed[1].empty);
++    CHECK_EQ(packed[1].r_used, 2);
++    CHECK_NEAR(rad_bf16_to_f32(packed[1].a[0]), 3.0f, 0.05f);
++
++    /* When overlay is empty (e.g. default stack only), FP8 pool stays empty while non-FP8 carries base. */
++    std::map<std::string, lora::AdModule> empty_overlay;
++    lora::AdapterInfo info2;
++    std::vector<lora::PackedSite> packed2;
++    REQUIRE_EQ(lora::pack_modules(sites, 8, non_fp8_mods, &info2, &packed2, &err,
++                                  /*compact=*/true, &empty_overlay),
++               RAD_OK);
++    REQUIRE_EQ(packed2.size(), (size_t)2);
++    CHECK(!packed2[0].empty);
++    CHECK_EQ(packed2[0].r_used, 4);
++    CHECK(packed2[1].empty);
++    CHECK_EQ(packed2[1].r_used, 0);
++}
++
+ RAD_TEST_MAIN()
+diff --git a/tests/generator_lora_engine_test.cpp b/tests/generator_lora_engine_test.cpp
+index 53e3be61b..db62c4eed 100644
+--- a/tests/generator_lora_engine_test.cpp
++++ b/tests/generator_lora_engine_test.cpp
+@@ -2,6 +2,7 @@
+ #include "rad_test.h"
+ #include "tiny_model.h"
+ #include "engine.h"
++#include "lora/slots.h"
+ 
+ #include <algorithm>
+ #include <atomic>
+@@ -334,6 +335,40 @@ TEST(lora_fast_enum_and_config_helpers) {
+     cfg.fast = rad::LoraConfig::LoraFast::Fp8;
+     CHECK(cfg.fast_lokr());
+     CHECK(cfg.fp8_merge());
++    CHECK(!cfg.fp8_split());
++    cfg.fp8_base = { "realism", "openkrea2" };
++    CHECK(cfg.fp8_split());
++    CHECK(cfg.is_fp8_base("realism"));
++    CHECK(cfg.is_fp8_base("openkrea2"));
++    CHECK(!cfg.is_fp8_base("aster"));
++}
++
++TEST(slot_table_evict_all_idle_respects_in_flight_holds) {
++    std::atomic<uint64_t> epoch{ 0 };
++    rad::lora::SlotTable table;
++    table.reset(2, &epoch);
++    int sl = -1;
++    bool cooling = false;
++    std::string err;
++    REQUIRE_EQ(table.reserve("slot_a", &sl, &cooling, &err), RAD_OK);
++    table.publish(sl, "slot_a", "");
++    REQUIRE_EQ(table.reserve("slot_b", &sl, &cooling, &err), RAD_OK);
++    table.publish(sl, "slot_b", "");
++
++    int32_t acquired_sl = -1;
++    uint64_t uid = 0;
++    std::shared_ptr<void> hold;
++    REQUIRE_EQ(table.acquire("slot_a", &acquired_sl, &uid, &hold), RAD_OK);
++
++    std::vector<std::string> evicted;
++    CHECK_EQ(table.evict_all_idle(&evicted), RAD_E_FULL);
++    CHECK(evicted.empty());
++    CHECK_EQ(table.names().size(), (size_t)2);
++
++    hold.reset();
++    REQUIRE_EQ(table.evict_all_idle(&evicted), RAD_OK);
++    CHECK_EQ(evicted.size(), (size_t)2);
++    CHECK(table.names().empty());
+ }
+ 
+ int main(int argc, char** argv) {
+-- 
+2.53.0
+
