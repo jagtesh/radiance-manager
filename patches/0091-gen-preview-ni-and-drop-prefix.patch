@@ -1,0 +1,200 @@
+From 898ecc8d3a8bd1be8cd9c0cb1a5b81969d8eeec8 Mon Sep 17 00:00:00 2001
+From: radman <radman@localhost>
+Date: Tue, 15 Dec 2026 06:57:23 +0000
+Subject: [PATCH] gen: skip dummy step-0 img2img preview, fix NI overflow, and
+ align drop_prefix_edit
+
+Radman: candidate
+
+Preview scheduling (core/gen/driver.cpp), edit prompt prefix validation
+(core/server/images.cpp), and in-tree generator NI buffer sizing
+(arch/{flux3,ideogram46,anima}) are engine/in-tree-arch logic that
+cannot be fixed from out-of-tree plugins or the gateway.
+
+1. Skip dummy init step 0 when scheduling previews for strength > 0
+   img2img in Driver::admit_locked (core/gen/driver.cpp) so pure-noise
+   pre-compositing latents are never decoded as partial_image_index 0.
+2. Replace hardcoded 2 * max_img NI buffer limits in flux3, ideogram46,
+   and anima with overflow-safe max_seqs * max_img capped at T so
+   multi-lane denoise passes cannot overflow NI buffers and abort.
+3. Gate both tmpl and drop_prefix selection in core/server/images.cpp on
+   the shared use_edit_tmpl condition (edit && !init_only && !outfill.w)
+   so strength > 0 edits do not fail drop_prefix_edit mismatch with 500.
+4. Add unit tests in tests/gen_test.cpp and tests/images_test.cpp.
+---
+ arch/anima/anima.cpp           |  2 +-
+ arch/flux3/flux3.cpp           |  2 +-
+ arch/ideogram46/ideogram46.cpp |  2 +-
+ core/gen/driver.cpp            |  8 +++++--
+ core/server/images.cpp         |  5 ++--
+ tests/gen_test.cpp             | 44 ++++++++++++++++++++++++++++++++++
+ tests/images_test.cpp          | 18 ++++++++++++++
+ 7 files changed, 74 insertions(+), 7 deletions(-)
+
+diff --git a/arch/anima/anima.cpp b/arch/anima/anima.cpp
+index df279979d..8a0ac9f5c 100644
+--- a/arch/anima/anima.cpp
++++ b/arch/anima/anima.cpp
+@@ -451,7 +451,7 @@ static int declare_dit(RadBuilder* b, Model& m) {
+     const int64_t Dc = m.ga.n_embd;   /* the context's width */
+     const double eps = 1e-6;
+     const int gx = kGrpDit;
+-    const int64_t NI = std::min<int64_t>(T, 2 * (int64_t)kMaxImageTokens);
++    const int64_t NI = g.max_seqs > T / (int64_t)kMaxImageTokens ? T : g.max_seqs * (int64_t)kMaxImageTokens;
+ 
+     /* ---- the input rows: the images' latents a lane at a time through the patch embedding, and
+      * every entry's context rows out of the store */
+diff --git a/arch/flux3/flux3.cpp b/arch/flux3/flux3.cpp
+index ac33984ce..c57dd1e71 100644
+--- a/arch/flux3/flux3.cpp
++++ b/arch/flux3/flux3.cpp
+@@ -429,7 +429,7 @@ static int declare_dit(RadBuilder* b, const RadModelMeta* meta, Model& m) {
+     Names& nm = m.nm;
+     const int64_t T = g.max_tok, S = g.max_seqs, D = g.n_embd, C = m.C;
+     const int gx = kGrpDit;
+-    const int64_t NI = std::min<int64_t>(T, 2 * m.max_img);
++    const int64_t NI = S > T / m.max_img ? T : S * m.max_img;
+     const int64_t te = rad_meta_geti(meta, "transformer.timestep_channels", 256);
+     m.t_ch = te;
+ 
+diff --git a/arch/ideogram46/ideogram46.cpp b/arch/ideogram46/ideogram46.cpp
+index 15b728040..8b4243b8b 100644
+--- a/arch/ideogram46/ideogram46.cpp
++++ b/arch/ideogram46/ideogram46.cpp
+@@ -498,7 +498,7 @@ static int declare_dit(RadBuilder* b, const RadModelMeta* meta, Model& m) {
+     Names& nm = m.nm;
+     const int64_t T = g.max_tok, S = g.max_seqs, D = g.n_embd, C = m.C, A = m.adaln;
+     const int gx = kGrpDit;
+-    const int64_t NI = std::min<int64_t>(T, 2 * m.max_img);
++    const int64_t NI = S > T / m.max_img ? T : S * m.max_img;
+     const int64_t nl = rad_meta_geti(meta, "transformer.num_layers", 34);
+ 
+     /* ---- the role embeddings: rows of the two [2, D] tables */
+diff --git a/core/gen/driver.cpp b/core/gen/driver.cpp
+index 111c265e1..230a758ff 100644
+--- a/core/gen/driver.cpp
++++ b/core/gen/driver.cpp
+@@ -557,9 +557,13 @@ int Driver::admit_locked() {
+             ln.job_id = j.id;
+             ln.index = i;
+             ln.seed = r.seed + (uint64_t)i;
++            /* When strength > 0, step 0 is the dummy init pass from pure noise before src
++             * compositing; never mark it as a preview. */
++            const int32_t preview_base = (r.strength > 0.0f && n_steps > 1) ? 1 : 0;
++            const int32_t denoise_steps = n_steps - preview_base;
+             for (int32_t k = 1; k <= r.previews; ++k) {
+-                const int32_t at = (int32_t)((int64_t)n_steps * k / (r.previews + 1));
+-                if (at >= 1 && at < n_steps &&
++                const int32_t at = preview_base + (int32_t)((int64_t)denoise_steps * k / (r.previews + 1));
++                if (at > preview_base && at < n_steps &&
+                     (ln.preview_at.empty() || ln.preview_at.back() != at))
+                     ln.preview_at.push_back(at);
+             }
+diff --git a/core/server/images.cpp b/core/server/images.cpp
+index c19074463..ead93d1b2 100644
+--- a/core/server/images.cpp
++++ b/core/server/images.cpp
+@@ -929,7 +929,8 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
+                                         "\": it names a picture this request did not upload");
+             return RAD_E_INVAL;
+         }
+-        std::string tmpl = edit && !init_only && !outfill.w ? info.tmpl_edit : info.tmpl_text;
++        const bool use_edit_tmpl = edit && !init_only && !outfill.w;
++        std::string tmpl = use_edit_tmpl ? info.tmpl_edit : info.tmpl_text;
+         if (edit && !init_only) {
+             std::string imgs;
+             for (size_t i = 0; i < items.size(); ++i) {
+@@ -1001,7 +1002,7 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
+             out->media = std::move(pm);
+         }
+         /* The fixed turn the generator drops; the prompt must start with it. */
+-        const std::string& dp = (edit && !outfill.w && !info.drop_prefix_edit.empty())
++        const std::string& dp = (use_edit_tmpl && !info.drop_prefix_edit.empty())
+                                     ? info.drop_prefix_edit
+                                     : info.drop_prefix;
+         const auto drop = deps_.tok->encode(dp, false, true);
+diff --git a/tests/gen_test.cpp b/tests/gen_test.cpp
+index 66a226517..fa8e04b17 100644
+--- a/tests/gen_test.cpp
++++ b/tests/gen_test.cpp
+@@ -572,6 +572,50 @@ TEST(a_request_runs_its_conditioning_its_steps_its_previews_and_its_images_in_or
+     CHECK_EQ(f.drv.queued(), (int64_t)0);
+ }
+ 
++/* Img2img (strength > 0) prepends a dummy init step before the actual denoising steps. Previews
++ * must never fire on dummy step 0 (which runs on pure noise before source compositing). */
++TEST(img2img_previews_skip_dummy_init_step_zero) {
++    auto run_case = [](int steps, float strength, int previews, const char* expected_kinds, size_t expected_images) {
++        GenFixture f;
++        f.build();
++        f.prog.buffers.resize(2);
++        f.prog.buffers[1].name = "lat_repaint";
++        CHECK_OK(f.start());
++        std::string why;
++        auto r = f.req(64, 64, 1);
++        r->steps = steps;
++        r->strength = strength;
++        r->previews = previews;
++        r->inpaint = true;
++        r->inp_src.w = 64;
++        r->inp_src.h = 64;
++        r->inp_src.bf16.assign(64 * 64 * 4, 0);
++        r->inp_mask.assign(16, 1.0f);
++        auto t = r->ticket;
++        REQUIRE_EQ(f.drv.submit(std::move(r), &why), (int)RAD_OK);
++        std::string kinds;
++        std::vector<gen::Image> got;
++        for (int i = 0; i < 32 && !t->finished(); ++i) {
++            const RadBatch* b = f.drv.next(i);
++            REQUIRE(b != nullptr);
++            kinds += b->gen == RAD_GEN_PASS_COND ? 'C' : b->gen == RAD_GEN_PASS_DENOISE ? 'S'
++                                                       : b->gen == RAD_GEN_PASS_DECODE ? 'D' : '?';
++            CHECK_OK(f.drv.done());
++            gen::Image im;
++            bool to = false;
++            while (t->next(&im, 0, &to)) got.push_back(std::move(im));
++        }
++        CHECK_EQ(kinds, std::string(expected_kinds));
++        REQUIRE_EQ(got.size(), expected_images);
++        for (size_t i = 0; i + 1 < got.size(); ++i) CHECK(got[i].preview);
++        CHECK(!got.back().preview);
++        CHECK_EQ(t->status(), (int)RAD_OK);
++    };
++    run_case(8, 0.25f, 2, "CSSDSD", 2);
++    run_case(4, 0.30f, 1, "CSSD", 1);
++    run_case(8, 0.75f, 2, "CSSSDSSDSSD", 3);
++}
++
+ /* Admission is in order: a request that cannot get lanes for every image blocks the requests
+  * behind it, even one that would fit, so a large request is not starved by small ones. A
+  * shutdown answers every ticket, queued or running, with the status that stopped the engine. */
+diff --git a/tests/images_test.cpp b/tests/images_test.cpp
+index f272fe107..b2ec90a77 100644
+--- a/tests/images_test.cpp
++++ b/tests/images_test.cpp
+@@ -1452,4 +1452,22 @@ TEST(null_image_and_mask_fields_on_generations_are_ignored) {
+     REQUIRE_EQ(r.status, 200);
+ }
+ 
++TEST(strength_img2img_uses_text_template_and_text_drop_prefix) {
++    if (!mm::decoder_available()) return;
++    Images s;
++    s.img.inf.drop_prefix = "SYS_GEN";
++    s.img.inf.drop_prefix_edit = "SYS_EDIT_64_LONGER_TURN";
++    s.img.inf.tmpl_text = "SYS_GEN{prompt}";
++    s.img.inf.tmpl_edit = "SYS_EDIT_64_LONGER_TURN{images}{prompt}";
++    const std::string pic = data_url(png(256, 128, 255, 255));
++    const HttpResponse r = s.post("/v1/images/edits",
++                                  { { "prompt", "enhance" },
++                                    { "image", pic },
++                                    { "strength", 0.25 } });
++    REQUIRE_EQ(r.status, 200);
++    REQUIRE_EQ(s.img.got.size(), (size_t)1);
++    CHECK_EQ(s.last().pos.n_drop, (int64_t)std::strlen("SYS_GEN"));
++    CHECK_NEAR(s.last().strength, 0.25f, 1e-6);
++}
++
+ RAD_TEST_MAIN()
+-- 
+2.53.0
+
