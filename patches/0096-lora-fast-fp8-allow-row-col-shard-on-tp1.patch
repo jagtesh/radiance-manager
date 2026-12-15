@@ -1,0 +1,126 @@
+From ad69f4d21a7e670dddc8fafdcfb69bee6116a154 Mon Sep 17 00:00:00 2001
+From: Jagtesh Chadha <27375+jagtesh@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 09:13:45 +0000
+Subject: [PATCH] lora: allow ROW/COL-sharded MXFP4 weights on tp=1 in
+ lora-fast fp8
+
+Radman: candidate
+
+Generators like Krea2 declare DiT linears with RAD_SHARD_ROW / RAD_SHARD_COL
+even when world_size == 1 (tp=1), which copy into Site::shard and caused
+lora_declare to reject all 150 MXFP4 weights under --lora-fast fp8. Since
+P.ctx.world_size == 1 and unsharded shape/k_lo/shard_hi/n_part_spans are
+already verified, drop the unnecessary x.shard == RAD_SHARD_NONE check and
+cover stacked RAD_SHARD_ROW + RAD_SHARD_COL MXFP4 sites in gen_lora_test.
+
+Neither a plugin nor the gateway can do this because generator adapter pool
+declaration runs in core/lora/declare.cpp.
+---
+ core/lora/declare.cpp   |  2 +-
+ tests/gen_lora_test.cpp | 49 ++++++++++++++++++++++++++++-------------
+ 2 files changed, 35 insertions(+), 16 deletions(-)
+
+diff --git a/core/lora/declare.cpp b/core/lora/declare.cpp
+index 93eb95cff..96ca496e3 100644
+--- a/core/lora/declare.cpp
++++ b/core/lora/declare.cpp
+@@ -236,7 +236,7 @@ int lora_declare(Builder& b, const LoraDeclare& d) {
+                     if (g.op != "gemm_nt_q" || !dt || std::strcmp(dt, "mxfp4a8") != 0 ||
+                         g.ranged_key != "M" || !g.base.get_i("K", &gk) || !g.base.get_i("N", &gn) ||
+                         gk != x.K_r || gn != x.N_r) { ok = false; break; }
+-                    if (x.shard != RAD_SHARD_NONE || x.k_lo != 0 || x.N_r <= 0 || x.K_r <= 0 ||
++                    if (x.k_lo != 0 || x.N_r <= 0 || x.K_r <= 0 ||
+                         (x.N_r % 128) != 0 || (x.K_r % 128) != 0 ||
+                         !x.parts_resolved || x.parts.empty()) { ok = false; break; }
+                     const int oa = opd_index(g, "a"), oas = opd_index(g, "a_scale"), oy = opd_index(g, "y");
+diff --git a/tests/gen_lora_test.cpp b/tests/gen_lora_test.cpp
+index 94e89cc9d..08bfa5126 100644
+--- a/tests/gen_lora_test.cpp
++++ b/tests/gen_lora_test.cpp
+@@ -1323,17 +1323,28 @@ TEST(lora_fast_fp8_promotes_affine_mxfp4_site) {
+         b.program().generator.layout = RAD_GEN_LAYOUT_JOINT_STEP;
+         const RadEncoding mx = rad_enc_affine(RAD_FP4E2M1, RAD_E8M0, 1, 32);
+         b.set_sources([mx](const std::string& name, const Program&, WeightSource* ws) {
+-            if (name != "dit.0.o.weight" &&
+-                name != "transformer.transformer_blocks.0.attn.to_out.0.weight")
+-                return RAD_E_NOTFOUND;
+-            ws->enc = mx;
+-            ws->rank = 2;
+-            ws->shape[0] = 256;
+-            ws->shape[1] = 256;
+-            return RAD_OK;
++            if (name == "transformer.transformer_blocks.0.attn.to_q.weight" ||
++                name == "transformer.transformer_blocks.0.attn.to_k.weight") {
++                ws->enc = mx;
++                ws->rank = 2;
++                ws->shape[0] = 128;
++                ws->shape[1] = 256;
++                return RAD_OK;
++            }
++            if (name == "dit.0.qkv.weight" || name == "dit.0.o.weight" ||
++                name == "transformer.transformer_blocks.0.attn.to_out.0.weight") {
++                ws->enc = mx;
++                ws->rank = 2;
++                ws->shape[0] = 256;
++                ws->shape[1] = 256;
++                return RAD_OK;
++            }
++            return RAD_E_NOTFOUND;
+         });
+         REQUIRE_EQ(AR::lora_names((RadBuilder*)&b, "transformer.", AR::kLoraDiffusionSpellings,
+-                                  { { "blocks.#.attn.out_proj", "transformer_blocks.#.attn.to_out.0" } }),
++                                  { { "blocks.#.attn.qkv", "transformer_blocks.#.attn.to_q", 0, 128, 0 },
++                                    { "blocks.#.attn.qkv", "transformer_blocks.#.attn.to_k", 128, 256, 0 },
++                                    { "blocks.#.attn.out_proj", "transformer_blocks.#.attn.to_out.0" } }),
+                    RAD_OK);
+ 
+         AR::Names nm("");
+@@ -1341,14 +1352,22 @@ TEST(lora_fast_fp8_promotes_affine_mxfp4_site) {
+         a.q = AR::decl_b((RadBuilder*)&b, "act.q", RAD_F8E4M3, { g.max_tok, 256 });
+         a.s = AR::decl_b((RadBuilder*)&b, "act.s", RAD_F32, { g.max_tok, 2 });
+         a.x = AR::decl_b((RadBuilder*)&b, "act.x", RAD_BF16, { g.max_tok, 256 });
++        const rad_buf y_qkv = AR::decl_b((RadBuilder*)&b, "act.y_qkv", RAD_BF16, { g.max_tok, 256 });
+         const rad_buf y = AR::decl_b((RadBuilder*)&b, "act.y", RAD_BF16, { g.max_tok, 256 });
+-        REQUIRE(a.q && a.s && a.x && y);
++        REQUIRE(a.q && a.s && a.x && y_qkv && y);
+ 
+-        AR::LinearQ lin{};
+-        REQUIRE_EQ(lin.declare((RadBuilder*)&b, nm, g, "dit.0.o", 256, 256, RAD_SHARD_NONE,
++        AR::LinearQ qkv{}, lin{};
++        REQUIRE_EQ(qkv.declare((RadBuilder*)&b, nm, g, "dit.0.qkv", 256, 256, RAD_SHARD_ROW,
++                               AR::grp_layer(0),
++                               { "transformer.transformer_blocks.0.attn.to_q.weight",
++                                 "transformer.transformer_blocks.0.attn.to_k.weight" },
++                               a, y_qkv, 0, { 128, 128 }),
++                   RAD_OK);
++        REQUIRE_EQ(lin.declare((RadBuilder*)&b, nm, g, "dit.0.o", 256, 256, RAD_SHARD_COL,
+                                AR::grp_layer(0),
+                                { "transformer.transformer_blocks.0.attn.to_out.0.weight" }, a, y),
+                    RAD_OK);
++        REQUIRE(qkv.mx && qkv.w && qkv.ws && qkv.wref);
+         REQUIRE(lin.mx && lin.w && lin.ws && lin.wref);
+ 
+         LoraConfig cfg;
+@@ -1370,8 +1389,8 @@ TEST(lora_fast_fp8_promotes_affine_mxfp4_site) {
+     std::vector<lora::Site> fp8_sites;
+     rad_weight wc = 0, ws = 0, wr = 0;
+     run_declare(LoraConfig::LoraFast::Fp8, &fp8_prog, &fp8_sites, &wc, &ws, &wr);
+-    REQUIRE_EQ(fp8_prog.fp8_merge_pools.size(), (size_t)1);
+-    REQUIRE_EQ(fp8_prog.fp8_merge_sites.size(), (size_t)1);
++    REQUIRE_EQ(fp8_prog.fp8_merge_pools.size(), (size_t)2);
++    REQUIRE_EQ(fp8_prog.fp8_merge_sites.size(), (size_t)2);
+     CHECK(fp8_prog.lora_pools.empty());
+     CHECK(fp8_prog.weights[wc].replaced_fp8);
+     CHECK(fp8_prog.weights[ws].replaced_fp8);
+@@ -1382,7 +1401,7 @@ TEST(lora_fast_fp8_promotes_affine_mxfp4_site) {
+     run_declare(LoraConfig::LoraFast::On, &on_prog, &on_sites, &wc, &ws, &wr);
+     CHECK(on_prog.fp8_merge_pools.empty());
+     CHECK(on_prog.fp8_merge_sites.empty());
+-    CHECK_EQ(on_prog.lora_pools.size(), (size_t)1);
++    CHECK_EQ(on_prog.lora_pools.size(), (size_t)2);
+     CHECK(!on_prog.weights[wc].replaced_fp8);
+ }
+ 
+-- 
+2.53.0
+
