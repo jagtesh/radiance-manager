@@ -27,10 +27,12 @@ int     radium_leaky_relu(const RadArgs*, RadStream);
 int     radium_scale_add(const RadArgs*, RadStream);
 int     radium_lora_expand_mm(const RadArgs*, RadStream);
 int     radium_attn_dense_h384(const RadArgs*, RadStream);
+int     radium_mxfp4_merge_fp8(const RadArgs*, RadStream);
 }
 
 #define ROW(a) (a), (int)(sizeof(a) / sizeof((a)[0]))
 #define P_INT(k) { (k), RAD_P_INT, RAD_REQUIRED, 0 }
+#define P_INTO(k) { (k), RAD_P_INT, RAD_OPTIONAL, 0 }
 #define P_STR(k) { (k), RAD_P_STR, RAD_REQUIRED, 0 }
 #define P_F64O(k) { (k), RAD_P_F64, RAD_OPTIONAL, 0 }
 #define C_LE(k, v) { (k), RAD_C_LE, (long long)(v), nullptr }
@@ -61,6 +63,16 @@ const RadParamSpec pLeaky[] = { P_INT("M"), P_INT("n"), P_STR("dtype"), P_F64O("
 const RadParamSpec pScaleAdd[] = { P_INT("M"), P_INT("n"), P_STR("dtype"), P_F64O("scale") };
 const RadOperandSpec oUnary[] = { { "x", RAD_OPD_IN, 0 }, { "y", RAD_OPD_OUT, 0 } };
 const RadOperandSpec oScaleAdd[] = { { "x", RAD_OPD_IN, 0 }, { "r", RAD_OPD_IN, 0 }, { "y", RAD_OPD_OUT, 0 } };
+const RadParamSpec pMxfp4MergeFp8[] = {
+    P_INT("N"), P_INT("K"), P_INTO("R"), P_INTO("n_lokr"),
+    P_INTO("row_offset"), P_INTO("seed_lo"), P_INTO("seed_hi"), P_INTO("stochastic"),
+};
+const RadOperandSpec oMxfp4MergeFp8[] = {
+    { "mx_codes", RAD_OPD_IN, 0 },  { "mx_scales", RAD_OPD_IN, 0 },
+    { "lora_b", RAD_OPD_IN, 1 },    { "lora_a", RAD_OPD_IN, 1 },
+    { "lokr_desc", RAD_OPD_IN, 1 }, { "lokr_w1", RAD_OPD_IN, 1 }, { "lokr_w2", RAD_OPD_IN, 1 },
+    { "out_w", RAD_OPD_OUT, 0 },    { "out_s", RAD_OPD_OUT, 0 },
+};
 
 const RadOpSchema kSchemas[] = {
     { "lora_shrink_offset", ROW(pLoraShrinkOffset), ROW(oLoraShrink),
@@ -74,6 +86,9 @@ const RadOpSchema kSchemas[] = {
     { "scale_add", ROW(pScaleAdd), ROW(oScaleAdd),
       "y = x * scale + r (scale 1 when absent): the product and the sum in f32, unfused, "
       "rounded once into y. A residual through its scale." },
+    { "mxfp4_merge_fp8", ROW(pMxfp4MergeFp8), ROW(oMxfp4MergeFp8),
+      "decode OCP MXFP4 base weight + FP32 LoKr + FP32 LoRA, quantise per 128x128 block to "
+      "OCP E4M3FN directly in r4d.fp8.frag layout with BF16 block scales." },
 };
 
 const RadConstraint cLoraShrink[] = {
@@ -95,6 +110,9 @@ const RadConstraint cLoraExpandMm[] = {
 };
 const RadConstraint cAttnDenseH384[] = {
     C_EQ("head_dim", 384), C_EQ("gqa", 1), C_EQ("causal", 0), C_IN("dtype", "bf16"),
+};
+const RadConstraint cMxfp4MergeFp8[] = {
+    C_GE("N", 128), C_DIV("N", 128), C_GE("K", 128), C_DIV("K", 128),
 };
 
 const RadKernelInfo kRows[] = {
@@ -144,6 +162,12 @@ const RadKernelInfo kRows[] = {
       "bf16 operands, f32 accumulate, one bf16 rounding",
       RAD_DOMAIN_DEVICE, kPrioTiled, ROW(cAttnDenseH384), NOTUNE,
       nullptr, nullptr, radium_attn_dense_h384, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, 0 },
+    { "mxfp4_merge_fp8_gfx12", "mxfp4_merge_fp8", "gemm",
+      "fuse MXFP4 base weight + FP32 LoKr + FP32 LoRA into 128x128 block-scaled E4M3FN fragment layout",
+      "N and K positive multiples of 128",
+      "row-major MXFP4 codes+scales, optional FP32/BF16 LoRA & LoKr, fragment-order F8E4M3 + BF16 block scales",
+      RAD_DOMAIN_DEVICE, kPrioOnly, ROW(cMxfp4MergeFp8), NOTUNE,
+      nullptr, nullptr, radium_mxfp4_merge_fp8, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, 0 },
 };
 
 }  // namespace

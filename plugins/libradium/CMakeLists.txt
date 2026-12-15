@@ -18,5 +18,5 @@ endif()
 
 rad_add_plugin(libradium kernels
   SOURCES radium_rows.cpp
-  HIP_SOURCES radium_lokr.hip radium_elem.hip radium_lora_mm.hip radium_attn_wide.hip
+  HIP_SOURCES radium_lokr.hip radium_elem.hip radium_lora_mm.hip radium_attn_wide.hip radium_fp8_merge.hip
   GPU_TARGETS ${RADIUM_GPU_TARGETS})
