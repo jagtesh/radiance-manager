@@ -1,0 +1,276 @@
+From bfbc12b20ec5aa16fd160dd477c63d5821b4ece7 Mon Sep 17 00:00:00 2001
+From: radman <radman@localhost>
+Date: Tue, 15 Dec 2026 06:56:25 +0000
+Subject: [PATCH] lora: guard adapter DMA streams, drain/cleanup on failure,
+ and validate combined strength
+
+Radman: candidate
+
+Only core/engine_lora.cpp owns the LoRA/LoKr upload stream lifecycle,
+slot state publication, TpStepLock boundaries, and per-request adapter
+combination merging; neither plugins nor gateway can guard those engine
+boundaries.
+
+1. Acquire TpStepLock around run_rank_copy_stream (lora_copy,
+   lora_copy_r_scale) and around per-rank copy_full_lokr streams so
+   sibling TpCardPause VMM remaps cannot run concurrently with adapter
+   H2D DMA writes.
+2. Refuse non-generator Engine::lora_load with RAD_E_STATE while the
+   engine is parked or parking.
+3. Call fatal() if rad_stream_sync fails in run_rank_copy_stream so
+   host staging vectors are never freed while card DMA may still read
+   them.
+4. Clear lora_slot_state_ inside unload_slot, call unload_slot() on
+   lora_copy failure as well as copy_full_lokr failure, clear active
+   LoKr/rused state on r_scale copy failure, and only populate
+   lora_slot_state_ after all rank uploads succeed.
+5. Validate summed combined strength within [-16, 16] after folding
+   duplicate adapter names in a request, with unit tests.
+---
+ core/engine_lora.cpp                 | 118 +++++++++++++++++----------
+ tests/generator_lora_engine_test.cpp |  56 +++++++++++++
+ 2 files changed, 133 insertions(+), 41 deletions(-)
+
+diff --git a/core/engine_lora.cpp b/core/engine_lora.cpp
+index 52f22dde1..2b4a82f52 100644
+--- a/core/engine_lora.cpp
++++ b/core/engine_lora.cpp
+@@ -233,6 +233,10 @@ int Engine::lora_load(const std::string& name, const std::string& dir, std::stri
+         unloaded_gen_adapters_.erase(name);
+         return RAD_OK;
+     }
++    if (parked() || hold_req_.load(std::memory_order_acquire)) {
++        *err = "this model is parked or parking; retry after it resumes";
++        return RAD_E_STATE;
++    }
+     /* A slot that is still cooling (lora/slots.h) is waited for here rather than answered with a
+      * retry: the step loop goes round idle or busy, so the wait is milliseconds, and a hot swap
+      * (unload, then load at once) would otherwise fail under traffic. Only other loads wait on
+@@ -277,13 +281,16 @@ int Engine::lora_load(const std::string& name, const std::string& dir, std::stri
+ 
+ template <class Fn>
+ static int run_rank_copy_stream(size_t ri, int device, int slot, const char* what, std::string* err, Fn&& fn) {
++    TpStepLock step_lock({ device }, true);
+     if (rad_dev_set(device) < 0) { *err = fmt("rank %zu: cannot bind its device", ri); return RAD_E_DEVICE; }
+     RadStream st{};
+     if (rad_stream_create(&st, 0) < 0) { *err = fmt("rank %zu: no copy stream", ri); return RAD_E_DEVICE; }
+-    int rc = fn(st);
++    const int rc = fn(st);
+     const int sy = rad_stream_sync(st);
++    if (sy < 0)
++        fatal("lora: rank %zu %s copy stream into slot %d did not drain (%s); refusing to free host buffers under the card",
++              ri, what, slot, rad_strerror(sy));
+     rad_stream_destroy(st);
+-    if (rc >= 0 && sy < 0) rc = RAD_E_DEVICE;
+     if (rc < 0 && err->empty()) *err = fmt("rank %zu: %s into slot %d failed", ri, what, slot);
+     return rc;
+ }
+@@ -673,7 +680,13 @@ int Engine::gen_lora_request(const std::vector<LoraUse>& uses_in, int32_t* slot,
+         by[u.name] += u.weight;
+     }
+     std::vector<LoraUse> uses;
+-    for (const auto& [n, w] : by) if (w != 0.0) uses.push_back({ n, w });
++    for (const auto& [n, w] : by) {
++        if (!std::isfinite(w) || std::fabs(w) > 16.0) {
++            *err = fmt("adapter '%s': combined strength %g is outside [-16, 16]", n.c_str(), w);
++            return RAD_E_INVAL;
++        }
++        if (w != 0.0) uses.push_back({ n, w });
++    }
+     if (uses.empty()) {
+         if (!validate_only) return RAD_OK;
+         *err = "expected a nonzero adapter combination";
+@@ -753,7 +766,18 @@ int Engine::gen_lora_request(const std::vector<LoraUse>& uses_in, int32_t* slot,
+                             lora::fill_r_scale(st.rank_adapter[ri][p], slot_weights, &r_scales[ri][p]);
+                 }
+                 const int crc = lora_copy_r_scale((int)i, r_scales, err);
+-                if (crc < 0) { st = LoraSlotState{}; return crc; }
++                if (crc < 0) {
++                    st = LoraSlotState{};
++                    const size_t S = (size_t)cfg_.lora.slots();
++                    for (auto& rp : ranks_) {
++                        Program& P = rp->program;
++                        for (LokrPool& lp : P.lokr_pools)
++                            if (i < lp.active.size()) lp.active[i] = 0;
++                        for (size_t p = 0; p * S + i < P.lora_rused.size(); ++p)
++                            P.lora_rused[p * S + i] = 0;
++                    }
++                    return crc;
++                }
+                 /* Preserve st.base_adapters and st.rank_adapter so re-enabling a zeroed adapter
+                  * also hits this fast path. */
+                 st.combo_key = key;
+@@ -918,12 +942,59 @@ int Engine::gen_lora_request(const std::vector<LoraUse>& uses_in, int32_t* slot,
+         return RAD_OK;
+     }
+ 
++    /* A slot whose uploads or full LoKr factors did not reach every rank is never published.
++     * Leave no rank marking its modules active or its pools' ranks used, and clear slot cache
++     * state so nothing of the half-loaded combination survives into the slot's next load. */
++    auto unload_slot = [&] {
++        const size_t S = (size_t)cfg_.lora.slots();
++        for (auto& rp : ranks_) {
++            Program& P = rp->program;
++            for (LokrPool& lp : P.lokr_pools)
++                if ((size_t)sl < lp.active.size()) lp.active[(size_t)sl] = 0;
++            for (size_t p = 0; p * S + (size_t)sl < P.lora_rused.size(); ++p)
++                P.lora_rused[p * S + (size_t)sl] = 0;
++        }
++        if (sl >= 0 && (size_t)sl < lora_slot_state_.size())
++            lora_slot_state_[(size_t)sl] = LoraSlotState{};
++    };
++
+     const auto t_upload0 = std::chrono::steady_clock::now();
+-    RAD_TRY(lora_copy(sl, packed, err, &replacements));
++    if (const int rc = lora_copy(sl, packed, err, &replacements); rc < 0) {
++        unload_slot();
++        return rc;
++    }
+     const auto t_upload1 = std::chrono::steady_clock::now();
+ 
++    /* The ranks each pool takes in this slot, before a pass can name the slot (the publish). */
++    for (size_t ri = 0; ri < ranks_.size(); ++ri) {
++        Program& P = ranks_[ri]->program;
++        const size_t S = (size_t)cfg_.lora.slots();
++        for (size_t p = 0; p < P.lora_pools.size() && p < packed[ri].size(); ++p)
++            if (p * S + (size_t)sl < P.lora_rused.size())
++                P.lora_rused[p * S + (size_t)sl] = packed[ri][p].empty ? 0 : (int32_t)packed[ri][p].r_used;
++    }
++    const auto t_lokr = std::chrono::steady_clock::now();
++    for (auto& rp : ranks_) {
++        int rc = RAD_OK;
++        {
++            TpStepLock step_lock({ rp->device }, true);
++            if (rad_dev_set(rp->device) < 0) {
++                rc = RAD_E_DEVICE;
++            } else {
++                RadStream st{};
++                if (rad_stream_create(&st, 0) < 0) {
++                    *err = "no copy stream for the full LoKr factors";
++                    rc = RAD_E_DEVICE;
++                } else {
++                    rc = lora::copy_full_lokr(rp->program, sl, ss, st, err);
++                    rad_stream_destroy(st);
++                }
++            }
++        }
++        if (rc < 0) { unload_slot(); return rc; }
++    }
+     /* Retain ONLY the tiny rank->adapter map (~120 KiB total, 0 B of A/B) for future in-place
+-     * r_scale updates. */
++     * r_scale updates once every rank's uploads succeeded. */
+     if (sl >= 0 && (size_t)sl < lora_slot_state_.size()) {
+         LoraSlotState& st = lora_slot_state_[(size_t)sl];
+         st = LoraSlotState{};
+@@ -941,41 +1012,6 @@ int Engine::gen_lora_request(const std::vector<LoraUse>& uses_in, int32_t* slot,
+             }
+         }
+     }
+-
+-    /* The ranks each pool takes in this slot, before a pass can name the slot (the publish). */
+-    for (size_t ri = 0; ri < ranks_.size(); ++ri) {
+-        Program& P = ranks_[ri]->program;
+-        const size_t S = (size_t)cfg_.lora.slots();
+-        for (size_t p = 0; p < P.lora_pools.size() && p < packed[ri].size(); ++p)
+-            if (p * S + (size_t)sl < P.lora_rused.size())
+-                P.lora_rused[p * S + (size_t)sl] = packed[ri][p].empty ? 0 : (int32_t)packed[ri][p].r_used;
+-    }
+-    const auto t_lokr = std::chrono::steady_clock::now();
+-    /* A slot whose full LoKr factors did not reach every rank is never published. Leave no rank
+-     * marking its modules active or its pools' ranks used, so no state of the half-loaded
+-     * combination survives into the slot's next load. */
+-    auto unload_slot = [&] {
+-        const size_t S = (size_t)cfg_.lora.slots();
+-        for (auto& rp : ranks_) {
+-            Program& P = rp->program;
+-            for (LokrPool& lp : P.lokr_pools)
+-                if ((size_t)sl < lp.active.size()) lp.active[(size_t)sl] = 0;
+-            for (size_t p = 0; p * S + (size_t)sl < P.lora_rused.size(); ++p)
+-                P.lora_rused[p * S + (size_t)sl] = 0;
+-        }
+-    };
+-    for (auto& rp : ranks_) {
+-        if (rad_dev_set(rp->device) < 0) { unload_slot(); return RAD_E_DEVICE; }
+-        RadStream st{};
+-        if (rad_stream_create(&st, 0) < 0) {
+-            unload_slot();
+-            *err = "no copy stream for the full LoKr factors";
+-            return RAD_E_DEVICE;
+-        }
+-        const int rc = lora::copy_full_lokr(rp->program, sl, ss, st, err);
+-        rad_stream_destroy(st);
+-        if (rc < 0) { unload_slot(); return rc; }
+-    }
+     int64_t lokr_sites = 0, lokr_mx = 0;
+     for (const LokrPool& lp : ranks_[0]->program.lokr_pools) {
+         lokr_sites += lp.active[(size_t)sl] != 0;
+diff --git a/tests/generator_lora_engine_test.cpp b/tests/generator_lora_engine_test.cpp
+index 7db7a0e8a..43d6d8637 100644
+--- a/tests/generator_lora_engine_test.cpp
++++ b/tests/generator_lora_engine_test.cpp
+@@ -268,6 +268,62 @@ TEST(superset_in_place_r_scale_update_and_unload_of_zeroed_adapter) {
+     ticker.join();
+ }
+ 
++TEST(duplicate_adapter_uses_validate_combined_strength_within_bounds) {
++    tiny::TempDir dir("generator-lora-strength-sum");
++    REQUIRE(dir.ok());
++    const std::string pipeline = dir / "pipeline", library = dir / "loras";
++    REQUIRE_EQ(::mkdir(pipeline.c_str(), 0700), 0);
++    REQUIRE_EQ(::mkdir(library.c_str(), 0700), 0);
++    const std::string home = generator_test_home();
++    REQUIRE(!home.empty());
++    tiny::QwenImage shape;
++    shape.te_hidden = 128;
++    shape.te_head_dim = 32;
++    shape.te_ffn = 256;
++    REQUIRE(tiny::write_qwen_image(pipeline, shape));
++    const std::string model = dir / "tiny.rad";
++    std::string conversion_log;
++    const int conversion_status = tiny::run({RAD_E2E_CONVERT, pipeline, "-o", model, "--kernels", "libref"},
++        {std::string("RADIANCE_HOME=") + home, "ROCR_VISIBLE_DEVICES=99"},
++        &conversion_log, 60);
++    REQUIRE_EQ(conversion_status, 0);
++
++    tiny::Rng random(7);
++    const std::string key = "transformer.transformer_blocks.0.attn.to_q";
++    REQUIRE(tiny::write_safetensors(library + "/a.safetensors", {
++        tiny::noise(key + ".lora_A.weight", {1, 128}, random, 0, 1, "F32"),
++        tiny::noise(key + ".lora_B.weight", {128, 1}, random, 0, 1, "F32")}));
++
++    rad::Config config;
++    config.model = model;
++    config.radiance_home = home;
++    config.kernel_hierarchy = {"libref"};
++    config.accept_reference_kernels = true;
++    config.max_seqs = 2;
++    config.max_ctx = 2048;
++    config.image_gen_max_pixels = 64 * 64;
++    config.prefix_cache = false;
++    config.lora.dir = library;
++    config.lora.max_rank = 2;
++    config.lora.max_loras = 1;
++    rad::Engine engine(std::move(config));
++    REQUIRE_EQ(engine.start(), RAD_OK);
++
++    std::string why;
++    CHECK_EQ(engine.gen_lora_validate({{"a", 10.0}, {"a", 10.0}}, &why), RAD_E_INVAL);
++    CHECK(why.find("combined strength") != std::string::npos);
++    why.clear();
++    CHECK_EQ(engine.gen_lora_validate({{"a", -9.0}, {"a", -9.0}}, &why), RAD_E_INVAL);
++    CHECK(why.find("combined strength") != std::string::npos);
++    CHECK_EQ(engine.gen_lora_validate({{"a", 8.0}, {"a", 8.0}}, &why), RAD_OK);
++    CHECK_EQ(engine.gen_lora_validate({{"a", 5.0}, {"a", -5.0}}, &why), RAD_E_INVAL);
++    int32_t slot = -1;
++    std::shared_ptr<void> hold;
++    std::string note;
++    CHECK_EQ(engine.gen_lora_acquire({{"a", 5.0}, {"a", -5.0}}, &slot, &hold, &note, &why), RAD_OK);
++    CHECK_EQ(slot, -1);
++}
++
+ int main(int argc, char** argv) {
+     ::setenv("ROCR_VISIBLE_DEVICES", "99", 1);
+     ::setenv("RADIANCE_HOST_VRAM_MIB", "2048", 1);
+-- 
+2.53.0
+

@@ -83,3 +83,4 @@
 0087-upscale-lanczos.patch
 0088-image-mapping.patch
 0089-vmm-disable-spares-and-card-pauses.patch
+0090-lora-upload-safety-and-strength-sum.patch
