@@ -1,0 +1,1238 @@
+From 4aeafa3634974e8ea95a236ad253131afd8ab834 Mon Sep 17 00:00:00 2001
+From: Jagtesh Chadha <27375+jagtesh@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 08:42:10 +0000
+Subject: [PATCH] server: overlap remote image encode/VAE with parked restore
+
+Radman: candidate
+
+Run remote /encode and /vae HTTP requests concurrently when an image request
+issues multiple remote calls, and start stateless remote image preparation in
+Front::forward / Front::forward_waiting alongside lease() so parked-model
+restore on the GPU overlaps network I/O to the remote encoder/VAE.
+
+Neither a plugin nor the gateway can do this: the gateway sees only the public
+HTTP route (after request body forwarding) and cannot prepare engine-internal
+gen::Request conditioning tensors or hook into Front::lease() wakeups, while
+plugins run inside the loaded model only after Front::attach() completes.
+---
+ core/engine_server.cpp |   2 +
+ core/server/front.cpp  |  33 ++-
+ core/server/front.h    |   6 +-
+ core/server/http.h     |   2 +
+ core/server/images.cpp | 480 +++++++++++++++++++++++++++++------------
+ core/server/server.h   |   4 +
+ tests/front_test.cpp   | 140 ++++++++++++
+ tests/images_test.cpp  | 185 ++++++++++++++++
+ 8 files changed, 707 insertions(+), 145 deletions(-)
+
+diff --git a/core/engine_server.cpp b/core/engine_server.cpp
+index b1f6b198e..f611147dc 100644
+--- a/core/engine_server.cpp
++++ b/core/engine_server.cpp
+@@ -1489,6 +1489,8 @@ int Engine::run_server() {
+     /* With slots the upload that woke this model runs as soon as the front opens, and writes only
+      * while the engine is serving. */
+     if (cvec_slots_) serving_.store(true, std::memory_order_release);
++    if (auto prep = srv.remote_image_preparer())
++        front_->set_prepare(cfg_.served_model_name, std::move(prep));
+     front_->attach(cfg_.served_model_name, front_aliases_copy(), &srv);
+     serving_.store(true, std::memory_order_release);
+     RAD_INFO("model %s: ready", cfg_.served_model_name.c_str());
+diff --git a/core/server/front.cpp b/core/server/front.cpp
+index 271fe1217..5a0774c38 100644
+--- a/core/server/front.cpp
++++ b/core/server/front.cpp
+@@ -15,6 +15,7 @@
+ #include <cstdlib>
+ #include <ctime>
+ #include <cstring>
++#include <future>
+ #include <map>
+ #include <set>
+ 
+@@ -359,6 +360,12 @@ void Front::set_room(const std::string& name, bool room) {
+         }
+ }
+ 
++void Front::set_prepare(const std::string& name, PrepareFn fn) {
++    std::lock_guard<std::mutex> lk(mu_);
++    for (auto& p : entries_)
++        if (p->name == name && !p->removed) p->prepare = std::move(fn);
++}
++
+ void Front::update(const std::string& name, const std::vector<std::string>& aliases,
+                    int64_t wait_ms, bool required, bool cvec_names, int64_t max_model_len,
+                    const std::string& declared_caps, bool reconfigured, const LoraConfig& lora,
+@@ -1371,11 +1378,17 @@ HttpResponse Front::forward(HttpRequest q) {
+         }
+     }
+     bool open = false, cvec_names = false;
++    PrepareFn prep_fn;
+     {
+         std::lock_guard<std::mutex> lk(mu_);
+         Entry* r = routed_locked(resolve(model), ask ? &*ask : nullptr);
+         open = !r || r->state == State::Open;
+         cvec_names = r && r->cvec_names;
++        if (!open && r && r->state != State::Failed && r->prepare) {
++            const std::string canon = path_canonical(q.path);
++            if (canon == "/v1/images/generations" || canon == "/v1/images/edits")
++                prep_fn = r->prepare;
++        }
+     }
+     /* A request for a model that is not open is checked before the wait: its server would refuse
+      * the same fields once loaded, inside a stream already answered 200, and the load would be
+@@ -1386,11 +1399,19 @@ HttpResponse Front::forward(HttpRequest q) {
+     }
+     /* A streaming request for a model that is not open gets its event stream at once. */
+     const bool stream = keepalive_ms_ > 0 && wants_stream(q);
+-    if (stream && !open) return forward_waiting(std::move(q), model, ask);
++    if (stream && !open) return forward_waiting(std::move(q), model, ask, std::move(prep_fn));
++    std::future<std::shared_ptr<void>> prep_fut;
++    if (!open && prep_fn)
++        prep_fut = std::async(std::launch::async,
++                              [fn = std::move(prep_fn), req = q]() mutable { return fn(req); });
+     bool via_virtual = false;
+     const Got g = lease(model, q.path, -1, nullptr, &e, &l, &refusal, caller_is_operator(q),
+                         &via_virtual, q.closed, ask ? &*ask : nullptr);
+-    if (g != Got::Leased) return refusal;
++    if (g != Got::Leased) {
++        if (prep_fut.valid()) prep_fut.wait();
++        return refusal;
++    }
++    if (prep_fut.valid()) q.prepared = prep_fut.get();
+     serve_as(&q, model, e->name, via_virtual);
+     HttpResponse r = e->server->router().dispatch(std::move(q));
+     if (keepalive_ms_ > 0) keep_alive(r, keepalive_ms_);
+@@ -1399,13 +1420,14 @@ HttpResponse Front::forward(HttpRequest q) {
+ }
+ 
+ HttpResponse Front::forward_waiting(HttpRequest q, const std::string& model,
+-                                    const std::optional<Ask>& ask) {
++                                    const std::optional<Ask>& ask, PrepareFn prep_fn) {
+     struct Wait {
+         HttpRequest           q;
+         std::string           model;
+         std::optional<Ask>    ask;
+         std::shared_ptr<void> lease;
+         HttpResponse          inner;
++        std::future<std::shared_ptr<void>> prep;
+         bool                  relaying = false;
+         bool                  done = false;
+         uint64_t              until = 0;   /* the whole wait's end, set by the first lease() */
+@@ -1414,6 +1436,9 @@ HttpResponse Front::forward_waiting(HttpRequest q, const std::string& model,
+     w->q = std::move(q);
+     w->model = model;
+     w->ask = ask;
++    if (prep_fn)
++        w->prep = std::async(std::launch::async,
++                             [fn = std::move(prep_fn), req = w->q]() mutable { return fn(req); });
+     HttpResponse r;
+     r.status = 200;
+     r.content_type = "text/event-stream";
+@@ -1438,10 +1463,12 @@ HttpResponse Front::forward_waiting(HttpRequest q, const std::string& model,
+             return true;
+         }
+         if (g == Got::Refused) {
++            if (w->prep.valid()) w->prep.wait();
+             chunk = stream_refusal(w->q.path, refusal.body);
+             w->done = true;
+             return true;
+         }
++        if (w->prep.valid()) w->q.prepared = w->prep.get();
+         const std::string path = w->q.path;
+         serve_as(&w->q, w->model, e->name, via_virtual);
+         w->inner = e->server->router().dispatch(std::move(w->q));
+diff --git a/core/server/front.h b/core/server/front.h
+index 8064fcfb5..8a39ba333 100644
+--- a/core/server/front.h
++++ b/core/server/front.h
+@@ -153,6 +153,9 @@ public:
+     /* Called when a request needs a Cold or Parked model, or a Failed one past its retry time, and
+      * again on every wake-up while the request waits for it. It runs under the Front's lock, so it
+      * must not block or call back into the Front; the fleet queues a load. */
++    using PrepareFn = std::function<std::shared_ptr<void>(const HttpRequest&)>;
++    /* Registers a stateless request preparer (for remote image/VAE preflight while parked). */
++    void set_prepare(const std::string& name, PrepareFn fn);
+     void set_demand(std::function<void(const std::string&)> f) { demand_ = std::move(f); }
+     /* Extra JSON members for a model's /v1/models card (state detail, cards), and extra metrics
+      * text; both from the fleet. */
+@@ -327,6 +330,7 @@ private:
+         uint64_t                 waits = 0;
+         double                   wait_s = 0;
+         std::array<uint64_t, kWaitLe.size()> wait_le{};
++        PrepareFn                prepare;
+     };
+     struct KeptJob {
+         std::string id;
+@@ -370,7 +374,7 @@ private:
+     std::shared_ptr<void> lease_entry(Entry* e, const std::string& adapter = "");
+     std::shared_ptr<void> lease_quiet(Entry* e);
+     HttpResponse forward_waiting(HttpRequest q, const std::string& model,
+-                                 const std::optional<Ask>& ask);
++                                 const std::optional<Ask>& ask, PrepareFn prep_fn = {});
+     void         forward_socket(const HttpRequest& q, WsConn& c);
+     HttpResponse models(const HttpRequest& q);
+     HttpResponse health(const HttpRequest& q);
+diff --git a/core/server/http.h b/core/server/http.h
+index 990282a7c..3f31b4cea 100644
+--- a/core/server/http.h
++++ b/core/server/http.h
+@@ -56,6 +56,8 @@ struct HttpRequest {
+     /* True once the peer is gone; absent in-process. A dropped connection is a cancellation
+      * (spec §14), so every path that waits polls this. */
+     std::function<bool()> closed;
++    /* Optional pre-computed work prepared by Front before/beside lease(). */
++    std::shared_ptr<void> prepared;
+ 
+     std::string header(const std::string& k, const std::string& def = "") const;
+     std::string param(const std::string& k, const std::string& def = "") const;
+diff --git a/core/server/images.cpp b/core/server/images.cpp
+index 9241529e7..c340603f4 100644
+--- a/core/server/images.cpp
++++ b/core/server/images.cpp
+@@ -145,111 +145,156 @@ std::vector<uint8_t> on_white(const std::vector<uint8_t>& rgba, int32_t w, int32
+     return std::move(o.rgb);
+ }
+ 
+-}  /* namespace */
++gen::RemoteImage to_remote_image(const mm::FrameRGBA& pic) {
++    gen::RemoteImage vi;
++    vi.w = pic.w;
++    vi.h = pic.h;
++    vi.rgb.resize((size_t)pic.w * pic.h * 3);
++    for (size_t px = 0; px < (size_t)pic.w * pic.h; ++px)
++        for (int c = 0; c < 3; ++c) vi.rgb[px * 3 + c] = (float)pic.rgba[px * 4 + c] / 255.0f;
++    return vi;
++}
+ 
+-HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
+-    if (deps_.filter) return handle_filter(req, edit);
+-    if (deps_.upscale && !edit)
+-        return error_response(err_not_implemented("this model upscales pictures: send one to "
+-                                                  "/v1/images/edits"), req.peer);
+-    if (!deps_.upscale && (!deps_.images || !deps_.tok))
+-        return error_response(err_not_implemented(
+-            "the images API requires an image generation model; this one generates text"),
+-            req.peer);
+-    if (!deps_.upscale && edit && deps_.images->info().max_refs <= 0)
+-        return error_response(err_not_implemented("this model makes images from text only"),
+-                              req.peer);
+-    const int64_t max_refs = deps_.upscale ? 1 : deps_.images->info().max_refs;
++int parse_image_body(const HttpRequest& req, int64_t max_refs, bool edit, const OaiLimits& lim,
++                     json* body_out, std::vector<std::vector<uint8_t>>* files_out,
++                     std::vector<uint8_t>* mask_bytes_out, bool* have_mask_out, ApiError* err_out) {
++    json& body = *body_out;
++    std::vector<std::vector<uint8_t>>& files = *files_out;
++    std::vector<uint8_t>& mask_bytes = *mask_bytes_out;
++    bool& have_mask = *have_mask_out;
++    auto fail = [&](const ApiError& e) {
++        *err_out = e;
++        return -1;
++    };
+ 
+-    /* ---- the body, JSON or (an edit's usual form) multipart, as one JSON object */
+-    json body = json::object();
+-    std::vector<std::vector<uint8_t>> files;
+-    std::vector<uint8_t> mask_bytes;
+-    bool have_mask = false;
+     if (!req.form.empty()) {
+         for (const FormPart& p : req.form) {
+             if (p.name == "image" || p.name == "image[]") {
+-                if (!edit)
+-                    return error_response(err_bad("image", "pictures go to /v1/images/edits"),
+-                                          req.peer);
++                if (!edit) return fail(err_bad("image", "pictures go to /v1/images/edits"));
+                 if ((int64_t)files.size() >= max_refs)
+-                    return error_response(err_bad("image", "at most " + std::to_string(max_refs) +
+-                                                               " pictures"), req.peer);
++                    return fail(err_bad("image", "at most " + std::to_string(max_refs) + " pictures"));
+                 files.emplace_back(p.data.begin(), p.data.end());
+             } else if (p.name == "mask") {
+-                if (!edit)
+-                    return error_response(err_bad("image", "pictures go to /v1/images/edits"),
+-                                          req.peer);
++                if (!edit) return fail(err_bad("image", "pictures go to /v1/images/edits"));
+                 mask_bytes.assign(p.data.begin(), p.data.end());
+                 have_mask = true;
+             } else {
+                 if (utf8_valid_prefix(p.data) != p.data.size())
+-                    return error_response(err_bad(p.name, "expected valid UTF-8"), req.peer);
++                    return fail(err_bad(p.name, "expected valid UTF-8"));
+                 body[p.name] = form_value(p.name, p.data);
+             }
+         }
+-    } else {
+-        ApiError err;
+-        if (parse_request_object(req.body, lim_, &body, &err) < 0)
+-            return error_response(err, req.peer);
+-        if (!edit && (has_nonnull(body, "images") || has_nonnull(body, "image") ||
+-                      has_nonnull(body, "mask")))
+-            return error_response(err_bad("image", "pictures go to /v1/images/edits"), req.peer);
+-        /* An edit's pictures as JSON: `images: [{image_url: "data:..."}]` and `mask: {image_url}`
+-         * (the newer API form), or `image` as one data URL or a list. */
+-        for (const char* key : { "images", "image" }) {
+-            auto it = body.find(key);
+-            if (it == body.end()) continue;
+-            if (it->is_null()) {
+-                body.erase(it);
+-                continue;
+-            }
+-            const json& v = *it;
+-            const size_t count = v.is_array() ? v.size() : 1;
+-            if ((int64_t)(files.size() + count) > max_refs)
+-                return error_response(err_bad("image", "at most " + std::to_string(max_refs) +
+-                                                           " pictures"), req.peer);
+-            auto decode_one = [&](const json& e) -> bool {
+-                std::string u;
+-                if (!extract_image_url(e, &u)) {
+-                    err = err_bad(key, "a picture is a data: URL, or an object with an image_url");
+-                    return false;
+-                }
+-                std::vector<uint8_t> bytes;
+-                if (decode_media_url(u, key, &bytes, &err) < 0) return false;
+-                files.push_back(std::move(bytes));
+-                return true;
+-            };
+-            if (v.is_array()) {
+-                for (const json& e : v)
+-                    if (!decode_one(e)) return error_response(err, req.peer);
+-            } else {
+-                if (!decode_one(v)) return error_response(err, req.peer);
+-            }
++        return 0;
++    }
++
++    ApiError err;
++    if (parse_request_object(req.body, lim, &body, &err) < 0) return fail(err);
++    if (!edit && (has_nonnull(body, "images") || has_nonnull(body, "image") ||
++                  has_nonnull(body, "mask")))
++        return fail(err_bad("image", "pictures go to /v1/images/edits"));
++    /* An edit's pictures as JSON: `images: [{image_url: "data:..."}]` and `mask: {image_url}`
++     * (the newer API form), or `image` as one data URL or a list. */
++    for (const char* key : { "images", "image" }) {
++        auto it = body.find(key);
++        if (it == body.end()) continue;
++        if (it->is_null()) {
+             body.erase(it);
++            continue;
+         }
+-        if (auto mit = body.find("mask"); mit != body.end()) {
+-            if (mit->is_null()) {
+-                body.erase(mit);
+-            } else {
+-                std::string u;
+-                if (!extract_image_url(*mit, &u))
+-                    return error_response(err_bad("mask", "the mask is a data: URL, or an object with "
+-                                                          "an image_url"), req.peer);
+-                body.erase(mit);
+-                if (decode_media_url(u, "mask", &mask_bytes, &err) < 0)
+-                    return error_response(err, req.peer);
+-                have_mask = true;
++        const json& v = *it;
++        const size_t count = v.is_array() ? v.size() : 1;
++        if ((int64_t)(files.size() + count) > max_refs)
++            return fail(err_bad("image", "at most " + std::to_string(max_refs) + " pictures"));
++        auto decode_one = [&](const json& e) -> bool {
++            std::string u;
++            if (!extract_image_url(e, &u)) {
++                err = err_bad(key, "a picture is a data: URL, or an object with an image_url");
++                return false;
+             }
++            std::vector<uint8_t> bytes;
++            if (decode_media_url(u, key, &bytes, &err) < 0) return false;
++            files.push_back(std::move(bytes));
++            return true;
++        };
++        if (v.is_array()) {
++            for (const json& e : v)
++                if (!decode_one(e)) return fail(err);
++        } else {
++            if (!decode_one(v)) return fail(err);
+         }
++        body.erase(it);
+     }
++    if (auto mit = body.find("mask"); mit != body.end()) {
++        if (mit->is_null()) {
++            body.erase(mit);
++        } else {
++            std::string u;
++            if (!extract_image_url(*mit, &u))
++                return fail(err_bad("mask", "the mask is a data: URL, or an object with an image_url"));
++            body.erase(mit);
++            if (decode_media_url(u, "mask", &mask_bytes, &err) < 0) return fail(err);
++            have_mask = true;
++        }
++    }
++    return 0;
++}
++
++struct PreparedImageWork {
++    bool        edit = false;
++    std::string model_name;
++    std::string encoder_url;
++    std::string vae_url;
++    std::string vae_sha256;
++    bool        has_gen_lora = false;
++
++    bool        has_error = false;
++    ApiError    err;
++
++    ImgReq      r;
++    std::string requested_model;
++    std::vector<std::pair<std::string, double>> loras;
++    edit_frame::Frame frame{};
++    int         delivered_w = 0, delivered_h = 0;
++    mm::Frame   outfill_source;
++    std::vector<uint8_t> keep_px, src_px;
++    std::vector<std::shared_ptr<mm::Item>> items;
++    std::unique_ptr<gen::Request> g;
++};
++
++/* Parse, resize, and run remote conditioning/VAE encoding into a self-contained bundle.
++ * Callable off the engine thread (live_images == nullptr when info.encoder_url is non-empty). */
++std::shared_ptr<PreparedImageWork> prepare_image_work(
++    const HttpRequest& req, bool edit, const ImageGenInfo& info, const OaiLimits& lim,
++    bool has_gen_lora, IImageGen* live_images, ITokenizer* live_tok) {
++    auto prep = std::make_shared<PreparedImageWork>();
++    prep->edit = edit;
++    prep->model_name = info.name;
++    prep->encoder_url = info.encoder_url;
++    prep->vae_url = info.vae_url;
++    prep->vae_sha256 = info.vae_sha256;
++    prep->has_gen_lora = has_gen_lora;
++    auto error_response = [&](const ApiError& e, const std::string&) {
++        prep->has_error = true;
++        prep->err = e;
++        return prep;
++    };
++
++    /* ---- the body, JSON or (an edit's usual form) multipart, as one JSON object */
++    json body = json::object();
++    std::vector<std::vector<uint8_t>> files;
++    std::vector<uint8_t> mask_bytes;
++    bool have_mask = false;
++    if (ApiError err; parse_image_body(req, info.max_refs, edit, lim, &body, &files, &mask_bytes,
++                                       &have_mask, &err) < 0)
++        return error_response(err, req.peer);
+ 
+-    if (deps_.upscale) return handle_upscale(req, body, files, have_mask);
+-    const ImageGenInfo& info = deps_.images->info();
+     const char* ep = edit ? "/v1/images/edits" : "/v1/images/generations";
++    if (const auto named = body.find("model");
++        named != body.end() && named->is_string() && *named != "")
++        prep->requested_model = named->get<std::string>();
+ 
+     /* ---- the fields */
+-    ImgReq r;
++    ImgReq& r = prep->r;
+     r.edit = edit;
+     if (ApiError verr; !vet_known_fields(body, {
+             "prompt", "model", "n", "size", "quality", "background", "output_format",
+@@ -273,12 +318,12 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
+     if (!body.contains("prompt"))
+         return error_response(err_bad("prompt", "the prompt is required"), req.peer);
+     /* Runtime LoRA adapters: `loras` and <lora:...> tags, which leave the prompt. */
+-    std::vector<std::pair<std::string, double>> loras;
++    auto& loras = prep->loras;
+     {
+         std::string field, why;
+         if (parse_loras(body, &r.prompt, &loras, &field, &why) < 0)
+             return error_response(err_bad(field.c_str(), why), req.peer);
+-        if (!loras.empty() && !opt_.gen_lora_acquire)
++        if (!loras.empty() && !has_gen_lora)
+             return error_response(err_unsupported(field.c_str(), "this server was started without "
+                                                                  "adapters (--lora, --lora-dir)"),
+                                   req.peer);
+@@ -537,8 +582,9 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
+     };
+     if (mirror && (int64_t(ref_grid) * ref_grid > info.ref_area || int64_t(mult) * mult > limit))
+         return error_response(err_bad("size", "the model needs at least one grid cell"), req.peer);
+-    edit_frame::Frame frame{};
+-    int delivered_w = 0, delivered_h = 0;
++    edit_frame::Frame& frame = prep->frame;
++    int& delivered_w = prep->delivered_w;
++    int& delivered_h = prep->delivered_h;
+     if (bw > 0) {
+         r.w = (int32_t)bw;
+         r.h = (int32_t)bh;
+@@ -636,7 +682,8 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
+     }
+ 
+     /* ---- the request: prompts rendered and tokenised, pictures resized */
+-    auto g = std::make_unique<gen::Request>();
++    prep->g = std::make_unique<gen::Request>();
++    std::unique_ptr<gen::Request>& g = prep->g;
+     g->width = r.w;
+     g->height = r.h;
+     g->n = r.n;
+@@ -687,11 +734,11 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
+     g->has_neg = r.has_neg;
+     g->ticket = std::make_shared<gen::Ticket>();
+ 
+-    std::vector<std::shared_ptr<mm::Item>> items;
++    auto& items = prep->items;
+     /* With a remote encoder the conditioning's pictures go to it instead (core/gen/remote.h). */
+     std::vector<gen::RemoteImage> remote_pics;
+     const int pch = (int)info.pixel_channels;
+-    mm::Frame outfill_source;
++    mm::Frame& outfill_source = prep->outfill_source;
+     if (body.contains("outfill")) {
+         if (!edit || !info.refs_fit_output)
+             return error_response(err_unsupported("outfill", "this model has no registered outfill"), req.peer);
+@@ -732,44 +779,43 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
+         mm::resize_lanczos_rgb(source, box.w, box.h, &outfill_source);
+     }
+     const auto outfill = g->outfill;
+-    /* A picture through the remote VAE (--image-vae-url), its latent appended to the ones the
+-     * generator reads from `ext_ref_lat`: the references in order, then a repainted picture. */
+-    auto vae_encode = [&](const mm::FrameRGBA& pic, ApiError* err) -> int {
+-        gen::RemoteImage vi;
+-        vi.w = pic.w;
+-        vi.h = pic.h;
+-        vi.rgb.resize((size_t)pic.w * pic.h * 3);
+-        for (size_t px = 0; px < (size_t)pic.w * pic.h; ++px)
+-            for (int c = 0; c < 3; ++c) vi.rgb[px * 3 + c] = (float)pic.rgba[px * 4 + c] / 255.0f;
+-        gen::RemoteLatent lat;
+-        std::string why;
+-        const int s = gen::remote_vae_encode(info.vae_url, info.vae_sha256, vi, &lat, &why);
++    struct VaeJob {
++        gen::RemoteImage image;
++        int32_t          pic_w = 0;
++        int32_t          pic_h = 0;
++    };
++    std::vector<VaeJob> vae_jobs;
++    /* Validate one remote VAE latent (from --image-vae-url) and append it to `ext_ref_lat`: the
++     * references in order, then a repainted picture. */
++    auto append_vae_latent = [&](int32_t pic_w, int32_t pic_h, int s, const gen::RemoteLatent& lat,
++                                 const std::string& why, ApiError* err) -> int {
+         if (s < 0) {
+             *err = s == RAD_E_IO ? err_overloaded(why) : err_bad("image", why);
+             return s;
+         }
+         /* One downscale on both axes; the model's own channels and scale are checked below. */
+-        if (lat.w < 1 || lat.h < 1 || pic.w % lat.w || pic.h % lat.h || pic.w / lat.w != pic.h / lat.h) {
++        if (lat.w < 1 || lat.h < 1 || pic_w % lat.w || pic_h % lat.h ||
++            pic_w / lat.w != pic_h / lat.h) {
+             *err = err_bad("image", "the remote VAE returned a " + std::to_string(lat.w) + "x" +
+                                         std::to_string(lat.h) + " latent for a " +
+-                                        std::to_string(pic.w) + "x" + std::to_string(pic.h) +
++                                        std::to_string(pic_w) + "x" + std::to_string(pic_h) +
+                                         " picture");
+             return RAD_E_INVAL;
+         }
+         if (info.external_decode) {
+-            if (!gen::pack_ideogram_reference(lat, pic.w, pic.h, g->ext_ref_lat)) {
++            if (!gen::pack_ideogram_reference(lat, pic_w, pic_h, g->ext_ref_lat)) {
+                 *err = err_bad("image", "expected 128 channels at 1/16 resolution");
+                 return RAD_E_SHAPE;
+             }
+             return RAD_OK;
+         }
+-        if (!gen::raw_latent_fits(lat, pic.w, pic.h, info.vae_channels, info.vae_scale)) {
++        if (!gen::raw_latent_fits(lat, pic_w, pic_h, info.vae_channels, info.vae_scale)) {
+             *err = err_bad("image", "the remote VAE returned " + std::to_string(lat.channels) +
+                                         " channels at " + std::to_string(lat.w) + "x" +
+                                         std::to_string(lat.h) + "; this model reads " +
+                                         std::to_string(info.vae_channels) + " channels at 1/" +
+                                         std::to_string(info.vae_scale) + " of " +
+-                                        std::to_string(pic.w) + "x" + std::to_string(pic.h));
++                                        std::to_string(pic_w) + "x" + std::to_string(pic_h));
+             return RAD_E_SHAPE;
+         }
+         g->ext_ref_lat.insert(g->ext_ref_lat.end(), lat.bf16.begin(), lat.bf16.end());
+@@ -832,10 +878,8 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
+         }
+         g->refs.push_back(to_pixels(rs, pch));
+         /* A remote VAE encodes the reference the generator reads (core/gen/remote.h). */
+-        if (!info.vae_url.empty()) {
+-            ApiError err;
+-            if (vae_encode(rs, &err) < 0) return error_response(err, req.peer);
+-        }
++        if (!info.vae_url.empty())
++            vae_jobs.push_back({ to_remote_image(rs), rs.w, rs.h });
+         if (info.refs_encoder_only || outfill.w) continue;
+         mm::Frame rgb;
+         if (info.refs_fit_output && std::max(f.w, f.h) > 768) {
+@@ -862,16 +906,20 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
+             remote_pics.push_back(std::move(ri));
+             continue;
+         }
++        if (!live_images)
++            return error_response(err_internal("image generator unavailable during preparation"),
++                                  req.peer);
+         std::shared_ptr<mm::Item> it;
+         std::string why;
+-        if (deps_.images->picture(rgb, &it, &why) < 0 || !it)
++        if (live_images->picture(rgb, &it, &why) < 0 || !it)
+             return error_response(err_bad("image", "the picture could not be used: " + why),
+                                   req.peer);
+         items.push_back(std::move(it));
+     }
+     /* Repainting: the first picture at the output size, and per latent token the fraction of
+      * its ls x ls pixels the mask leaves transparent. Those are repainted, the rest kept. */
+-    std::vector<uint8_t> keep_px, src_px;
++    auto& keep_px = prep->keep_px;
++    auto& src_px = prep->src_px;
+     if (r.has_mask) {
+         mm::FrameRGBA src, msk;
+         if (mirror) {
+@@ -893,10 +941,8 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
+                 if (edit_px) g->inp_mask[(size_t)(y / ls) * lw + x / ls] += 1.0f;
+             }
+         for (float& m : g->inp_mask) m /= (float)(ls * ls);
+-        if (!info.vae_url.empty()) {
+-            ApiError err;
+-            if (vae_encode(src, &err) < 0) return error_response(err, req.peer);
+-        }
++        if (!info.vae_url.empty())
++            vae_jobs.push_back({ to_remote_image(src), src.w, src.h });
+         src_px = std::move(src.rgba);
+     } else if (init_only) {
+         /* The whole picture kept at the start (mask 0) and nothing kept after it. */
+@@ -913,14 +959,16 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
+         g->inpaint = true;
+         g->inp_src = to_pixels(src, pch);
+         g->inp_mask.assign((size_t)(r.w / (int32_t)ls) * (r.h / (int32_t)ls), 0.0f);
+-        if (!info.vae_url.empty()) {
+-            ApiError err;
+-            if (vae_encode(src, &err) < 0) return error_response(err, req.peer);
+-        }
++        if (!info.vae_url.empty())
++            vae_jobs.push_back({ to_remote_image(src), src.w, src.h });
+     }
+ 
+     auto render = [&](const std::string& prompt, const char* field, gen::Branch* out,
+                       ApiError* err) -> int {
++        if (!live_images || !live_tok) {
++            *err = err_internal("tokenizer or generator unavailable during preparation");
++            return RAD_E_STATE;
++        }
+         /* A prompt spelling the media marker would be scanned for pictures this request never
+          * uploaded, and the scan would walk off the item list: refuse the text, as the chat and
+          * embeddings paths refuse marker text (oai.cpp). */
+@@ -976,8 +1024,8 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
+                 }
+                 if (!seg.empty()) {
+                     auto ids = spans.empty()
+-                        ? deps_.tok->encode(seg, false, /*parse_special=*/true)
+-                        : deps_.tok->encode_no_special_spans(seg, false, spans);
++                        ? live_tok->encode(seg, false, /*parse_special=*/true)
++                        : live_tok->encode_no_special_spans(seg, false, spans);
+                     out->tokens.insert(out->tokens.end(), ids.begin(), ids.end());
+                 }
+             }
+@@ -1005,7 +1053,7 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
+         const std::string& dp = (use_edit_tmpl && !info.drop_prefix_edit.empty())
+                                     ? info.drop_prefix_edit
+                                     : info.drop_prefix;
+-        const auto drop = deps_.tok->encode(dp, false, true);
++        const auto drop = live_tok->encode(dp, false, true);
+         if (drop.size() > out->tokens.size() ||
+             !std::equal(drop.begin(), drop.end(), out->tokens.begin())) {
+             /* The model's own templates disagree; nothing the request did. */
+@@ -1017,7 +1065,7 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
+         while ((int64_t)out->tokens.size() - out->n_drop < info.min_tokens)
+             out->tokens.push_back(info.pad_token);
+         if (info.aux_tokens) {
+-            if (deps_.images->encode_aux(prompt, &out->aux) < 0) {
++            if (live_images->encode_aux(prompt, &out->aux) < 0) {
+                 *err = err_internal("the prompt could not be read by the model's second "
+                                     "tokenizer");
+                 return RAD_E_STATE;
+@@ -1057,14 +1105,10 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
+         return RAD_OK;
+     };
+     /* A remote encoder's conditioning (core/gen/remote.h): its rows ride in the branch, one
+-     * placeholder token a row, for the plugin's `ext_cond`. */
+-    auto remote = [&](const std::string& prompt, const char* field, gen::Branch* out,
+-                      ApiError* err) -> int {
+-        gen::RemoteRows rows;
+-        std::string why;
+-        /* A grounded edit (Krea's): the encoder reads the generator's own edit template, its
+-         * pictures' vision rows staying in the rows where the template puts them. */
+-        const bool grounded = edit && info.refs_fit_output && !remote_pics.empty();
++     * placeholder token a row, for the plugin's `ext_cond`. Run independent remote VAE and
++     * encoder calls in parallel when a request issues two or more remote HTTP calls. */
++    const bool grounded = edit && info.refs_fit_output && !remote_pics.empty();
++    auto format_remote_prompt = [&](const std::string& prompt) {
+         std::string text = prompt;
+         if (info.external_decode)
+             text = replace_all(edit && !init_only && !outfill.w ? info.tmpl_edit : info.tmpl_text,
+@@ -1078,8 +1122,11 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
+             }
+             text = replace_all(replace_all(info.tmpl_edit, "{images}", imgs), "{prompt}", prompt);
+         }
+-        const int s = gen::remote_condition(info.encoder_url, text, info.max_cond_tokens, &rows,
+-                                            &why, remote_pics, grounded);
++        return text;
++    };
++    auto apply_remote_cond = [&](const char* field, int s, gen::RemoteRows& rows,
++                                 const std::string& why, gen::Branch* out,
++                                 ApiError* err) -> int {
+         if (s < 0) {
+             *err = s == RAD_E_IO ? err_overloaded(why) : err_bad(field, why);
+             return s;
+@@ -1100,19 +1147,172 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
+         out->ext_pics = grounded ? (int32_t)remote_pics.size() : 0;
+         return RAD_OK;
+     };
++
++    struct VaeOut {
++        int               status = RAD_OK;
++        gen::RemoteLatent lat;
++        std::string       why;
++    };
++    struct CondOut {
++        int            status = RAD_OK;
++        gen::RemoteRows rows;
++        std::string    why;
++    };
++
++    const size_t n_vae = vae_jobs.size();
++    const size_t n_enc = info.encoder_url.empty() ? 0 : (r.has_neg ? 2 : 1);
++    const size_t n_remote = n_vae + n_enc;
++    std::vector<VaeOut> vae_res(n_vae);
++    CondOut pos_res, neg_res;
++    if (n_remote >= 2) {
++        std::vector<std::future<VaeOut>> vae_futs;
++        vae_futs.reserve(n_vae);
++        for (size_t i = 0; i < n_vae; ++i) {
++            vae_futs.push_back(std::async(std::launch::async, [&, i]() {
++                VaeOut o;
++                o.status = gen::remote_vae_encode(info.vae_url, info.vae_sha256,
++                                                  vae_jobs[i].image, &o.lat, &o.why);
++                return o;
++            }));
++        }
++        std::future<CondOut> pos_fut, neg_fut;
++        std::string pos_text, neg_text;
++        if (n_enc > 0) {
++            pos_text = format_remote_prompt(r.prompt);
++            pos_fut = std::async(std::launch::async, [&]() {
++                CondOut o;
++                o.status = gen::remote_condition(info.encoder_url, pos_text, info.max_cond_tokens,
++                                                 &o.rows, &o.why, remote_pics, grounded);
++                return o;
++            });
++            if (r.has_neg) {
++                neg_text = format_remote_prompt(r.negative);
++                neg_fut = std::async(std::launch::async, [&]() {
++                    CondOut o;
++                    o.status = gen::remote_condition(info.encoder_url, neg_text, info.max_cond_tokens,
++                                                     &o.rows, &o.why, remote_pics, grounded);
++                    return o;
++                });
++            }
++        }
++        /* Join every launched future before propagating any error. */
++        for (size_t i = 0; i < n_vae; ++i) vae_res[i] = vae_futs[i].get();
++        if (pos_fut.valid()) pos_res = pos_fut.get();
++        if (neg_fut.valid()) neg_res = neg_fut.get();
++    } else {
++        if (n_vae == 1)
++            vae_res[0].status = gen::remote_vae_encode(info.vae_url, info.vae_sha256,
++                                                       vae_jobs[0].image, &vae_res[0].lat,
++                                                       &vae_res[0].why);
++        if (n_enc > 0) {
++            const std::string pos_text = format_remote_prompt(r.prompt);
++            pos_res.status = gen::remote_condition(info.encoder_url, pos_text, info.max_cond_tokens,
++                                                   &pos_res.rows, &pos_res.why, remote_pics,
++                                                   grounded);
++        }
++    }
++
+     {
+         ApiError err;
+-        auto encode = info.encoder_url.empty() ? std::function<int(const std::string&, const char*,
+-                                                                   gen::Branch*, ApiError*)>(render)
+-                                               : remote;
+-        if (encode(r.prompt, "prompt", &g->pos, &err) < 0) return error_response(err, req.peer);
+-        if (r.has_neg && encode(r.negative, "negative_prompt", &g->neg, &err) < 0)
++        for (size_t i = 0; i < n_vae; ++i)
++            if (append_vae_latent(vae_jobs[i].pic_w, vae_jobs[i].pic_h, vae_res[i].status,
++                                  vae_res[i].lat, vae_res[i].why, &err) < 0)
++                return error_response(err, req.peer);
++        if (!info.encoder_url.empty()) {
++            if (apply_remote_cond("prompt", pos_res.status, pos_res.rows, pos_res.why, &g->pos,
++                                  &err) < 0)
++                return error_response(err, req.peer);
++            if (r.has_neg && apply_remote_cond("negative_prompt", neg_res.status, neg_res.rows,
++                                               neg_res.why, &g->neg, &err) < 0)
++                return error_response(err, req.peer);
++        } else {
++            if (render(r.prompt, "prompt", &g->pos, &err) < 0) return error_response(err, req.peer);
++            if (r.has_neg && render(r.negative, "negative_prompt", &g->neg, &err) < 0)
++                return error_response(err, req.peer);
++        }
++    }
++    return prep;
++}
++
++}  /* namespace */
++
++std::function<std::shared_ptr<void>(const HttpRequest&)>
++Server::make_remote_image_preparer(const ImageGenInfo& info, const OaiLimits& lim,
++                                   bool has_gen_lora) {
++    if (info.encoder_url.empty()) return {};
++    return [info, lim, has_gen_lora](const HttpRequest& req) -> std::shared_ptr<void> {
++        if (req.method != "POST") return nullptr;
++        std::string path = req.path;
++        if (const size_t q = path.find('?'); q != std::string::npos) path.resize(q);
++        std::string canon;
++        canon.reserve(path.size());
++        for (const char c : path)
++            if (c != '/' || canon.empty() || canon.back() != '/') canon += c;
++        if (canon.size() > 1 && canon.back() == '/') canon.pop_back();
++        bool edit = false;
++        if (canon == "/v1/images/edits") edit = true;
++        else if (canon != "/v1/images/generations") return nullptr;
++        if (edit && info.max_refs <= 0) return nullptr;
++        return prepare_image_work(req, edit, info, lim, has_gen_lora, nullptr, nullptr);
++    };
++}
++
++std::function<std::shared_ptr<void>(const HttpRequest&)> Server::remote_image_preparer() const {
++    if (!deps_.images || deps_.upscale || deps_.filter || deps_.images->info().encoder_url.empty())
++        return {};
++    return make_remote_image_preparer(deps_.images->info(), lim_, (bool)opt_.gen_lora_acquire);
++}
++
++HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
++    if (deps_.filter) return handle_filter(req, edit);
++    if (deps_.upscale && !edit)
++        return error_response(err_not_implemented("this model upscales pictures: send one to "
++                                                  "/v1/images/edits"), req.peer);
++    if (!deps_.upscale && (!deps_.images || !deps_.tok))
++        return error_response(err_not_implemented(
++            "the images API requires an image generation model; this one generates text"),
++            req.peer);
++    if (!deps_.upscale && edit && deps_.images->info().max_refs <= 0)
++        return error_response(err_not_implemented("this model makes images from text only"),
++                              req.peer);
++    if (deps_.upscale) {
++        json body = json::object();
++        std::vector<std::vector<uint8_t>> files;
++        std::vector<uint8_t> mask_bytes;
++        bool have_mask = false;
++        if (ApiError err; parse_image_body(req, 1, edit, lim_, &body, &files, &mask_bytes,
++                                           &have_mask, &err) < 0)
+             return error_response(err, req.peer);
++        return handle_upscale(req, body, files, have_mask);
++    }
++
++    const ImageGenInfo& info = deps_.images->info();
++    std::shared_ptr<PreparedImageWork> prep;
++    if (req.prepared) {
++        auto p = std::static_pointer_cast<PreparedImageWork>(req.prepared);
++        if (p && p->edit == edit && p->model_name == info.name &&
++            p->encoder_url == info.encoder_url && p->vae_url == info.vae_url &&
++            p->vae_sha256 == info.vae_sha256 &&
++            p->has_gen_lora == (bool)opt_.gen_lora_acquire)
++            prep = std::move(p);
+     }
++    if (!prep)
++        prep = prepare_image_work(req, edit, info, lim_, (bool)opt_.gen_lora_acquire,
++                                  deps_.images, deps_.tok);
++    if (prep->has_error) return error_response(prep->err, req.peer);
+ 
+     if (auto no = admit(1, req.peer)) return *no;
+     AdmissionGuard admission(this);
+ 
++    ImgReq& r = prep->r;
++    auto& loras = prep->loras;
++    const edit_frame::Frame frame = prep->frame;
++    const int delivered_w = prep->delivered_w, delivered_h = prep->delivered_h;
++    mm::Frame outfill_source = std::move(prep->outfill_source);
++    const auto outfill = prep->g->outfill;
++    std::vector<uint8_t> keep_px = std::move(prep->keep_px), src_px = std::move(prep->src_px);
++    auto& items = prep->items;
++    std::unique_ptr<gen::Request> g = std::move(prep->g);
+     std::shared_ptr<gen::Ticket> ticket = g->ticket;
+ 
+     /* ---- the adapters' slot, held until the request is done */
+@@ -1339,9 +1539,7 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
+         out["created"] = created;
+         /* The model that made them, spelled as chat's `model` is: the name the request reached
+          * this server by (a pool's member, §8.5), else the server's own. */
+-        const auto named = body.find("model");
+-        out["model"] = named != body.end() && named->is_string() && *named != ""
+-                           ? named->get<std::string>() : opt_.model_id;
++        out["model"] = !prep->requested_model.empty() ? prep->requested_model : opt_.model_id;
+         json data = json::array();
+         for (gen::Image& im : done) {
+             std::string b64, why;
+diff --git a/core/server/server.h b/core/server/server.h
+index 88df06fac..1c97e47c2 100644
+--- a/core/server/server.h
++++ b/core/server/server.h
+@@ -400,6 +400,10 @@ public:
+      * handed in rather than taken inside it. */
+     void note_ready(uint64_t begin_ns);
+ 
++    static std::function<std::shared_ptr<void>(const HttpRequest&)>
++    make_remote_image_preparer(const ImageGenInfo& info, const OaiLimits& lim, bool has_gen_lora);
++    std::function<std::shared_ptr<void>(const HttpRequest&)> remote_image_preparer() const;
++
+ private:
+     std::string template_default_effort_;
+     struct Generation;
+diff --git a/tests/front_test.cpp b/tests/front_test.cpp
+index 4123d3669..c0edd22de 100644
+--- a/tests/front_test.cpp
++++ b/tests/front_test.cpp
+@@ -9,6 +9,7 @@
+  * Most cases dispatch in process; discovery activity also uses a loopback listener.
+  */
+ #include "server_fakes.h"
++#include "rad_plugin.h"
+ #include "cpp-httplib/httplib.h"
+ 
+ #include "server/front.h"
+@@ -1788,4 +1789,143 @@ TEST(read_ask_ignores_null_image_and_pool_caps_merges_ref_limit_when_widening_ed
+     CHECK_EQ(c["image_max_ref_images"].get<int>(), 2);
+ }
+ 
++TEST(parked_image_prepare_overlaps_model_restore_for_sync_and_stream) {
++    auto put64 = [](std::string& b, uint64_t n) {
++        for (int i = 0; i < 8; ++i) b.push_back((char)(uint8_t)(n >> (8 * i)));
++    };
++    auto get64 = [](const std::string& b, size_t at) {
++        uint64_t n = 0;
++        for (int i = 0; i < 8; ++i) n |= (uint64_t)(uint8_t)b[at + i] << (8 * i);
++        return n;
++    };
++
++    std::atomic<int> encode_calls{ 0 };
++    httplib::Server enc;
++    enc.Post("/encode", [&](const httplib::Request& req, httplib::Response& res) {
++        encode_calls.fetch_add(1, std::memory_order_acq_rel);
++        const uint64_t mn = get64(req.body, 0);
++        (void)mn;
++        std::this_thread::sleep_for(std::chrono::milliseconds(150));
++        const uint16_t bf = rad_f32_to_bf16(1.5f);
++        const size_t rows = 2, width = 8, nbytes = rows * width * 2;
++        const json th_out = { { "positive.cond",
++                                { { "dtype", "BF16" },
++                                  { "shape", { 1, rows, width } },
++                                  { "data_offsets", { 0, nbytes } } } } };
++        const std::string m = "{}";
++        std::string h = th_out.dump();
++        h.resize((h.size() + 7) / 8 * 8, ' ');
++        std::string body;
++        put64(body, m.size());
++        body += m;
++        put64(body, h.size());
++        body += h;
++        for (size_t i = 0; i < rows * width; ++i) {
++            body.push_back((char)(bf & 0xff));
++            body.push_back((char)(bf >> 8));
++        }
++        res.set_content(body, "application/octet-stream");
++    });
++
++    const int enc_port = enc.bind_to_any_port("127.0.0.1");
++    REQUIRE(enc_port > 0);
++    std::thread enc_th([&] { enc.listen_after_bind(); });
++    struct StopEnc {
++        httplib::Server& s;
++        std::thread& t;
++        ~StopEnc() {
++            s.stop();
++            if (t.joinable()) t.join();
++        }
++    } stop_enc{ enc, enc_th };
++
++    FakeImageGen img;
++    img.inf.name = "parked-img";
++    img.inf.encoder_url = "http://127.0.0.1:" + std::to_string(enc_port) + "/encode";
++    img.inf.ext_width = 8;
++    img.inf.size_multiple = 16;
++    img.inf.latent_scale = 8;
++    img.inf.default_width = 64;
++    img.inf.default_height = 64;
++    FakeTokenizer tok;
++    Deps d;
++    d.images = &img;
++    d.tok = &tok;
++    ServerOptions so;
++    so.model_id = "parked-img";
++    so.image_model = true;
++    Server srv(d, so);
++
++    Front front(TransportOptions{}, /*keepalive_ms=*/20);
++    front.add("parked-img", {}, /*load_timeout_ms=*/30000, false);
++    auto prep = srv.remote_image_preparer();
++    REQUIRE(bool(prep));
++    front.set_prepare("parked-img", std::move(prep));
++
++    std::atomic<bool> wake_armed{ true };
++    std::thread waker;
++    struct JoinGuard {
++        std::thread& t;
++        ~JoinGuard() {
++            if (t.joinable()) t.join();
++        }
++    } join_waker{ waker };
++    front.set_demand([&](const std::string&) {
++        if (!wake_armed.exchange(false, std::memory_order_acq_rel)) return;
++        std::thread([&] {
++            std::this_thread::sleep_for(std::chrono::milliseconds(150));
++            front.attach("parked-img", {}, &srv);
++        }).swap(waker);
++    });
++
++    /* Synchronous request while parked: 150ms remote /encode overlaps 150ms model restore. */
++    {
++        HttpRequest req;
++        req.method = "POST";
++        req.path = "/v1/images/generations";
++        req.body = R"({"model":"parked-img","prompt":"cat","size":"64x64"})";
++        const auto t0 = std::chrono::steady_clock::now();
++        const HttpResponse res = front.forward(std::move(req));
++        const auto ms =
++            std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0)
++                .count();
++        REQUIRE_EQ(res.status, 200);
++        CHECK_EQ(encode_calls.load(), 1);
++        CHECK(ms < 260);
++        REQUIRE_EQ(img.got.size(), (size_t)1);
++        CHECK_EQ(img.got[0]->pos.ext.size(), (size_t)16);
++        CHECK_EQ(img.got[0]->pos.ext[0], rad_f32_to_bf16(1.5f));
++    }
++
++    if (waker.joinable()) waker.join();
++    front.detach("parked-img", 1000);
++    front.set_parked("parked-img", true);
++    encode_calls.store(0, std::memory_order_release);
++    wake_armed.store(true, std::memory_order_release);
++
++    /* Re-parked model + SSE streaming: Entry::prepare survives detach and overlaps again. */
++    {
++        HttpRequest req;
++        req.method = "POST";
++        req.path = "/v1/images/generations";
++        req.body = R"({"model":"parked-img","prompt":"cat","size":"64x64","stream":true})";
++        const auto t0 = std::chrono::steady_clock::now();
++        HttpResponse res = front.forward(std::move(req));
++        REQUIRE_EQ(res.status, 200);
++        REQUIRE(res.streaming());
++        std::string all, chunk;
++        while (res.next(chunk)) all += chunk;
++        const auto ms =
++            std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0)
++                .count();
++        CHECK_EQ(encode_calls.load(), 1);
++        CHECK(ms < 260);
++        CHECK(all.find("image_generation.completed") != std::string::npos);
++        REQUIRE_EQ(img.got.size(), (size_t)2);
++    }
++
++    if (waker.joinable()) waker.join();
++    front.detach("parked-img", 1000);
++}
++
+ RAD_TEST_MAIN()
+diff --git a/tests/images_test.cpp b/tests/images_test.cpp
+index b2ec90a77..a1b16143a 100644
+--- a/tests/images_test.cpp
++++ b/tests/images_test.cpp
+@@ -9,6 +9,8 @@
+  * and skip without it.
+  */
+ #include "server_fakes.h"
++#include "rad_plugin.h"
++#include "cpp-httplib/httplib.h"
+ #include "server/front.h"
+ #include "server/edit_frame.h"
+ #include "server/media_req.h"
+@@ -1470,4 +1472,187 @@ TEST(strength_img2img_uses_text_template_and_text_drop_prefix) {
+     CHECK_NEAR(s.last().strength, 0.25f, 1e-6);
+ }
+ 
++TEST(concurrent_remote_vae_and_encoder_calls_overlap_and_join_on_error) {
++    auto put64 = [](std::string& b, uint64_t n) {
++        for (int i = 0; i < 8; ++i) b.push_back((char)(uint8_t)(n >> (8 * i)));
++    };
++    auto get64 = [](const std::string& b, size_t at) {
++        uint64_t n = 0;
++        for (int i = 0; i < 8; ++i) n |= (uint64_t)(uint8_t)b[at + i] << (8 * i);
++        return n;
++    };
++
++    std::atomic<int> inflight{ 0 };
++    std::atomic<int> max_inflight{ 0 };
++    std::atomic<int> encode_calls{ 0 };
++    std::atomic<int> vae_calls{ 0 };
++    std::atomic<bool> fail_vae{ false };
++    auto track_enter = [&]() {
++        const int cur = inflight.fetch_add(1, std::memory_order_acq_rel) + 1;
++        int prev = max_inflight.load(std::memory_order_relaxed);
++        while (prev < cur && !max_inflight.compare_exchange_weak(prev, cur)) {}
++    };
++    struct ExitGuard {
++        std::atomic<int>& n;
++        ~ExitGuard() { n.fetch_sub(1, std::memory_order_acq_rel); }
++    };
++
++    httplib::Server srv;
++    srv.Post("/encode", [&](const httplib::Request& req, httplib::Response& res) {
++        track_enter();
++        ExitGuard eg{ inflight };
++        encode_calls.fetch_add(1, std::memory_order_acq_rel);
++        const uint64_t mn = get64(req.body, 0);
++        const json md_in = json::parse(req.body.substr(8, mn));
++        std::this_thread::sleep_for(std::chrono::milliseconds(150));
++
++        const std::string prompt = md_in.value("prompt", "");
++        const uint16_t bf = rad_f32_to_bf16(prompt.find("neg") != std::string::npos ? -2.0f : 1.0f);
++        const size_t rows = 2, width = 8, nbytes = rows * width * 2;
++        json md_out = json::object();
++        if (!md_in.value("keep_vision", true) && md_in.contains("images") &&
++            !md_in["images"].empty()) {
++            md_out["positive"] = { { "image_slots", json::array() } };
++            for (size_t i = 0; i < md_in["images"].size(); ++i)
++                md_out["positive"]["image_slots"].push_back(0);
++        }
++        json th_out = { { "positive.cond",
++                          { { "dtype", "BF16" },
++                            { "shape", { 1, rows, width } },
++                            { "data_offsets", { 0, nbytes } } } } };
++        const std::string m = md_out.dump();
++        std::string h = th_out.dump();
++        h.resize((h.size() + 7) / 8 * 8, ' ');
++        std::string body;
++        put64(body, m.size());
++        body += m;
++        put64(body, h.size());
++        body += h;
++        for (size_t i = 0; i < rows * width; ++i) {
++            body.push_back((char)(bf & 0xff));
++            body.push_back((char)(bf >> 8));
++        }
++        res.set_content(body, "application/octet-stream");
++    });
++
++    srv.Post("/vae", [&](const httplib::Request& req, httplib::Response& res) {
++        track_enter();
++        ExitGuard eg{ inflight };
++        vae_calls.fetch_add(1, std::memory_order_acq_rel);
++        const uint64_t mn = get64(req.body, 0);
++        const uint64_t hn = get64(req.body, 8 + mn);
++        const json th_in = json::parse(req.body.substr(16 + mn, hn));
++        std::this_thread::sleep_for(std::chrono::milliseconds(150));
++        if (fail_vae.load(std::memory_order_acquire)) {
++            res.status = 500;
++            res.set_content("vae failure", "text/plain");
++            return;
++        }
++        const auto& sh = th_in.at("input").at("shape");
++        const uint64_t H = sh.at(1).get<uint64_t>();
++        const uint64_t W = sh.at(2).get<uint64_t>();
++        const uint64_t C = 4, lh = H / 8, lw = W / 8, nbytes = C * lh * lw * 2;
++        const json md_out = { { "operation", "encode" }, { "vae_sha256", "test-vae-sha" } };
++        const json th_out = { { "output",
++                                { { "dtype", "BF16" },
++                                  { "shape", { 1, C, lh, lw } },
++                                  { "data_offsets", { 0, nbytes } } } } };
++        const std::string m = md_out.dump();
++        std::string h = th_out.dump();
++        h.resize((h.size() + 7) / 8 * 8, ' ');
++        std::string body;
++        put64(body, m.size());
++        body += m;
++        put64(body, h.size());
++        body += h;
++        const uint16_t bf = rad_f32_to_bf16(0.5f);
++        for (size_t i = 0; i < C * lh * lw; ++i) {
++            body.push_back((char)(bf & 0xff));
++            body.push_back((char)(bf >> 8));
++        }
++        res.set_content(body, "application/octet-stream");
++    });
++
++    const int port = srv.bind_to_any_port("127.0.0.1");
++    REQUIRE(port > 0);
++    std::thread th([&] { srv.listen_after_bind(); });
++
++    struct ServerStop {
++        httplib::Server& srv;
++        std::thread& th;
++        ~ServerStop() {
++            srv.stop();
++            if (th.joinable()) th.join();
++        }
++    } stop_guard{ srv, th };
++
++    const std::string base = "http://127.0.0.1:" + std::to_string(port);
++    Images s;
++    s.img.inf.encoder_url = base + "/encode";
++    s.img.inf.vae_url = base + "/vae";
++    s.img.inf.vae_sha256 = "test-vae-sha";
++    s.img.inf.max_refs = 2;
++    s.img.inf.ext_width = 8;
++    s.img.inf.vae_channels = 4;
++    s.img.inf.vae_scale = 8;
++    s.img.inf.size_multiple = 16;
++    s.img.inf.latent_scale = 8;
++    s.img.inf.default_width = 64;
++    s.img.inf.default_height = 64;
++    s.img.inf.ref_area = 64 * 64;
++    s.img.inf.refs_fit_output = true;
++    s.img.inf.tmpl_edit = "{images}{prompt}";
++    s.img.inf.tmpl_image = "img{n}:{image}";
++    s.img.inf.has_default_negative = true;
++    s.img.inf.default_negative = "neg default";
++    s.img.inf.default_cfg = 4.0;
++
++    if (mm::decoder_available()) {
++        const std::string pic = data_url(png(64, 64, 255, 255));
++        const auto t0 = std::chrono::steady_clock::now();
++        const HttpResponse r = s.post("/v1/images/edits",
++                                      { { "prompt", "pos prompt" },
++                                        { "size", "64x64" },
++                                        { "image", pic } });
++        const auto ms =
++            std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0)
++                .count();
++        REQUIRE_EQ(r.status, 200);
++        CHECK_EQ(vae_calls.load(), 1);
++        CHECK_EQ(encode_calls.load(), 2);
++        CHECK(max_inflight.load() >= 2);
++        CHECK(ms < 320);
++        REQUIRE_EQ(s.img.got.size(), (size_t)1);
++        CHECK_EQ(s.last().pos.ext.size(), (size_t)16);
++        CHECK_EQ(s.last().pos.ext[0], rad_f32_to_bf16(1.0f));
++        CHECK_EQ(s.last().neg.ext.size(), (size_t)16);
++        CHECK_EQ(s.last().neg.ext[0], rad_f32_to_bf16(-2.0f));
++        CHECK_EQ(s.last().ext_ref_lat.size(), (size_t)(4 * 8 * 8));
++        CHECK_EQ(s.last().ext_ref_lat[0], rad_f32_to_bf16(0.5f));
++        CHECK_EQ(inflight.load(), 0);
++
++        /* When /vae fails concurrently, every launched /encode future must be joined before exit. */
++        fail_vae.store(true, std::memory_order_release);
++        const HttpResponse r_err = s.post("/v1/images/edits",
++                                          { { "prompt", "pos prompt" },
++                                            { "size", "64x64" },
++                                            { "image", pic } });
++        CHECK_EQ(r_err.status, 429);
++        CHECK_EQ(inflight.load(), 0);
++        CHECK_EQ(vae_calls.load(), 2);
++        CHECK_EQ(encode_calls.load(), 4);
++    } else {
++        const auto t0 = std::chrono::steady_clock::now();
++        const HttpResponse r = s.post("/v1/images/generations",
++                                      { { "prompt", "pos prompt" }, { "size", "64x64" } });
++        const auto ms =
++            std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0)
++                .count();
++        REQUIRE_EQ(r.status, 200);
++        CHECK_EQ(encode_calls.load(), 2);
++        CHECK(max_inflight.load() >= 2);
++        CHECK(ms < 280);
++    }
++}
++
+ RAD_TEST_MAIN()
+-- 
+2.53.0
+

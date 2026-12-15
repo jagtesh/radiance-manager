@@ -86,3 +86,4 @@
 0090-lora-upload-safety-and-strength-sum.patch
 0091-gen-preview-ni-and-drop-prefix.patch
 0092-lora-fast-fp8-stochastic-block-merge.patch
+0093-server-overlap-remote-image-encode-and-restore.patch
