@@ -504,7 +504,7 @@ pub(crate) async fn inference_body(
         let mut plan = images::Plan::default();
         if image {
             let pictures = routing::multipart_parts(&b, &bnd).is_some_and(|(ps, _)| ps.iter().any(|p| p.name == "image" || p.name == "image[]"));
-            plan = match image_plan(&cfg, &t.model, &|k| field(&b, k).map(|v| images::form_value(&v)), pictures) {
+            plan = match image_plan(&cfg, &t, &|k| field(&b, k).map(|v| images::form_value(&v)), pictures) {
                 Ok(p) => p,
                 Err(r) => return r,
             };
@@ -563,7 +563,7 @@ pub(crate) async fn inference_body(
             let mut plan = images::Plan::default();
             if image {
                 let pictures = obj.contains_key("images") || obj.contains_key("image");
-                plan = match image_plan(&cfg, &target.model, &|k| obj.get(k).cloned(), pictures) {
+                plan = match image_plan(&cfg, &target, &|k| obj.get(k).cloned(), pictures) {
                     Ok(p) => p,
                     Err(r) => return r,
                 };
@@ -610,11 +610,22 @@ pub(crate) async fn inference_body(
 }
 
 /// The image plan for a request to `model`, or the refusal as a response.
-fn image_plan(cfg: &crate::config::Config, model: &str, field: &dyn Fn(&str) -> Option<Value>, pictures: bool) -> Result<images::Plan, Resp> {
+fn image_plan(cfg: &crate::config::Config, target: &routing::Target, field: &dyn Fn(&str) -> Option<Value>, pictures: bool) -> Result<images::Plan, Resp> {
+    let model = &target.model;
     let modes = cfg.modes(model).map_err(|e| error(StatusCode::INTERNAL_SERVER_ERROR, "configuration_error", &e))?;
-    images::plan(field, pictures, model, &modes).map_err(|r| {
+    let mut plan = images::plan(field, pictures, model, &modes).map_err(|r| {
         error(StatusCode::from_u16(r.status).unwrap_or(StatusCode::BAD_REQUEST), r.kind, &r.message)
-    })
+    })?;
+    // The engine gives width/height precedence over size, including a preset's forced size.
+    if target.params.as_ref().is_some_and(|p| p.contains_key("size")) {
+        plan.remove.extend(["width", "height"]);
+    } else {
+        let size = &cfg.model(model).default_image_size;
+        if !size.is_empty() && ["size", "width", "height"].iter().all(|k| field(k).is_none()) {
+            plan.set.push(("size", Value::String(size.clone())));
+        }
+    }
+    Ok(plan)
 }
 
 /// `pq` with its path replaced, the query kept.

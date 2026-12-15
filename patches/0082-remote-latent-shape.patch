@@ -1,0 +1,317 @@
+From 930a0a775db69f800014f7bcc4bc49cac3f22139 Mon Sep 17 00:00:00 2001
+From: radman <radman@localhost>
+Date: Mon, 14 Dec 2026 17:20:32 +0000
+Subject: [PATCH] images: refuse remote VAE latents that are not each
+ picture's, whole
+
+Radman: candidate
+
+A remote VAE reply was checked only for one whole downscale on both
+axes (core/server/images.cpp). The driver checked only that the total
+fit the plugin's `ext_ref_lat` buffer (core/gen/driver.cpp). Krea 2
+reads each picture as (h/8)(w/8) rows of 16 channels. A reply at
+another scale or channel count, or short by any value, was accepted.
+The plugin then read past the request's upload into the previous
+request's latents, or into zeros since patch 0079.
+
+The server now requires the channels and scale the plugin reads
+unpacked. For Krea 2 that is 16 at 1/8, derived from the declared
+`ext_ref_lat` width and the generator's latent geometry
+(Driver::raw_ref_latent). Ideogram's packed path keeps its own check.
+Driver::submit requires exactly every reference's latent, then the
+repainted or starting picture's, at latent_channels a 1/latent_scale
+token (ext_ref_values). That is the layout both plugins read.
+
+Only the engine knows the plugin's buffer layout. The gateway cannot
+check this.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ core/engine_server.cpp |  1 +
+ core/gen/driver.cpp    | 39 ++++++++++++++++++++
+ core/gen/driver.h      | 11 ++++++
+ core/gen/remote.h      | 12 ++++++
+ core/server/iface.h    |  3 ++
+ core/server/images.cpp | 15 +++++++-
+ tests/gen_test.cpp     | 83 ++++++++++++++++++++++++++++++++++++++++++
+ 7 files changed, 162 insertions(+), 2 deletions(-)
+
+diff --git a/core/engine_server.cpp b/core/engine_server.cpp
+index ae76d7add..879643759 100644
+--- a/core/engine_server.cpp
++++ b/core/engine_server.cpp
+@@ -1092,6 +1092,7 @@ int Engine::run_server() {
+             return RAD_E_INVAL;
+         in.vae_url = cfg_.image_vae_url;
+         in.vae_sha256 = cfg_.image_vae_sha256;
++        if (!img_gen_->raw_ref_latent(&in.vae_channels, &in.vae_scale)) in.vae_channels = in.vae_scale = 0;
+         /* A remote encoder reads the pictures in place of a vision tower (core/gen/remote.h). */
+         if (!in.encoder_url.empty()) in.max_refs = gd.max_refs;
+         in.fixed_schedule = !pg.gen_str.sigmas.empty();
+diff --git a/core/gen/driver.cpp b/core/gen/driver.cpp
+index 5e227fac4..b87c9d28e 100644
+--- a/core/gen/driver.cpp
++++ b/core/gen/driver.cpp
+@@ -178,6 +178,8 @@ int Driver::init(const Program& prog, IKVManager* kv, const std::vector<RankIO>&
+         if (prog.buffers[i].name == "ext_ref_lat" && prog.buffers[i].decl.dtype == RAD_BF16) {
+             ref_buf_ = (rad_buf)i;
+             ref_bytes_ = prog.buffers[i].bytes;
++            const RadBufDecl& rd = prog.buffers[i].decl;
++            ref_width_ = rd.rank >= 1 ? rd.shape[rd.rank - 1] : 0;
+         }
+     const Sizes z = sizes_of(prog, block_size_);
+     max_tok_   = z.T;
+@@ -283,6 +285,15 @@ int Driver::submit(std::unique_ptr<Request> r, std::string* why) {
+                                    : std::string("this model encodes its own references"));
+     if (r->ext_ref_lat.empty() && (!r->refs.empty() || r->inpaint) && takes_ext_refs())
+         return no("this model's references are encoded by a remote VAE (image-vae-url)");
++    /* Exactly every picture's latent: a short or misshapen reply would leave the plugin reading
++     * the previous request's latents, or zeros, past its end. */
++    if (!r->ext_ref_lat.empty()) {
++        const int64_t want = ext_ref_values(d, *r);
++        if (want != (int64_t)r->ext_ref_lat.size())
++            return no("the remote VAE's latents are " + std::to_string(r->ext_ref_lat.size()) +
++                      " values and the pictures need " +
++                      (want < 0 ? std::string("whole latent tokens") : std::to_string(want)));
++    }
+     for (const Branch* b : { &r->pos, &r->neg }) {
+         if (b == &r->neg && !r->has_neg) continue;
+         if (!b->ext.empty() && (!takes_external() || b->tokens.empty() ||
+@@ -348,6 +359,34 @@ int Driver::submit(std::unique_ptr<Request> r, std::string* why) {
+     return enqueue(std::move(j), std::move(r), why);
+ }
+ 
++int64_t ext_ref_values(const RadGeneratorDecl& d, const Request& r) {
++    if (d.latent_scale <= 0 || d.latent_channels <= 0) return -1;
++    int64_t n = 0;
++    auto add = [&](const Pixels& p) {
++        if (p.w <= 0 || p.h <= 0 || p.w % d.latent_scale || p.h % d.latent_scale) return false;
++        n += (int64_t)(p.w / d.latent_scale) * (p.h / d.latent_scale) * d.latent_channels;
++        return true;
++    };
++    for (const Pixels& p : r.refs)
++        if (!add(p)) return -1;
++    if (r.inpaint && !add(r.inp_src)) return -1;
++    return n;
++}
++
++bool Driver::raw_ref_latent(int32_t* channels, int32_t* scale) const {
++    if (!takes_ext_refs() || external_decode_ || ref_width_ <= 0 || decl_.latent_channels <= 0 ||
++        decl_.latent_scale <= 0 || decl_.latent_channels % ref_width_)
++        return false;
++    /* A latent token of latent_channels is a k x k patch of ref_width-channel latents. */
++    const int64_t area = decl_.latent_channels / ref_width_;
++    int64_t k = 1;
++    while (k * k < area) ++k;
++    if (k * k != area || decl_.latent_scale % k) return false;
++    *channels = (int32_t)ref_width_;
++    *scale = (int32_t)(decl_.latent_scale / k);
++    return true;
++}
++
+ void Driver::release_kv_locked(Job& j) {
+     for (int b = 0; b < 2; ++b)
+         if (j.cond[b].have_kv) {
+diff --git a/core/gen/driver.h b/core/gen/driver.h
+index 5c03fd0e6..89825a443 100644
+--- a/core/gen/driver.h
++++ b/core/gen/driver.h
+@@ -80,6 +80,12 @@ struct ImagePass {
+  * picture takes up to its `ref_area` in rows, beside 1024 rows of prompt. The joint layout keeps
+  * no cache, so its bound stays the declared one. */
+ int64_t refs_within(const RadGeneratorDecl& d, int64_t max_ctx);
++/* The bf16 values a request's `ext_ref_lat` must hold: each reference picture's latent, then the
++ * repainted or starting picture's when it has one, each (w / latent_scale) x (h / latent_scale)
++ * tokens of latent_channels, the layout every plugin reading `ext_ref_lat` takes (Krea 2 as 1/8
++ * rows of a quarter of the channels, Ideogram packed). -1 when a picture's sides are not whole
++ * latent tokens. */
++int64_t ext_ref_values(const RadGeneratorDecl& d, const Request& r);
+ 
+ class Driver final
+     : public DriverBase<Driver, detail::ImageJob, Request, detail::ImagePass, detail::I_REG_N> {
+@@ -109,6 +115,10 @@ public:
+     bool takes_external() const { return ext_buf_ != RAD_NULL_HANDLE; }
+     /* The plugin declares `ext_ref_lat`: its references' latents come from a remote VAE. */
+     bool takes_ext_refs() const { return ref_buf_ != RAD_NULL_HANDLE; }
++    /* The latent the remote VAE must return for one picture when the plugin reads it unpacked
++     * (Krea 2: `ext_ref_lat` rows of 16 channels at 1/8): its channels and pixels a latent side.
++     * False for a plugin that takes no remote latents or packs them (external_decode). */
++    bool raw_ref_latent(int32_t* channels, int32_t* scale) const;
+ 
+ private:
+     using Cond = detail::ImageCond;
+@@ -186,6 +196,7 @@ private:
+     bool                  repaints_ = false;
+     rad_buf               ref_buf_ = RAD_NULL_HANDLE;
+     int64_t               ref_bytes_ = 0;
++    int64_t               ref_width_ = 0;   /* `ext_ref_lat`'s declared row width */
+ 
+     std::vector<RadGenBatch>     gout_;
+     std::vector<RadKVGroupBatch> kout_;
+diff --git a/core/gen/remote.h b/core/gen/remote.h
+index f264d7836..183f05eec 100644
+--- a/core/gen/remote.h
++++ b/core/gen/remote.h
+@@ -64,6 +64,18 @@ int remote_condition(const std::string& url, const std::string& prompt, int64_t
+ int remote_vae_decode(const std::string& url, const std::string& sha256, int w, int h,
+                       std::vector<uint8_t>& data, std::string* why);
+ 
++/* A remote VAE's latent of a w x h picture, as a plugin that reads it unpacked takes it:
++ * `channels` channels at 1/`scale` of each side, every value present. 0 for either: only the
++ * values and a whole downscale are checked. */
++inline bool raw_latent_fits(const RemoteLatent& lat, int w, int h, int channels, int scale) {
++    if (w <= 0 || h <= 0 || lat.w < 1 || lat.h < 1 || lat.channels < 1 ||
++        lat.bf16.size() != (size_t)lat.w * lat.h * lat.channels)
++        return false;
++    if (channels > 0 && lat.channels != channels) return false;
++    if (scale > 0) return (int64_t)lat.w * scale == w && (int64_t)lat.h * scale == h;
++    return w % lat.w == 0 && h % lat.h == 0 && w / lat.w == h / lat.h;
++}
++
+ // FLUX.2 returns normalized 16px tokens. Ideogram groups four in channel-major order.
+ inline bool pack_ideogram_reference(const RemoteLatent& lat, int w, int h,
+                                     std::vector<uint16_t>& out) {
+diff --git a/core/server/iface.h b/core/server/iface.h
+index 9d0fbebf9..e3b1bf22f 100644
+--- a/core/server/iface.h
++++ b/core/server/iface.h
+@@ -697,6 +697,9 @@ struct ImageGenInfo {
+     /* --image-vae-url / --image-vae-sha256: an edit's reference pictures are encoded there. */
+     bool external_decode = false;
+     std::string vae_url, vae_sha256;
++    /* What the remote VAE must return for a picture the plugin reads unpacked (Krea 2: 16
++     * channels at 1/8 of its sides); 0: not checked here (the driver still checks the total). */
++    int32_t vae_channels = 0, vae_scale = 0;
+ 
+     /* The largest picture a request may ask for, in pixels: max_tokens latent tokens. */
+     int64_t max_output_pixels() const { return max_tokens * latent_scale * latent_scale; }
+diff --git a/core/server/images.cpp b/core/server/images.cpp
+index 8a4e1061f..21f5c426f 100644
+--- a/core/server/images.cpp
++++ b/core/server/images.cpp
+@@ -748,7 +748,7 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
+             *err = s == RAD_E_IO ? err_overloaded(why) : err_bad("image", why);
+             return s;
+         }
+-        /* One downscale on both axes; the plugin checks it is its VAE's. */
++        /* One downscale on both axes; the model's own channels and scale are checked below. */
+         if (lat.w < 1 || lat.h < 1 || pic.w % lat.w || pic.h % lat.h || pic.w / lat.w != pic.h / lat.h) {
+             *err = err_bad("image", "the remote VAE returned a " + std::to_string(lat.w) + "x" +
+                                         std::to_string(lat.h) + " latent for a " +
+@@ -761,7 +761,18 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
+                 *err = err_bad("image", "expected 128 channels at 1/16 resolution");
+                 return RAD_E_SHAPE;
+             }
+-        } else g->ext_ref_lat.insert(g->ext_ref_lat.end(), lat.bf16.begin(), lat.bf16.end());
++            return RAD_OK;
++        }
++        if (!gen::raw_latent_fits(lat, pic.w, pic.h, info.vae_channels, info.vae_scale)) {
++            *err = err_bad("image", "the remote VAE returned " + std::to_string(lat.channels) +
++                                        " channels at " + std::to_string(lat.w) + "x" +
++                                        std::to_string(lat.h) + "; this model reads " +
++                                        std::to_string(info.vae_channels) + " channels at 1/" +
++                                        std::to_string(info.vae_scale) + " of " +
++                                        std::to_string(pic.w) + "x" + std::to_string(pic.h));
++            return RAD_E_SHAPE;
++        }
++        g->ext_ref_lat.insert(g->ext_ref_lat.end(), lat.bf16.begin(), lat.bf16.end());
+         return RAD_OK;
+     };
+     /* `strength`: image to image. The picture is the starting point, not a reference: no
+diff --git a/tests/gen_test.cpp b/tests/gen_test.cpp
+index 55fc40620..dafeb364d 100644
+--- a/tests/gen_test.cpp
++++ b/tests/gen_test.cpp
+@@ -1705,6 +1705,89 @@ TEST(a_lane_freed_by_a_cancelled_request_is_reset_for_the_next) {
+     CHECK_OK(drv.done());
+ }
+ 
++/* A remote VAE's latents must be every picture's, whole: Krea 2 reads 16 channels at 1/8 of
++ * each side (a 64-channel token at 1/16 is a 2 x 2 patch of them), Ideogram the packed 1/16
++ * latent. A reply short of the pictures, or one at another scale or channel count, is refused
++ * before it can leave the plugin reading the previous request's latents past its end. */
++TEST(remote_reference_latents_must_be_each_pictures_whole) {
++    gen::RemoteLatent lat;
++    lat.w = 64;
++    lat.h = 32;
++    lat.channels = 16;
++    lat.bf16.assign(64 * 32 * 16, 0);
++    CHECK(gen::raw_latent_fits(lat, 512, 256, 16, 8));
++    CHECK(gen::raw_latent_fits(lat, 512, 256, 0, 0));
++    CHECK(!gen::raw_latent_fits(lat, 512, 256, 64, 8));    /* channels */
++    CHECK(!gen::raw_latent_fits(lat, 1024, 512, 16, 8));   /* 1/16 */
++    CHECK(!gen::raw_latent_fits(lat, 512, 255, 16, 8));
++    lat.bf16.pop_back();
++    CHECK(!gen::raw_latent_fits(lat, 512, 256, 16, 8));    /* a value short */
++    CHECK(!gen::raw_latent_fits(lat, 512, 256, 0, 0));
++
++    RadGeneratorDecl d = decl_base();
++    d.latent_channels = 64;
++    gen::Request r;
++    gen::Pixels px;
++    px.w = 512;
++    px.h = 256;
++    r.refs = { px, px };
++    CHECK_EQ(gen::ext_ref_values(d, r), (int64_t)2 * 32 * 16 * 64);
++    r.inpaint = true;
++    r.inp_src.w = 256;
++    r.inp_src.h = 256;
++    CHECK_EQ(gen::ext_ref_values(d, r), (int64_t)2 * 32 * 16 * 64 + 16 * 16 * 64);
++    r.inp_src.w = 250;
++    CHECK_EQ(gen::ext_ref_values(d, r), (int64_t)-1);
++
++    /* The driver of a Krea-shaped plugin: 16-channel rows, so 1/8 of a side. */
++    Program prog;
++    prog.generator = decl_base();
++    prog.generator.layout = RAD_GEN_LAYOUT_JOINT_STEP;
++    prog.generator.latent_channels = 64;
++    prog.generator.cond_rows = 64;
++    prog.generator.pad_multiple = 8;
++    prog.ctx.max_tok = 4096;
++    prog.ctx.max_seqs = 8;
++    prog.kv_groups.emplace_back();
++    prog.buffers.resize(2);
++    auto& ext = prog.buffers[1];
++    ext.name = "ext_ref_lat";
++    ext.decl.kind = RAD_BUF_PERSIST;
++    ext.decl.domain = RAD_DOMAIN_DEVICE;
++    ext.decl.dtype = RAD_BF16;
++    ext.decl.rank = 2;
++    ext.decl.shape[0] = 3 * 4 * 1024;
++    ext.decl.shape[1] = 16;
++    ext.bytes = 3 * 4 * 1024 * 16 * 2;
++    gen::Driver drv;
++    REQUIRE_EQ(drv.init(prog, nullptr, { gen::Driver::RankIO{} }), (int)RAD_OK);
++    int32_t ch = 0, scale = 0;
++    REQUIRE(drv.raw_ref_latent(&ch, &scale));
++    CHECK_EQ(ch, 16);
++    CHECK_EQ(scale, 8);
++    auto edit = [&](size_t values) {
++        auto q = std::make_unique<gen::Request>();
++        q->width = 64;
++        q->height = 64;
++        q->n = 1;
++        q->pos.tokens = { 1, 2, 3 };
++        gen::Pixels ref;
++        ref.w = 32;
++        ref.h = 32;
++        ref.ch = 4;
++        ref.bf16.assign(32 * 32 * 4, 0);
++        q->refs.push_back(ref);
++        q->ext_ref_lat.assign(values, 0);
++        q->ticket = std::make_shared<gen::Ticket>();
++        std::string why;
++        return drv.submit(std::move(q), &why);
++    };
++    const size_t whole = 4 * 4 * 16;    /* 32 x 32 at 1/8, 16 channels */
++    CHECK_EQ(edit(whole - 16), (int)RAD_E_INVAL);
++    CHECK_EQ(edit(whole + 16), (int)RAD_E_INVAL);
++    CHECK_EQ(edit(whole), (int)RAD_OK);
++}
++
+ TEST(the_logit_normal_schedule_is_ideograms) {
+     const RadGeneratorDecl d = ideogram_decl();
+     for (int n : { 1, 4, 12, 30 })
+-- 
+2.53.0
+

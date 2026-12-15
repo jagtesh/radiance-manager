@@ -1,0 +1,198 @@
+From b2ca3679cd35c0430dbf47507aca456fdde374c0 Mon Sep 17 00:00:00 2001
+From: radman <radman@localhost>
+Date: Mon, 14 Dec 2026 13:49:13 +0000
+Subject: [PATCH] paging: cache Krea and Qwen Image weights in spare host RAM
+
+Radman: carry
+
+The first switch discarded reconstructible chunks even when host
+memory was available. A quick return then read the container again.
+Only the fleet pager can budget host copies and retain the mappings.
+Reserve mutable chunks first, reuse sealed copies and fall back to
+container refill when pinning is unavailable or over budget.
+---
+ core/device/paging.cpp    | 42 +++++++++++++++++++++++++++++++++++++--
+ core/device/weight_park.h |  8 ++++++++
+ core/engine.cpp           |  6 +++++-
+ tests/device_test.cpp     | 31 +++++++++++++++++++++++++++++
+ 4 files changed, 84 insertions(+), 3 deletions(-)
+ create mode 100644 core/device/weight_park.h
+
+diff --git a/core/device/paging.cpp b/core/device/paging.cpp
+index 84e9b4df2..22e1fd67a 100644
+--- a/core/device/paging.cpp
++++ b/core/device/paging.cpp
+@@ -9,8 +9,8 @@
+  *
+  * A chunk out of the card is held in host memory while the host budget allows, else written
+  * straight to a file of the disk tier through a small pinned staging ring. An allocation its owner
+- * refills (dev_page_refilled: a weights pool its container rebuilds) is never copied: its sealed
+- * chunks leave with an unmap, and a page-in maps them and hands them back to the owner to fill. Files are one per
++ * refills (dev_page_refilled: a weights pool its container rebuilds) can use spare host memory.
++ * Otherwise its sealed chunks leave with an unmap and the owner refills them on page-in. Files are one per
+  * allocation, a chunk at its own offset (sparse), O_DIRECT both ways so the page cache neither
+  * doubles them nor evicts the containers' pages for them.
+  *
+@@ -25,6 +25,7 @@
+  * most one at a time per model, and the engine is quiet).
+  */
+ #include "device.h"
++#include "weight_park.h"
+ #include "directio.h"
+ #include "../rad_internal.h"
+ 
+@@ -531,6 +532,10 @@ void dev_page_discard(int owner, const std::vector<std::pair<const void*, int64_
+ }
+ 
+ int dev_page_out(int owner, const PageOut& req, PageResult* out) {
++    return dev_page_out(owner, req, out, false);
++}
++
++int dev_page_out(int owner, const PageOut& req, PageResult* out, bool cache_weights) {
+     PageResult res;
+     struct Pick { char* base; Page* pg; size_t i; int cls; int64_t dirt; };
+     std::vector<Pick> picks;
+@@ -561,6 +566,22 @@ int dev_page_out(int owner, const PageOut& req, PageResult* out) {
+     const bool all = req.want.empty();
+     std::map<int, int64_t> left = req.want;
+     int64_t host_left = req.host_budget;
++    // Refillable chunks leave early in the sorted order. Do not let an optional
++    // copy crowd out a later mandatory one, including the last partial chunk.
++    int64_t spare = 0;
++    if (cache_weights && req.discard_elastic) {
++        auto need = left;
++        spare = host_left;
++        for (const Pick& p : picks) {
++            const int64_t n = p.pg->len(p.i);
++            if (!all) {
++                auto& bytes = need[p.pg->device];
++                if (bytes <= 0) continue;
++                bytes -= n;
++            }
++            if (p.cls == 3) spare -= n;
++        }
++    }
+     Streams st;
+     const DeviceBackend* d = be();
+ 
+@@ -604,6 +625,7 @@ int dev_page_out(int owner, const PageOut& req, PageResult* out) {
+          * page-out fails with RAD_E_NOMEM. */
+         bool remapped = false;
+         for (Job& j : batch) {
++            if (j.committed) { remapped = true; continue; }
+             if (!j.fresh) continue;
+             rad_dev_set(j.p.pg->device);
+             const int64_t n = j.p.pg->len(j.p.i);
+@@ -774,6 +796,22 @@ int dev_page_out(int owner, const PageOut& req, PageResult* out) {
+             std::lock_guard<std::mutex> lk(g_mu);
+             hloc = c.hloc;
+         }
++        // Claim the optional shadow first. A failed pin falls through to the
++        // existing container refill, with no disk write or failed model park.
++        if (p.cls == 4 && sh && hloc == kNoHost && spare >= n) {
++            rad_dev_set(dev);
++            if (host_commit(sh, n) >= 0) {
++                Job j{ p, sh, false, {} };
++                j.host = j.fresh = j.committed = true;
++                spare -= n;
++                host_left -= n;
++                res.host += n;
++                if (const int rc = enqueue(std::move(j)); rc < 0) return rc;
++                res.freed[dev] += n;
++                if (!all) left[dev] -= n;
++                continue;
++            }
++        }
+         if (p.cls == 0 || p.cls == 4 || (p.cls == 1 && hloc != kAtShadow)) {
+             /* Nothing to copy: unmap at once. A chunk with nothing to keep, or one its owner
+              * refills, lets its host copy go. */
+diff --git a/core/device/weight_park.h b/core/device/weight_park.h
+new file mode 100644
+index 000000000..36d94929c
+--- /dev/null
++++ b/core/device/weight_park.h
+@@ -0,0 +1,8 @@
++#pragma once
++#include "device.h"
++
++namespace rad {
++// When requested, keep reconstructible weights in spare host memory after
++// budgeting for mutable chunks. The normal container fallback remains available.
++int dev_page_out(int owner, const PageOut& req, PageResult* out, bool cache_weights);
++}
+diff --git a/core/engine.cpp b/core/engine.cpp
+index d0673def1..23be90d4a 100644
+--- a/core/engine.cpp
++++ b/core/engine.cpp
+@@ -18,6 +18,7 @@
+ #include "build/startup.h"
+ #include "build/rad_build.h"
+ #include "device/device.h"
++#include "device/weight_park.h"
+ #include "format/radfile.h"
+ #include "gen_config.h"
+ #include "kvstream/bringup.h"
+@@ -385,7 +386,10 @@ int Engine::park(int64_t drain_ms, const PageOut& req, PageResult* got, std::str
+         TpCardPause pause(rank_devices());
+         PageOut r = req;
+         r.discard_elastic = true;
+-        return dev_page_out(owner_, r, got);
++        const auto name = ranks_.empty() ? std::string{} : ranks_.front()->program.gen_str.name;
++        const bool cache = name == "krea-2" || name == "krea-2-turbo" ||
++                           name == "qwen-image-2.1" || name == "qwen-image-2.1-turbo";
++        return dev_page_out(owner_, r, got, cache);
+     };
+     /* Already parked: more of it leaves. */
+     if (parked_.load()) {
+diff --git a/tests/device_test.cpp b/tests/device_test.cpp
+index 3ff16c332..989964463 100644
+--- a/tests/device_test.cpp
++++ b/tests/device_test.cpp
+@@ -12,6 +12,7 @@
+ #include "rad_plugin.h"
+ #include "device/aql.h"
+ #include "device/device.h"
++#include "device/weight_park.h"
+ #include "device/directio.h"
+ #include "sched/advance.h"
+ 
+@@ -2562,6 +2563,36 @@ TEST(an_allocation_its_owner_refills_parks_with_no_copy_and_comes_back_to_be_fil
+     CHECK_EQ(a.first_bad(), -1);
+ }
+ 
++TEST(spare_host_memory_keeps_weights_after_reserving_the_adapter) {
++    if (!need_vmem_host()) return;
++    for (int copies : {1, 2}) {
++        Paged weights(9140, kParkChunk, 63u);
++        Paged adapter(9140, kParkChunk, 79u);
++        REQUIRE(weights.d && adapter.d);
++        CHECK_OK(weights.upload());
++        CHECK_OK(adapter.upload());
++        rad::dev_page_seal(weights.d);
++        rad::dev_page_refilled(weights.d);
++        rad::PageOut req;
++        req.discard_elastic = true;
++        req.host_budget = copies * kParkChunk;
++        rad::PageResult result;
++        CHECK_OK(rad::dev_page_out(weights.owner, req, &result, true));
++        CHECK_EQ(result.host, req.host_budget);
++        CHECK_EQ(result.disk, 0);
++        CHECK_EQ(result.file, (2 - copies) * kParkChunk);
++        std::vector<rad::PageSpan> refill;
++        CHECK_OK(rad::dev_page_in(weights.owner, &refill));
++        REQUIRE_EQ(refill.size(), (size_t)(2 - copies));
++        if (copies == 1) {
++            CHECK(refill[0].p == weights.d);
++            CHECK_OK(weights.upload());
++        }
++        CHECK_EQ(adapter.first_bad(), -1);
++        CHECK_EQ(weights.first_bad(), -1);
++    }
++}
++
+ /* Runtime LoRA state is a mutable arena allocation, separate from the container-backed base
+  * weights. Refilling base weights must neither discard nor overwrite the occupied adapter. */
+ TEST(container_weights_and_mutable_adapters_survive_park_and_refill) {
+-- 
+2.53.0
+

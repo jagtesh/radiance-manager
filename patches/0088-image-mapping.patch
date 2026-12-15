@@ -1,0 +1,121 @@
+From 32bdafe18566017ab4bdf90805aa114142e7a972 Mon Sep 17 00:00:00 2001
+From: radman <radman@localhost>
+Date: Mon, 14 Dec 2026 18:52:31 +0000
+Subject: [PATCH] image: trim recycled VRAM under the card pause on cold load
+ and restore
+
+Radman: candidate
+
+A second park during the exact memory grant replenishes spares after the fleet's initial trim. ESRGAN, two Qwen Image edits and a first Krea load then gave a repeatably blurred portrait until Krea was reloaded. Trim at joint image pool setup and remap, regardless of generator name. Only engine code controls this mapping boundary.
+---
+ core/engine.cpp         |  2 +-
+ core/engine_bringup.cpp | 11 +++++++++++
+ core/gen/image_policy.h |  9 +++++----
+ tests/gen_test.cpp      | 10 +++++-----
+ 4 files changed, 22 insertions(+), 10 deletions(-)
+
+diff --git a/core/engine.cpp b/core/engine.cpp
+index 320936c1f..16d6cffda 100644
+--- a/core/engine.cpp
++++ b/core/engine.cpp
+@@ -894,7 +894,7 @@ int Engine::page_back_in(int64_t* left) {
+         // Reusing cached GPU handles during remap can corrupt restored image weights.
+         if (!ranks_.empty() &&
+             gen::image_policy(ranks_[0]->program.gen_str.name,
+-                              ranks_[0]->program.generator.layout).trim_spares_before_restore)
++                              ranks_[0]->program.generator.layout).trim_spares_before_mapping)
+             for (int d : rank_devices()) dev_vmem_trim(d);
+         if (const int rc = dev_page_in_begin(owner_, left, &refill); rc < 0) return rc;
+     }
+diff --git a/core/engine_bringup.cpp b/core/engine_bringup.cpp
+index 2d69c5c32..3ee67dedc 100644
+--- a/core/engine_bringup.cpp
++++ b/core/engine_bringup.cpp
+@@ -24,6 +24,7 @@
+ #include "device/device.h"
+ #include "device/aql.h"
+ #include "device/directio.h"
++#include "gen/image_policy.h"
+ #include "format/radfile.h"
+ #include "format/rope_override.h"
+ #include "format/share.h"
+@@ -2989,6 +2990,16 @@ int Engine::plan() {
+         int s = RAD_OK;
+         {
+             TpCardPause pause({ r->device });
++            // The fleet trimmed after the provisional reservation. The exact grant can park
++            // another model further, leaving a second batch of handles for these pools. Trim
++            // under the same card pause as configure so another park cannot refill the cache.
++            if (gen::image_policy(r->program.gen_str.name,
++                                  r->program.generator.layout).trim_spares_before_mapping) {
++                const int64_t released = dev_vmem_trim(r->device);
++                if (released > 0)
++                    RAD_INFO("image pools: returned %lld MiB of spare VRAM after the exact grant",
++                             (long long)(released >> 20));
++            }
+             s = r->pools.configure(rc, props.vram_bytes);
+         }
+         RAD_INFO("pools:\n%s", r->pools.fit_report().c_str());
+diff --git a/core/gen/image_policy.h b/core/gen/image_policy.h
+index 2282ff14e..e1010cdd4 100644
+--- a/core/gen/image_policy.h
++++ b/core/gen/image_policy.h
+@@ -10,8 +10,9 @@ namespace rad::gen {
+  * declared name and layout. A flag is on only for the generators whose evidence asked for it;
+  * another generator with a different buffer layout is not swept in by a shared name check.
+  *
+- *   trim_spares_before_restore  0069 (Ideogram), 0077 (Krea 2): the card's spare device handles
+- *                               go back to the driver before the restore maps its chunks again.
++ *   trim_spares_before_mapping  Return spare handles before both pool setup and restore. Both
++ *                               joint layouts can inherit pages from another model, even on the
++ *                               first load, independently of the generator name.
+  *   cache_weights_on_park       0078 (Krea 2, Qwen Image 2.1): sealed weights a container could
+  *                               rebuild are kept in spare host memory across a park.
+  *   reset_request_lanes         0067 (Ideogram), 0079 (Krea 2): scratch and a new request's
+@@ -27,7 +28,7 @@ namespace rad::gen {
+  * Qwen Image 2.1 is JOINT_GRID and keeps its conditioning in the KV cache, not cond_store; its
+  * outputs repeated exactly across switches, so it is cached but never reset. */
+ struct ImagePolicy {
+-    bool trim_spares_before_restore = false;
++    bool trim_spares_before_mapping = false;
+     bool cache_weights_on_park = false;
+     bool reset_request_lanes = false;
+     bool reset_repaint_and_staging = false;
+@@ -43,7 +44,7 @@ inline ImagePolicy image_policy(std::string_view name, int32_t layout) {
+     const bool qwen = name == "qwen-image-2.1" || name == "qwen-image-2.1-turbo";
+     const bool joint_step = layout == RAD_GEN_LAYOUT_JOINT_STEP;
+     ImagePolicy p;
+-    p.trim_spares_before_restore = krea || ideogram;
++    p.trim_spares_before_mapping = joint_step || layout == RAD_GEN_LAYOUT_JOINT_GRID;
+     p.cache_weights_on_park = krea || qwen;
+     p.reset_request_lanes = (krea || ideogram) && joint_step;
+     p.reset_repaint_and_staging = krea && joint_step;
+diff --git a/tests/gen_test.cpp b/tests/gen_test.cpp
+index 55d19d63b..66a226517 100644
+--- a/tests/gen_test.cpp
++++ b/tests/gen_test.cpp
+@@ -1511,16 +1511,16 @@ TEST(image_policy_names_each_generators_handling_once) {
+         { "krea-2",               RAD_GEN_LAYOUT_JOINT_STEP, true,  true,  true,  true  },
+         { "krea-2-turbo",         RAD_GEN_LAYOUT_JOINT_STEP, true,  true,  true,  true  },
+         { "ideogram-4.6-dev",     RAD_GEN_LAYOUT_JOINT_STEP, true,  false, true,  false },
+-        { "qwen-image-2.1",       RAD_GEN_LAYOUT_JOINT_GRID, false, true,  false, false },
+-        { "qwen-image-2.1-turbo", RAD_GEN_LAYOUT_JOINT_GRID, false, true,  false, false },
+-        { "qwen-image-2.1",       RAD_GEN_LAYOUT_JOINT_STEP, false, true,  false, false },
++        { "qwen-image-2.1",       RAD_GEN_LAYOUT_JOINT_GRID, true,  true,  false, false },
++        { "qwen-image-2.1-turbo", RAD_GEN_LAYOUT_JOINT_GRID, true,  true,  false, false },
++        { "qwen-image-2.1",       RAD_GEN_LAYOUT_JOINT_STEP, true,  true,  false, false },
+         { "krea-2",               RAD_GEN_LAYOUT_JOINT_GRID, true,  true,  false, false },
+-        { "qwen-image-edit-plus", RAD_GEN_LAYOUT_JOINT_STEP, false, false, false, false },
++        { "qwen-image-edit-plus", RAD_GEN_LAYOUT_JOINT_STEP, true,  false, false, false },
+         { "",                     0,                         false, false, false, false },
+     };
+     for (const Row& r : rows) {
+         const gen::ImagePolicy p = gen::image_policy(r.name, r.layout);
+-        CHECK_EQ(p.trim_spares_before_restore, r.trim);
++        CHECK_EQ(p.trim_spares_before_mapping, r.trim);
+         CHECK_EQ(p.cache_weights_on_park, r.cache);
+         CHECK_EQ(p.reset_request_lanes, r.reset);
+         CHECK_EQ(p.reset_repaint_and_staging, r.staging);
+-- 
+2.53.0
+

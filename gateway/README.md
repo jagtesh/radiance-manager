@@ -120,11 +120,20 @@ for one ID, the engine's refusal passes on with its status (404 unknown, 409 pin
 1. The ID: a route of gateway.yaml's `routes:` applies its `set` and `defaults` and names its model; any
    other ID goes to the engine as it is. The reply carries `x-radiance-model`. A route with
    `refuse: ...` is answered 501 with that message (krea2-dual). A route, or a model
-   gateway.yaml names, whose model the engine does not list (not in radiance.yaml, e.g. the
-   upscalers or krea2-hq) is answered 404 "ID: model 'NAME' is not served yet
+   gateway.yaml names, whose model the engine does not list is answered 404 "ID: model 'NAME' is not served yet
    (the engine does not list it)" instead of the engine's refusal. That check starts once the
    engine has listed its models, and the list is read again before refusing.
 2. Radium's image fields (`src/images.rs`), on `/v1/images/*`, after the route's fields:
+   - A model's `default-image-size` applies when `size`, `width` and `height` are all absent.
+     Generators use 768×768. Explicit `size: "auto"` keeps the engine's automatic sizing.
+     A route with `set.size` removes competing dimensions, so `-mid` always gives 1024×1024
+     and `-hi` gives 1536×1536. Fixed-scale upscalers have no default canvas.
+   - For the experimental `Esrgan1.25x` preset, send one image up to 1 MP to
+     `/v1/images/edits`. It selects `esrgan-4x` with `size: "1.25x"` (engine patch 0087).
+     The engine blends the full 4× output, then uses alpha-aware Lanczos3 before encoding.
+     Each original side grows by 25%, rounded to the nearest pixel with ties up.
+     For example, 768×1024 becomes 960×1280. Use PNG for lossless output (the default).
+     Plain `esrgan-4x` still returns 4× at its default size.
    - `mode = "generate"`: removed; the request goes to `/v1/images/generations` unless it carries
      pictures (upstream reads references on its edits route only).
    - `mode = "identity_edit"`: removed; the request goes to `/v1/images/edits`, its default stack

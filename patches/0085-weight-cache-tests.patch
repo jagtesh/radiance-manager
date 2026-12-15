@@ -1,0 +1,126 @@
+From 40175ead7f9b47a6f9a337debfec2fd13988a78e Mon Sep 17 00:00:00 2001
+From: radman <radman@localhost>
+Date: Mon, 14 Dec 2026 17:22:06 +0000
+Subject: [PATCH] tests: patch 0078's cached weights through reuse,
+ invalidation, drop and promote
+
+Radman: carry
+
+A cached refillable chunk must leave by the swap alone on a later park.
+A chunk written after its restore must not come back from its stale host
+copy: the park hands it to the owner's refill. A copy the fleet drops
+while the model is parked (dev_page_drop_host) must come back through
+the refill. A live restore must read cached chunks in place until
+dev_page_promote moves them onto the card. The host backend has no way
+to fail a host pin, so that fallback is still covered only by reading
+the code.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ tests/device_test.cpp | 90 +++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 90 insertions(+)
+
+diff --git a/tests/device_test.cpp b/tests/device_test.cpp
+index b16a11c21..87b592433 100644
+--- a/tests/device_test.cpp
++++ b/tests/device_test.cpp
+@@ -2594,6 +2594,96 @@ TEST(spare_host_memory_keeps_weights_after_reserving_the_adapter) {
+     }
+ }
+ 
++/* A park (patch 0078) keeps a cached weights chunk at the shadow after its restore, so the next
++ * park leaves by the swap alone. A chunk written after the restore is not brought back from the
++ * stale copy: its owner refills it. A copy the fleet drops while the model is parked comes back
++ * through the refill, and a live restore reads cached chunks in place until they are promoted. */
++TEST(cached_weights_are_reused_invalidated_dropped_and_promoted) {
++    if (!need_vmem_host()) return;
++    Paged w(9142, 2 * kParkChunk, 97u);
++    REQUIRE(w.d);
++    CHECK_OK(w.upload());
++    rad::dev_page_seal(w.d);
++    rad::dev_page_refilled(w.d);
++    rad::PageOut req;
++    req.discard_elastic = true;
++    req.host_budget = 2 * kParkChunk;
++    auto host_bytes = [&] {
++        int64_t dv = 0, h = 0;
++        rad::dev_page_stats(w.owner, &dv, &h);
++        return h;
++    };
++
++    rad::PageResult first;
++    CHECK_OK(rad::dev_page_out(w.owner, req, &first, true));
++    CHECK_EQ(first.host, 2 * kParkChunk);
++    CHECK_EQ(first.file, 0);
++    std::vector<rad::PageSpan> refill;
++    CHECK_OK(rad::dev_page_in(w.owner, &refill));
++    CHECK(refill.empty());
++    CHECK_EQ(w.first_bad(), -1);
++    CHECK_EQ(host_bytes(), 2 * kParkChunk);   /* kept for the next park */
++
++    /* Repeated parks reuse the kept copies and copy nothing. */
++    for (int round = 0; round < 2; ++round) {
++        rad::PageResult again;
++        CHECK_OK(rad::dev_page_out(w.owner, req, &again, true));
++        CHECK_EQ(again.reused, 2 * kParkChunk);
++        CHECK_EQ(again.host, 0);
++        CHECK_EQ(again.file, 0);
++        refill.clear();
++        CHECK_OK(rad::dev_page_in(w.owner, &refill));
++        CHECK(refill.empty());
++        CHECK_EQ(w.first_bad(), -1);
++    }
++
++    /* A write to the first chunk after the restore: its kept copy is stale, so the park hands the
++     * chunk to its owner instead of swapping the copy back. The second chunk is still reused. */
++    w.want[100] ^= 0x5a;
++    CHECK_OK(w.upload());
++    rad::dev_page_invalidate((char*)w.d + 100, 1);
++    rad::PageResult dirty;
++    CHECK_OK(rad::dev_page_out(w.owner, req, &dirty, true));
++    CHECK_EQ(dirty.reused, kParkChunk);
++    CHECK_EQ(dirty.file, kParkChunk);
++    refill.clear();
++    CHECK_OK(rad::dev_page_in(w.owner, &refill));
++    REQUIRE_EQ(refill.size(), (size_t)1);
++    CHECK(refill[0].p == w.d);
++    CHECK_EQ(refill[0].bytes, kParkChunk);
++    CHECK_OK(w.upload());                     /* the owner's refill */
++    CHECK_EQ(w.first_bad(), -1);
++
++    /* Parked with both chunks cached, then the fleet drops the host copies: both come back
++     * through the refill, none from freed host memory. */
++    rad::PageResult parked;
++    CHECK_OK(rad::dev_page_out(w.owner, req, &parked, true));
++    CHECK_EQ(parked.host + parked.reused, 2 * kParkChunk);
++    CHECK_EQ(rad::dev_page_drop_host(w.owner), 2 * kParkChunk);
++    CHECK_EQ(host_bytes(), 0);
++    refill.clear();
++    CHECK_OK(rad::dev_page_in(w.owner, &refill));
++    REQUIRE_EQ(refill.size(), (size_t)1);
++    CHECK_EQ(refill[0].bytes, 2 * kParkChunk);
++    CHECK_OK(w.upload());
++    CHECK_EQ(w.first_bad(), -1);
++
++    /* A live restore reads cached chunks in place, then promotes them onto the card. */
++    CHECK_OK(rad::dev_page_out(w.owner, req, &parked, true));
++    CHECK_EQ(parked.host, 2 * kParkChunk);
++    int64_t left = 0;
++    refill.clear();
++    CHECK_OK(rad::dev_page_in_live(w.owner, &left, &refill, false));
++    CHECK(refill.empty());
++    CHECK_EQ(left, 2 * kParkChunk);
++    CHECK_EQ(rad::dev_page_live_bytes(w.owner), 2 * kParkChunk);
++    CHECK_EQ(w.first_bad(), -1);
++    auto quiet = [](const std::function<int()>& f) { return f(); };
++    CHECK_EQ(rad::dev_page_promote(w.owner, (int64_t)1 << 40, quiet), 2 * kParkChunk);
++    CHECK_EQ(rad::dev_page_live_bytes(w.owner), 0);
++    CHECK_EQ(w.first_bad(), -1);
++}
++
+ /* The stale-translation case of the old stack (/path/to/radiance 7f7831c55: gfx1201 on Linux 7.0.14
+  * kept a decommitted range's translations): range A is written and decommitted, B is committed
+  * and takes A's pages (a spare handle on a card), then A is committed again and written. Every
+-- 
+2.53.0
+

@@ -67,3 +67,18 @@
 
 0075-encoder-reply-limit.patch
 0076-lora-alias-config-test.patch
+0077-krea-restore.patch
+0078-image-weight-cache.patch
+0079-krea-request-reset.patch
+
+# Image isolation audit: settle fresh paged maps, one image policy table, remote VAE latent
+# shapes, LoKr copy failures, and tests for LoRA chunk splits and the 0078 weight cache
+0080-paged-map-settle.patch
+0081-image-policy.patch
+0082-remote-latent-shape.patch
+0083-lokr-copy-failure.patch
+0084-lora-split-test.patch
+0085-weight-cache-tests.patch
+0086-remote-cond-width.patch
+0087-upscale-lanczos.patch
+0088-image-mapping.patch

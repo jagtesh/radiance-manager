@@ -1,0 +1,231 @@
+From a5ea67f85190ebc0151d9dad1a1d05c976240125 Mon Sep 17 00:00:00 2001
+From: radman <radman@localhost>
+Date: Mon, 14 Dec 2026 16:45:37 +0000
+Subject: [PATCH] gen: isolate Krea request buffers and initialize pass
+ metadata
+
+Radman: carry
+
+Only the engine has the arena boundaries, upload ordering and reusable pass descriptors. The gateway and plugin cannot clear those safely. Reset shared Krea staging before upload, scratch and newly assigned lanes before branch zero, retaining other lanes and adapters. Value-initialize every pass to avoid retaining edit pointers on denoise.
+---
+ core/engine_gen.cpp                          |  6 +-
+ core/gen/driver.cpp                          | 26 +--------
+ core/gen/{ideogram_reset.h => image_reset.h} | 18 ++++--
+ tests/gen_test.cpp                           | 61 +++++++++++++++++---
+ 4 files changed, 71 insertions(+), 40 deletions(-)
+ rename core/gen/{ideogram_reset.h => image_reset.h} (62%)
+
+diff --git a/core/engine_gen.cpp b/core/engine_gen.cpp
+index e03bfb249..6a7cfd79e 100644
+--- a/core/engine_gen.cpp
++++ b/core/engine_gen.cpp
+@@ -8,7 +8,7 @@
+  */
+ #include "engine_priv.h"
+ #include "gen/pass.h"
+-#include "gen/ideogram_reset.h"
++#include "gen/image_reset.h"
+ 
+ #include <chrono>
+ #include <thread>
+@@ -101,13 +101,13 @@ int Engine::gen_loop() {
+         if (img_gen_ && b->gen == RAD_GEN_PASS_COND) {
+             for (auto& rk : ranks_) {
+                 auto& ctx = rk->ctx;
+-                const int rc = gen::reset_ideogram(rk->program, *b, ctx.arena_bytes(),
++                const int rc = gen::reset_image_request(rk->program, *b, ctx.arena_bytes(),
+                     [&](int64_t offset, int64_t bytes) {
+                         auto* base = static_cast<char*>(ctx.arena_base());
+                         return rad_memset_async(base + offset, 0, bytes, ctx.stream());
+                     });
+                 if (rc < 0) {
+-                    RAD_ERR("Ideogram request reset failed on rank %d: %s", rk->index, rad_strerror(rc));
++                    RAD_ERR("Image request reset failed on rank %d: %s", rk->index, rad_strerror(rc));
+                     drain_ranks();
+                     return stop(rc);
+                 }
+diff --git a/core/gen/driver.cpp b/core/gen/driver.cpp
+index 2bcdea614..5e227fac4 100644
+--- a/core/gen/driver.cpp
++++ b/core/gen/driver.cpp
+@@ -528,6 +528,7 @@ void Driver::finish_batches(int64_t n_tok, int64_t n_seq, int32_t max_q, int ste
+     for (size_t r = 0; r < ranks_.size(); ++r) {
+         RadBatch& B = out_[r];
+         RadGenBatch& G = gout_[r];
++        G = RadGenBatch{};  // No pointers or options inherited from the preceding pass.
+         RadKVGroupBatch& K = kout_[r];
+         const int ri = (int)r;
+         B.step = step;
+@@ -580,31 +581,6 @@ void Driver::finish_batches(int64_t n_tok, int64_t n_seq, int32_t max_q, int ste
+         G.lane_dh = hptr<int32_t>(R_LANE);
+         G.flags = dptr<int32_t>(ri, R_FLAGS);
+         G.seed = dptr<uint32_t>(ri, R_SEED);
+-        /* The joint layout's fields, which only the passes that use them set. */
+-        G.branch = 0;
+-        G.n_pad = 0;
+-        G.valid_cu = nullptr;
+-        G.n_img = 0;
+-        G.img_cu = nullptr;
+-        G.img_rows = nullptr;
+-        G.mode_cu = nullptr;
+-        G.rope_f = nullptr;
+-        G.mode_rows = nullptr;
+-        G.mode_src = nullptr;
+-        G.mode_ccu = nullptr;
+-        G.n_mode_h = nullptr;
+-        G.mode_rope_f = nullptr;
+-        G.n_aux = 0;
+-        G.aux_ids = nullptr;
+-        G.aux_cu = nullptr;
+-        G.sigma_prev = nullptr;
+-        G.timestep = nullptr;
+-        G.sampler = nullptr;
+-        G.step = nullptr;
+-        G.size_px = nullptr;
+-        G.entry_h = nullptr;
+-        G.tokens_h = nullptr;
+-        G.cond_opts = 0;
+     }
+ }
+ 
+diff --git a/core/gen/ideogram_reset.h b/core/gen/image_reset.h
+similarity index 62%
+rename from core/gen/ideogram_reset.h
+rename to core/gen/image_reset.h
+index 9f2320cf2..c8be2a9df 100644
+--- a/core/gen/ideogram_reset.h
++++ b/core/gen/image_reset.h
+@@ -7,10 +7,11 @@ namespace rad::gen {
+ /* Called between drained passes, before the first conditioning branch of a new
+  * request. The top of the arena is transient and can even be recycled VRAM
+  * after a park. The fixed part also holds adapters and other lanes' live state.
+- * Clear only the three per-lane stores declared by ideogram46 there. */
++ * Krea also has shared staging buffers overwritten by the upcoming uploads. */
+ template<class Clear>
+-int reset_ideogram(const Program& p, const RadBatch& batch, int64_t arena_bytes, Clear clear) {
+-    if (batch.gen != RAD_GEN_PASS_COND || p.gen_str.name != "ideogram-4.6-dev" ||
++int reset_image_request(const Program& p, const RadBatch& batch, int64_t arena_bytes, Clear clear) {
++    const bool krea = p.gen_str.name == "krea-2" || p.gen_str.name == "krea-2-turbo";
++    if (batch.gen != RAD_GEN_PASS_COND || (!krea && p.gen_str.name != "ideogram-4.6-dev") ||
+         !batch.gen_b || batch.gen_b->branch != 0) return RAD_OK;
+     const auto& g = *batch.gen_b;
+     const int64_t lanes = p.generator.max_lanes;
+@@ -24,10 +25,17 @@ int reset_ideogram(const Program& p, const RadBatch& batch, int64_t arena_bytes,
+         if (rc < 0) return rc;
+     }
+     for (const auto& b : p.buffers) {
+-        if (b.name != "lat_state" && b.name != "lat_preview" && b.name != "cond_store") continue;
++        const bool shared = krea && (b.name == "ext_cond" || b.name == "ext_ref_lat");
++        if (!shared && b.name != "lat_state" && b.name != "lat_preview" && b.name != "cond_store" &&
++            !(krea && (b.name == "lat_repaint" || b.name == "lat_mask"))) continue;
+         if (b.decl.kind != RAD_BUF_PERSIST || b.decl.domain == RAD_DOMAIN_HOST ||
+             b.arena_offset < 0 || b.bytes <= 0 || b.bytes > fixed - b.arena_offset ||
+-            b.bytes % lanes != 0) return RAD_E_STATE;
++            (!shared && b.bytes % lanes != 0)) return RAD_E_STATE;
++        if (shared) {
++            const int rc = clear(b.arena_offset, b.bytes);
++            if (rc < 0) return rc;
++            continue;
++        }
+         // Both guidance branches are contiguous inside each conditioning lane.
+         const int64_t stride = b.bytes / lanes;
+         for (int64_t i = 0; i < g.n_lane; ++i) {
+diff --git a/tests/gen_test.cpp b/tests/gen_test.cpp
+index 64de8114e..81795940e 100644
+--- a/tests/gen_test.cpp
++++ b/tests/gen_test.cpp
+@@ -7,7 +7,7 @@ using namespace sched_fake;
+ 
+ #include "gen/driver.h"
+ #include "gen/remote.h"
+-#include "gen/ideogram_reset.h"
++#include "gen/image_reset.h"
+ #include "gen/gen.h"
+ #include "gen/upscale.h"
+ 
+@@ -955,6 +955,9 @@ TEST(grounded_joint_edit_stages_two_distinct_references_in_both_branches) {
+     REQUIRE(b && b->gen == RAD_GEN_PASS_DENOISE);
+     REQUIRE_EQ(b->n_seq, 2);
+     const auto& g = *b->gen_b;
++    CHECK(g.px_cu == nullptr);
++    CHECK(g.seg_start == nullptr);
++    CHECK(g.seg_cu == nullptr);
+     for (int i = 0; i < 2; ++i) {
+         const int32_t first = g.mode_cu[3 * i + 1];
+         const int32_t second = first + 8;
+@@ -1432,22 +1435,66 @@ TEST(ideogram_resets_scratch_and_only_new_lanes_once) {
+         std::fill(bytes.begin() + off, bytes.begin() + off + n, 0);
+         return RAD_OK;
+     };
+-    REQUIRE_EQ(gen::reset_ideogram(p, b, 96, clear), RAD_OK);
++    REQUIRE_EQ(gen::reset_image_request(p, b, 96, clear), RAD_OK);
+     for (int i = 0; i < 96; ++i)
+         CHECK_EQ(bytes[i], i >= 64 || (i < 48 && i % 16 >= 8) ? 0 : 123);
+     auto fail = [](int64_t, int64_t) { return RAD_E_DEVICE; };
+-    CHECK_EQ(gen::reset_ideogram(p, b, 96, fail), RAD_E_DEVICE);
++    CHECK_EQ(gen::reset_image_request(p, b, 96, fail), RAD_E_DEVICE);
+     lane = 2;
+-    CHECK_EQ(gen::reset_ideogram(p, b, 96, fail), RAD_E_STATE);
++    CHECK_EQ(gen::reset_image_request(p, b, 96, fail), RAD_E_STATE);
+     lane = 0;
+     g.branch = 1;
+-    CHECK_EQ(gen::reset_ideogram(p, b, 96, fail), RAD_OK);
++    CHECK_EQ(gen::reset_image_request(p, b, 96, fail), RAD_OK);
+     g.branch = 0;
+     b.gen = RAD_GEN_PASS_DENOISE;
+-    CHECK_EQ(gen::reset_ideogram(p, b, 96, fail), RAD_OK);
++    CHECK_EQ(gen::reset_image_request(p, b, 96, fail), RAD_OK);
+     b.gen = RAD_GEN_PASS_COND;
+     p.gen_str.name = "other";
+-    CHECK_EQ(gen::reset_ideogram(p, b, 96, fail), RAD_OK);
++    CHECK_EQ(gen::reset_image_request(p, b, 96, fail), RAD_OK);
++}
++
++TEST(krea_resets_new_lanes_and_upload_staging_before_cond_only) {
++    Program p;
++    p.generator.max_lanes = 2;
++    p.arena_fixed_bytes = 128;
++    const char* names[] = {"lat_state", "lat_preview", "cond_store", "lat_repaint", "lat_mask",
++                           "ext_cond", "ext_ref_lat", "lora"};
++    p.buffers.resize(9);
++    for (int i = 0; i < 8; ++i) {
++        auto& buf = p.buffers[i + 1];
++        buf.decl.kind = RAD_BUF_PERSIST;
++        buf.decl.domain = RAD_DOMAIN_DEVICE;
++        buf.name = names[i];
++        buf.arena_offset = 16 * i;
++        buf.bytes = 16;
++    }
++    int32_t lane = 1;
++    RadGenBatch g{};
++    g.lane_h = &lane;
++    g.n_lane = 1;
++    RadBatch b{};
++    b.gen_b = &g;
++    for (auto name : {"krea-2", "krea-2-turbo"}) {
++        p.gen_str.name = name;
++        b.gen = RAD_GEN_PASS_COND;
++        g.branch = 0;
++        std::vector<uint8_t> bytes(144, 123);
++        auto clear = [&](int64_t off, int64_t n) {
++            std::fill(bytes.begin() + off, bytes.begin() + off + n, 0);
++            return RAD_OK;
++        };
++        REQUIRE_EQ(gen::reset_image_request(p, b, 144, clear), RAD_OK);
++        for (int i = 0; i < 144; ++i) {
++            const bool reset = i < 80 ? i % 16 >= 8 : i < 112 || i >= 128;
++            CHECK_EQ(bytes[i], reset ? 0 : 123);
++        }
++        auto fail = [](int64_t, int64_t) { return RAD_E_DEVICE; };
++        g.branch = 1;
++        CHECK_EQ(gen::reset_image_request(p, b, 144, fail), RAD_OK);
++        g.branch = 0;
++        b.gen = RAD_GEN_PASS_DENOISE;
++        CHECK_EQ(gen::reset_image_request(p, b, 144, fail), RAD_OK);
++    }
+ }
+ 
+ TEST(the_logit_normal_schedule_is_ideograms) {
+-- 
+2.53.0
+

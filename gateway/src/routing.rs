@@ -51,7 +51,10 @@ impl Target {
     }
 
     pub fn is_image_edit_preset(&self) -> bool {
-        matches!(self.params.as_ref().and_then(|p| p.get("mode")).and_then(Value::as_str), Some("identity_edit" | "enhance"))
+        self.params.as_ref().is_some_and(|p| {
+            matches!(p.get("mode").and_then(Value::as_str), Some("identity_edit" | "enhance"))
+                || p.get("size").and_then(Value::as_str) == Some("1.25x")
+        })
     }
 
     /// The model name a route's `set.model` sends instead of its model (a text adapter as
@@ -446,7 +449,7 @@ mod tests {
              models:\n  krea2:\n    high-quality: krea2-hq\n  krea2-hq:\n    listed: false\n    lora-section: krea2\n\
              routes:\n\
              \x20 krea2-aster:\n    model: krea2\n    defaults: {lora_profile: aster}\n\
-             \x20 krea2-mid:\n    model: krea2\n    set: {size: \"1536x1536\"}\n\
+             \x20 krea2-mid:\n    model: krea2\n    set: {size: \"1024x1024\"}\n\
              \x20 krea2-best:\n    model: krea2\n    set: {quality: high}\n\
              \x20 swift-nothink:\n    model: swift\n\
              \x20   set: {temperature: 0.7, chat_template_kwargs: {enable_thinking: false}, reasoning_effort: none}\n\
@@ -500,7 +503,7 @@ mod tests {
         let (t, v) = route(&c, json!({"model": "krea2-aster", "prompt": "p"}), true);
         assert_eq!((t.model.as_str(), v["lora_profile"].as_str()), ("krea2-hq", Some("aster")));
         let (t, v) = route(&c, json!({"model": "krea2-mid", "prompt": "p", "size": "64x64"}), true);
-        assert_eq!((t.model.as_str(), v["size"].as_str()), ("krea2-hq", Some("1536x1536")));
+        assert_eq!((t.model.as_str(), v["size"].as_str()), ("krea2-hq", Some("1024x1024")));
         for q in ["high", "hd", "standard"] {
             let (t, v) = route(&c, json!({"model": "krea2-aster", "prompt": "p", "quality": q}), false);
             assert_eq!((t.model.as_str(), v["quality"].as_str()), ("krea2", Some(q)));

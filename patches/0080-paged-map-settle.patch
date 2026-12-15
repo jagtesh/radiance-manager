@@ -1,0 +1,186 @@
+From 334919a35e8dcd89c8537e1be8465568841201f3 Mon Sep 17 00:00:00 2001
+From: radman <radman@localhost>
+Date: Mon, 14 Dec 2026 17:20:16 +0000
+Subject: [PATCH] paging: settle a paged allocation's fresh mappings before its
+ first write
+
+Radman: candidate
+
+The old stack (/path/to/radiance 7f7831c55, kernel 7.0.14, gfx1201)
+showed that an unmapped VMem range can still reach its old pages through
+the card's translations until a full flush. Upstream 2.9 keeps unmapped
+device handles as spares and flushes after maps instead (dev_settle_maps).
+Every VMem::commit, page-in, park and promote path settles. page_alloc
+settled only when a chunk was recycled. A fresh handle mapped at a range
+an earlier allocation unmapped was written unsettled by the ledger's
+poison fill and the caller's first upload or load.
+
+Settle once per paged allocation, whatever the handles. The device layer
+owns every mapping, so neither a plugin nor the gateway can order this.
+Tests count settles on the host backend: a fresh paged allocation and a
+refill page-in each settle before returning. The old stack's card test
+a_decommitted_range_never_reaches_pages_given_to_another is ported to
+the spare-handle model: A is decommitted, B takes its pages, A is
+committed and written again, and neither range may see the other's
+bytes. On the host backend it checks the bookkeeping only.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ core/device/dispatch.cpp   |  5 +++
+ core/device/paging.cpp     |  6 +++-
+ core/device/settle_count.h |  9 +++++
+ tests/device_test.cpp      | 72 ++++++++++++++++++++++++++++++++++++++
+ 4 files changed, 91 insertions(+), 1 deletion(-)
+ create mode 100644 core/device/settle_count.h
+
+diff --git a/core/device/dispatch.cpp b/core/device/dispatch.cpp
+index fd31990c5..ac0a8827f 100644
+--- a/core/device/dispatch.cpp
++++ b/core/device/dispatch.cpp
+@@ -7,6 +7,7 @@
+  * with ROCm headers and no /dev/kfd); the chosen backend is logged at Info.
+  */
+ #include "device.h"
++#include "settle_count.h"
+ #include "aql.h"
+ #include "directio.h"
+ #include "../rad_internal.h"
+@@ -634,7 +635,11 @@ std::string dev_fault_where(const void* p) {
+     return s;
+ }
+ 
++namespace { std::atomic<int64_t> g_settles{0}; }
++int64_t dev_settle_count() { return g_settles.load(std::memory_order_relaxed); }
++
+ int dev_settle_maps() {
++    g_settles.fetch_add(1, std::memory_order_relaxed);
+     if (device_is_host()) return RAD_OK;
+     void* x = dev()->alloc(4096, RAD_MEM_HOST_PINNED);
+     if (!x) {
+diff --git a/core/device/paging.cpp b/core/device/paging.cpp
+index 22e1fd67a..3fb7daacd 100644
+--- a/core/device/paging.cpp
++++ b/core/device/paging.cpp
+@@ -460,9 +460,13 @@ void* page_alloc(int64_t bytes, int owner, int device) {
+         if (rc < 0) return undo(i);
+         if (rc == 1) clear.push_back({ base + pg.off(i), pg.len(i), device });
+     }
++    /* Settled whether or not a chunk was recycled: a fresh handle can sit at an address range an
++     * earlier allocation unmapped, whose translations the card may still hold, and the caller's
++     * first write (a poison fill, an upload, a load) must not land through them. */
++    if (dev_settle_maps() < 0) return undo(pg.ch.size());
+     if (!clear.empty()) {
+         Streams st;
+-        if (dev_settle_maps() < 0 || clear_all(clear, st) < 0) return undo(pg.ch.size());
++        if (clear_all(clear, st) < 0) return undo(pg.ch.size());
+         rad_dev_set(device);
+     }
+     /* Without a shadow (a backend with no host-backed mappings) a park goes to disk alone. */
+diff --git a/core/device/settle_count.h b/core/device/settle_count.h
+new file mode 100644
+index 000000000..46dbc385a
+--- /dev/null
++++ b/core/device/settle_count.h
+@@ -0,0 +1,9 @@
++#pragma once
++#include <cstdint>
++
++namespace rad {
++/* How many times dev_settle_maps has run in this process, on any backend (the host backend's
++ * settle does nothing but is still counted). For tests that check a path settles its new
++ * mappings before anything writes them. */
++int64_t dev_settle_count();
++}
+diff --git a/tests/device_test.cpp b/tests/device_test.cpp
+index 989964463..b16a11c21 100644
+--- a/tests/device_test.cpp
++++ b/tests/device_test.cpp
+@@ -13,6 +13,7 @@
+ #include "device/aql.h"
+ #include "device/device.h"
+ #include "device/weight_park.h"
++#include "device/settle_count.h"
+ #include "device/directio.h"
+ #include "sched/advance.h"
+ 
+@@ -2593,6 +2594,77 @@ TEST(spare_host_memory_keeps_weights_after_reserving_the_adapter) {
+     }
+ }
+ 
++/* The stale-translation case of the old stack (/path/to/radiance 7f7831c55: gfx1201 on Linux 7.0.14
++ * kept a decommitted range's translations): range A is written and decommitted, B is committed
++ * and takes A's pages (a spare handle on a card), then A is committed again and written. Every
++ * commit settles its maps (dev_settle_maps) before it returns, so neither write may reach the
++ * other range. On the host backend this checks the bookkeeping; on a card, the translations. */
++TEST(a_decommitted_range_never_reaches_pages_given_to_another) {
++    if (!need_vmem()) return;
++    const int64_t g = rad::VMem::granularity();
++    const int64_t n = 16 * g;
++    RadStream s = nullptr;
++    REQUIRE_EQ(rad_stream_create(&s, 0), RAD_OK);
++    uint8_t* h = (uint8_t*)rad_dev_alloc(n, RAD_MEM_HOST_PINNED);
++    REQUIRE(h);
++    auto bad_granules = [&](rad::VMem& v, uint8_t want) {
++        if (rad_memcpy_async(h, v.base(), n, s) < 0 || rad_stream_sync(s) < 0) return (int64_t)-1;
++        int64_t bad = 0;
++        for (int64_t o = 0; o < n; o += g)
++            for (int64_t i = 0; i < g; i += 4096)
++                if (h[o + i] != want) { ++bad; break; }
++        return bad;
++    };
++    rad::VMem a, b;
++    CHECK_OK(a.reserve(n));
++    CHECK_OK(b.reserve(n));
++    for (int round = 0; round < 4; ++round) {
++        CHECK_OK(a.commit(0, n));
++        CHECK_OK(rad_memset_async(a.base(), 0x11, n, s));
++        CHECK_OK(rad_stream_sync(s));
++        CHECK_OK(a.decommit(0, n));
++        CHECK_OK(b.commit(0, n));
++        CHECK_OK(rad_memset_async(b.base(), 0x22, n, s));
++        CHECK_OK(rad_stream_sync(s));
++        CHECK_OK(a.commit(0, n));
++        CHECK_OK(rad_memset_async(a.base(), 0x33, n, s));
++        CHECK_OK(rad_stream_sync(s));
++        CHECK_EQ(bad_granules(b, 0x22), 0);
++        CHECK_EQ(bad_granules(a, 0x33), 0);
++        CHECK_OK(a.decommit(0, n));
++        CHECK_OK(b.decommit(0, n));
++    }
++    rad_dev_free(h, RAD_MEM_HOST_PINNED);
++    rad_stream_destroy(s);
++}
++
++/* Every paged allocation settles its new mappings before it is returned, fresh handles included:
++ * an address range unmapped earlier can still be reachable through the card's old translations,
++ * and the caller's first write (the ledger's poison fill, an upload) must not go through them.
++ * A park and restore settles the chunks it maps again before handing them back to be filled. */
++TEST(paged_allocations_settle_new_and_remapped_chunks_before_any_write) {
++    if (!need_vmem()) return;
++    const int64_t before = rad::dev_settle_count();
++    Paged a(9143, kParkChunk + 4096, 91u);
++    REQUIRE(a.d);
++    CHECK(rad::dev_settle_count() > before);
++    CHECK_OK(a.upload());
++    rad::dev_page_seal(a.d);
++    rad::dev_page_refilled(a.d);
++    rad::PageOut req;
++    req.discard_elastic = true;
++    rad::PageResult res;
++    CHECK_OK(rad::dev_page_out(a.owner, req, &res, false));
++    CHECK(res.file >= kParkChunk);
++    const int64_t parked = rad::dev_settle_count();
++    std::vector<rad::PageSpan> refill;
++    CHECK_OK(rad::dev_page_in(a.owner, &refill));
++    CHECK(!refill.empty());
++    CHECK(rad::dev_settle_count() > parked);
++    CHECK_OK(a.upload());
++    CHECK_EQ(a.first_bad(), -1);
++}
++
+ /* Runtime LoRA state is a mutable arena allocation, separate from the container-backed base
+  * weights. Refilling base weights must neither discard nor overwrite the occupied adapter. */
+ TEST(container_weights_and_mutable_adapters_survive_park_and_refill) {
+-- 
+2.53.0
+

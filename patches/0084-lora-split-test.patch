@@ -1,0 +1,256 @@
+From 3544c6f274e3a61e3d46b088368f4116ed4f8ca5 Mon Sep 17 00:00:00 2001
+From: radman <radman@localhost>
+Date: Mon, 14 Dec 2026 17:22:06 +0000
+Subject: [PATCH] tests: a generator pass split past the LoRA slot rows matches
+ the unsplit pass
+
+Radman: candidate
+
+Krea 2 at 1536 x 1536 runs 9216 image rows, past lora_rows_n = 8192, so
+its low-rank pairs run in two chunks. Its exact LoKr modules run in
+chunks of lokr_rows. Fake f32 kernels compute the gemm, the pair (with a
+per-row activation scale) and one LoKr module. A pass of 8193 rows split
+at 8192 (LoKr at 256) must equal the same pass unsplit bit for bit and a
+dense reference at rows 0, 8191 and 8192. Rows past the pass must be
+untouched. The MXFP4 and int8 LoKr GEMM paths (issue_lokr_mx) need card
+kernels and are not covered here. The fake kernels read and write the
+arena from the host, so the case is skipped on a card.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ tests/runtime_test.cpp | 219 +++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 219 insertions(+)
+
+diff --git a/tests/runtime_test.cpp b/tests/runtime_test.cpp
+index a783669cf..797fdb0b8 100644
+--- a/tests/runtime_test.cpp
++++ b/tests/runtime_test.cpp
+@@ -1404,6 +1404,225 @@ TEST(adapter_ops_follow_a_lora_site_only_on_a_step_with_an_adapter_row) {
+     f.batch.gen = 0;
+ }
+ 
++/* ---- A generator pass past the slot table's run (Krea 2 at 1536 x 1536: 9216 image rows against
++ * --lora rows of 8192). Fake kernels that compute, f32 throughout, so a chunk that reads or writes
++ * the wrong rows, the wrong scale rows or the wrong slot shows in the numbers. */
++static float* f32_at(const RadTensor& t, int64_t r, int64_t c) {
++    return (float*)t.data + r * t.stride[0] + (t.rank > 1 ? c * t.stride[1] : 0);
++}
++static int32_t slot_at(const RadTensor& t, int64_t r) { return ((const int32_t*)t.data)[r * t.stride[0]]; }
++static float row_scale(const RadTensor& t, int64_t r) { return t.data ? *f32_at(t, r, 0) : 1.0f; }
++
++/* y = 0.5 x[:, n % 4] + n, so the delta lands on known values. */
++static int k_gemm_f32(const RadArgs* a, RadStream s) {
++    const RadTensor &x = a->t[0], &y = a->t[3];
++    for (int64_t r = 0; r < y.shape[0]; ++r)
++        for (int64_t n = 0; n < y.shape[1]; ++n) *f32_at(y, r, n) = 0.5f * *f32_at(x, r, n % 4) + (float)n;
++    return record("gemm", a, s);
++}
++/* t = (A[slot] . x) * x_scale */
++static int k_shrink_f32(const RadArgs* a, RadStream s) {
++    const RadTensor &x = a->t[0], &xs = a->t[1], &slot = a->t[2], &A = a->t[3], &t = a->t[4];
++    const int64_t K = x.shape[1], R = t.shape[1];
++    for (int64_t r = 0; r < x.shape[0]; ++r)
++        for (int64_t j = 0; j < R; ++j) {
++            float acc = 0;
++            for (int64_t k = 0; k < K; ++k) acc += *f32_at(A, slot_at(slot, r), j * K + k) * *f32_at(x, r, k);
++            *f32_at(t, r, j) = acc * row_scale(xs, r);
++        }
++    return record("shrink", a, s);
++}
++/* y += scale[slot] * (B[slot] . t) */
++static int k_expand_f32(const RadArgs* a, RadStream s) {
++    const RadTensor &t = a->t[0], &slot = a->t[1], &B = a->t[2], &sc = a->t[3], &y = a->t[4];
++    const int64_t R = t.shape[1];
++    for (int64_t r = 0; r < y.shape[0]; ++r)
++        for (int64_t n = 0; n < y.shape[1]; ++n) {
++            float acc = 0;
++            for (int64_t j = 0; j < R; ++j) acc += *f32_at(B, slot_at(slot, r), n * R + j) * *f32_at(t, r, j);
++            *f32_at(y, r, n) += *f32_at(sc, slot_at(slot, r), n) * acc;
++        }
++    return record("expand", a, s);
++}
++/* LoKr: U[:, q C .. q C + C) = (W2[slot] . x[:, q E .. q E + E)) * x_scale */
++static int k_lokr_shrink_f32(const RadArgs* a, RadStream s) {
++    const RadTensor &x = a->t[0], &xs = a->t[1], &slot = a->t[2], &W2 = a->t[3], &u = a->t[4];
++    const int64_t E = x.shape[1], C = u.shape[1];
++    for (int64_t r = 0; r < x.shape[0]; ++r)
++        for (int64_t c = 0; c < C; ++c) {
++            float acc = 0;
++            for (int64_t e = 0; e < E; ++e) acc += *f32_at(W2, slot_at(slot, r), c * E + e) * *f32_at(x, r, e);
++            *f32_at(u, r, c) = acc * row_scale(xs, r);
++        }
++    return record("lokr_shrink", a, s);
++}
++/* y[:, a C + c] += sum_b W1[slot][a][b] U[:, b C + c], over the module's A C output columns. */
++static int k_lokr_mix_f32(const RadArgs* a, RadStream s) {
++    const RadTensor &u = a->t[0], &slot = a->t[1], &W1 = a->t[2], &y = a->t[3];
++    constexpr int64_t kA = 2, kB = 2, kC = 2;
++    for (int64_t r = 0; r < y.shape[0]; ++r)
++        for (int64_t i = 0; i < kA; ++i)
++            for (int64_t c = 0; c < kC; ++c) {
++                float acc = 0;
++                for (int64_t b = 0; b < kB; ++b)
++                    acc += *f32_at(W1, slot_at(slot, r), i * kB + b) * *f32_at(u, r, b * kC + c);
++                *f32_at(y, r, i * kC + c) += acc;
++            }
++    return record("lokr_mix", a, s);
++}
++static const RadOperandSpec g_gemm4_opds[] = {
++    { "a", RAD_OPD_IN, 0 }, { "a_scale", RAD_OPD_IN, 0 }, { "b", RAD_OPD_WEIGHT, 0 },
++    { "y", RAD_OPD_OUT, 0 },
++};
++static const RadOpSchema g_gemm4_schema = {
++    "gemm_nt_scaled", g_gemm_params, 4, g_gemm4_opds, 4, "A[M,K] s[M] x B[N,K]^T -> Y[M,N]"
++};
++
++TEST(a_generator_pass_split_past_the_slot_rows_matches_the_unsplit_pass) {
++    /* The fake kernels and the fills read and write the arena from the host. */
++    if (!rad::device_is_host()) SKIP("%s", "host backend only: the fake kernels dereference arena pointers on the host");
++    constexpr int64_t kRows = 8200, kK = 4, kN = 8, kR = 4, kS = 2;
++    Fixture f;
++    f.P.arena_bytes = 4 << 20;
++    int64_t at = 0;
++    auto place = [&](const char* name, uint32_t dt, int64_t d0, int64_t d1) {
++        const rad_buf b = f.add_buffer(name, dt, d0, d1, at);
++        at += (rad_dtype_bytes(dt, d0 * d1) + 255) / 256 * 256;
++        return b;
++    };
++    const rad_weight w = f.add_weight("blk.0.w", RAD_F32, kN, kK, g_weight_bytes);
++    const rad_buf x  = place("x", RAD_F32, kRows, kK);
++    const rad_buf xs = place("x.scale", RAD_F32, kRows, 1);
++    const rad_buf y  = place("y", RAD_F32, kRows, kN);
++    const rad_buf pa = place("lora.a", RAD_F32, kS, kR * kK);
++    const rad_buf pb = place("lora.b", RAD_F32, kS, kN * kR);
++    const rad_buf ps = place("lora.scale", RAD_F32, kS, kN);
++    const rad_buf t0 = place("lora.t0", RAD_F32, kRows, kR);
++    const rad_buf t1 = place("lora.t1", RAD_F32, kRows, kR);
++    const rad_buf rows = place("lora.rows", RAD_I32, kS * kRows, 1);
++    const rad_buf w1 = place("lokr.w1", RAD_F32, kS, 4);       /* [S, A B] */
++    const rad_buf w2 = place("lokr.w2", RAD_F32, kS, 4);       /* [S, C E] */
++    const rad_buf u  = place("lokr.t", RAD_F32, 2 * kRows, 4); /* a lane each, [rows, B C] */
++    REQUIRE(at <= f.P.arena_bytes);
++    const rad_op g  = f.add_op("gemm_nt", "M", { 16384 }, { k_gemm_f32 }, { "gemm" }, &g_gemm4_schema, { w });
++    const rad_op sh = f.add_op("lora_shrink", "M", { 16384 }, { k_shrink_f32 }, { "shrink" }, nullptr, {});
++    const rad_op ex = f.add_op("lora_expand", "M", { 16384 }, { k_expand_f32 }, { "expand" }, nullptr, {});
++    const rad_op ks = f.add_op("lora_shrink_offset", "M", { 16384 }, { k_lokr_shrink_f32 }, { "lokr_shrink" }, nullptr, {});
++    const rad_op km = f.add_op("lokr_mix", "M", { 16384 }, { k_lokr_mix_f32 }, { "lokr_mix" }, nullptr, {});
++    f.P.ops[g].lora_site = 0;
++    for (rad_op o : { sh, ex, ks, km }) f.P.ops[o].anchor = (int32_t)g;
++    rad::LoraIssueSite site;
++    site.gemm = g; site.shrink = sh; site.expand = ex;
++    site.opd_a = 0; site.opd_a_scale = 1; site.opd_y = 3;
++    site.a_dtype = RAD_F32; site.y_dtype = RAD_F32;
++    site.pool = 0; site.t = 0;
++    site.R = kR; site.K = kK; site.N = kN;
++    /* One LoKr module: B = 2 blocks of E = 2 activation columns, A = 2 blocks of C = 2 output
++     * columns from y column 4. */
++    rad::LokrIssue li;
++    li.pool = 0; li.shrink = ks; li.mix = km;
++    site.lokr = { li, li };
++    f.P.lora_sites.push_back(site);
++    rad::LoraPool pool;
++    pool.weight = "blk.0.w";
++    pool.a = pa; pool.b = pb; pool.scale = ps;
++    pool.R = kR; pool.K = kK; pool.N = kN; pool.S = kS;
++    f.P.lora_pools.push_back(pool);
++    rad::LoraScratch scr;
++    scr.R = kR;
++    scr.lane[0] = t0; scr.lane[1] = t1;
++    f.P.lora_t.push_back(scr);
++    rad::LokrPool lp;
++    lp.A = 2; lp.B = 2; lp.C = 2; lp.E = 2; lp.y_col = 4;
++    lp.w1 = w1; lp.w2 = w2;
++    lp.active = { 0, 1 };
++    f.P.lokr_pools.push_back(lp);
++    f.P.lokr_t = u;
++    f.P.lokr_width = 4;
++    f.P.lora_rows = rows;
++    CHECK_OK(f.start());
++
++    auto fbuf = [&](rad_buf b) { return (float*)f.ctx.buf_ptr(b); };
++    for (int64_t i = 0; i < kRows * kK; ++i) fbuf(x)[i] = (float)((i * 37) % 23) / 8.0f - 1.0f;
++    for (int64_t i = 0; i < kRows; ++i) fbuf(xs)[i] = 1.0f + (float)(i % 5) / 4.0f;
++    for (int64_t i = 0; i < kS * kR * kK; ++i) fbuf(pa)[i] = (float)((i * 7) % 11) / 4.0f - 1.0f;
++    for (int64_t i = 0; i < kS * kN * kR; ++i) fbuf(pb)[i] = (float)((i * 5) % 13) / 8.0f - 0.5f;
++    for (int64_t i = 0; i < kS * kN; ++i) fbuf(ps)[i] = 0.25f + (float)i / 16.0f;
++    for (int64_t i = 0; i < kS * 4; ++i) {
++        fbuf(w1)[i] = (float)(i + 1) / 4.0f;
++        fbuf(w2)[i] = 1.0f - (float)i / 8.0f;
++    }
++    /* The slot table as the engine fills it for a run of `n` rows: run s all s. */
++    auto fill_rows = [&](int64_t n) {
++        f.P.lora_rows_n = n;
++        int32_t* r = (int32_t*)f.ctx.buf_ptr(rows);
++        for (int64_t i = 0; i < kS * kRows; ++i) r[i] = i < kS * n ? (int32_t)(i / n) : -7;
++    };
++    const int64_t n = 8193;
++    auto run = [&](int64_t rows_n, int64_t lokr_rows) {
++        fill_rows(rows_n);
++        f.P.lokr_rows = lokr_rows;
++        std::fill(fbuf(y), fbuf(y) + kRows * kN, -99.0f);
++        g_rec.clear();
++        CHECK_OK(f.step(n, 0, [&](Ctx& c) {
++            /* The pass's rows, as a plugin names them (brows). */
++            RadOperand opd[4] = { RAD_B_N(x, 0, n), RAD_B_N(xs, 0, n), RAD_W(w), RAD_B_N(y, 0, n) };
++            CHECK_OK(c.issue(g, opd, 4, RAD_N_BATCH));
++        }));
++        return std::vector<float>(fbuf(y), fbuf(y) + kRows * kN);
++    };
++    f.batch.gen = RAD_GEN_PASS_DENOISE;
++    f.ctx.set_gen_lora_slot(1);
++    const std::vector<float> whole = run(kRows, kRows);
++    int pairs = 0;
++    for (const Rec& r : g_rec) pairs += std::strcmp(r.kernel, "shrink") == 0;
++    CHECK_EQ(pairs, 1);
++    const std::vector<float> split = run(8192, 256);
++    pairs = 0;
++    int lokr = 0;
++    for (const Rec& r : g_rec) {
++        pairs += std::strcmp(r.kernel, "shrink") == 0;
++        lokr += std::strcmp(r.kernel, "lokr_mix") == 0;
++    }
++    CHECK_EQ(pairs, 2);                          /* rows [0, 8192) and [8192, 8193) */
++    CHECK_EQ(lokr, (int)((n + 255) / 256));
++    /* Row 8192 (the second chunk's only row) and the rows past the pass untouched. */
++    int bad = 0;
++    for (int64_t i = 0; i < kRows * kN; ++i) bad += whole[(size_t)i] != split[(size_t)i];
++    CHECK_EQ(bad, 0);
++    for (int64_t i = n * kN; i < kRows * kN; ++i) CHECK_EQ(split[(size_t)i], -99.0f);
++    /* Against the dense reference, slot 1, at the boundary rows. */
++    const float* X = fbuf(x);
++    const float* XS = fbuf(xs);
++    for (int64_t r : { (int64_t)0, (int64_t)8191, (int64_t)8192 }) {
++        for (int64_t c = 0; c < kN; ++c) {
++            float want = 0.5f * X[r * kK + c % 4] + (float)c;
++            float tr[kR];
++            for (int64_t j = 0; j < kR; ++j) {
++                float acc = 0;
++                for (int64_t k = 0; k < kK; ++k) acc += fbuf(pa)[1 * kR * kK + j * kK + k] * X[r * kK + k];
++                tr[j] = acc * XS[r];
++            }
++            float acc = 0;
++            for (int64_t j = 0; j < kR; ++j) acc += fbuf(pb)[1 * kN * kR + c * kR + j] * tr[j];
++            want += fbuf(ps)[1 * kN + c] * acc;
++            if (c >= 4) {
++                const int64_t ia = (c - 4) / 2, cc = (c - 4) % 2;
++                float mix = 0;
++                for (int64_t b = 0; b < 2; ++b) {
++                    float uu = 0;
++                    for (int64_t e = 0; e < 2; ++e) uu += fbuf(w2)[4 + cc * 2 + e] * X[r * kK + b * 2 + e];
++                    mix += fbuf(w1)[4 + ia * 2 + b] * uu * XS[r];
++                }
++                want += mix;
++            }
++            CHECK_NEAR(split[(size_t)(r * kN + c)], want, 1e-4);
++        }
++    }
++    f.ctx.set_gen_lora_slot(-1);
++    f.batch.gen = 0;
++}
++
+ /* Site is a property of the weights (spec §5.1). A domain with no kernel in some band is refused,
+  * naming the op and band: the planner was told at declare which sites are unavailable, so asking
+  * anyway is a planner bug. */
+-- 
+2.53.0
+

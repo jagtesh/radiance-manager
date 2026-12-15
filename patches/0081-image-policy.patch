@@ -1,0 +1,497 @@
+From 30d02d6e4fc24839beb404e3a95a682f5ff5d119 Mon Sep 17 00:00:00 2001
+From: radman <radman@localhost>
+Date: Mon, 14 Dec 2026 17:20:24 +0000
+Subject: [PATCH] gen: one image policy table, and reset only joint-step
+ generators
+
+Radman: carry
+
+Patches 0067, 0069 and 0077-0079 each named their generators in their
+own string checks: the trim before restore (Ideogram, Krea), the weight
+cache (Krea, Qwen Image) and the request reset (Ideogram, Krea). They
+are now one table, gen/image_policy.h, read by the park, the restore and
+the reset.
+
+The reset requires RAD_GEN_LAYOUT_JOINT_STEP. Only that layout numbers
+the guidance branches (Driver::build_cond). Under JOINT_GRID every COND
+pass carries branch 0, so a reset would also run at the negative branch.
+Qwen Image 2.1 is JOINT_GRID and conditions through the KV cache. It is
+cached and never reset.
+
+The reset and the pass uploads are issued per rank by stage_image_pass,
+clears first and then uploads on the same stream. Only the engine knows
+the arena boundaries and upload order, so neither a plugin nor the
+gateway can do this.
+
+Tests: the policy table; a two-lane reset that keeps a third lane and
+the adapter; no reset for JOINT_GRID or Qwen; a failed clear uploads
+nothing; branch 1 and denoise passes only upload; a lane freed by a
+cancelled request is reset when the next request's branch 0 names it.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ core/engine.cpp         |  19 ++--
+ core/engine_gen.cpp     |  57 ++++++-----
+ core/gen/image_policy.h |  47 +++++++++
+ core/gen/image_reset.h  |  24 ++++-
+ tests/gen_test.cpp      | 208 ++++++++++++++++++++++++++++++++++++++++
+ 5 files changed, 310 insertions(+), 45 deletions(-)
+ create mode 100644 core/gen/image_policy.h
+
+diff --git a/core/engine.cpp b/core/engine.cpp
+index 23be90d4a..320936c1f 100644
+--- a/core/engine.cpp
++++ b/core/engine.cpp
+@@ -19,6 +19,7 @@
+ #include "build/rad_build.h"
+ #include "device/device.h"
+ #include "device/weight_park.h"
++#include "gen/image_policy.h"
+ #include "format/radfile.h"
+ #include "gen_config.h"
+ #include "kvstream/bringup.h"
+@@ -386,9 +387,9 @@ int Engine::park(int64_t drain_ms, const PageOut& req, PageResult* got, std::str
+         TpCardPause pause(rank_devices());
+         PageOut r = req;
+         r.discard_elastic = true;
+-        const auto name = ranks_.empty() ? std::string{} : ranks_.front()->program.gen_str.name;
+-        const bool cache = name == "krea-2" || name == "krea-2-turbo" ||
+-                           name == "qwen-image-2.1" || name == "qwen-image-2.1-turbo";
++        const bool cache = !ranks_.empty() &&
++                           gen::image_policy(ranks_.front()->program.gen_str.name,
++                                             ranks_.front()->program.generator.layout).cache_weights_on_park;
+         return dev_page_out(owner_, r, got, cache);
+     };
+     /* Already parked: more of it leaves. */
+@@ -890,13 +891,11 @@ int Engine::page_back_in(int64_t* left) {
+     std::vector<PageSpan> refill;
+     {
+         TpCardPause pause(rank_devices());
+-        if (!ranks_.empty()) {
+-            // Reusing cached GPU handles during remap can corrupt restored image weights.
+-            const auto& name = ranks_[0]->program.gen_str.name;
+-            if (name == "ideogram-4.6-dev" || name == "krea-2" || name == "krea-2-turbo") {
+-                for (int d : rank_devices()) dev_vmem_trim(d);
+-            }
+-        }
++        // Reusing cached GPU handles during remap can corrupt restored image weights.
++        if (!ranks_.empty() &&
++            gen::image_policy(ranks_[0]->program.gen_str.name,
++                              ranks_[0]->program.generator.layout).trim_spares_before_restore)
++            for (int d : rank_devices()) dev_vmem_trim(d);
+         if (const int rc = dev_page_in_begin(owner_, left, &refill); rc < 0) return rc;
+     }
+     /* The refill's writes wait for the begin's clears of recycled chunks, which run beside its
+diff --git a/core/engine_gen.cpp b/core/engine_gen.cpp
+index 6a7cfd79e..ef3277619 100644
+--- a/core/engine_gen.cpp
++++ b/core/engine_gen.cpp
+@@ -98,36 +98,33 @@ int Engine::gen_loop() {
+             drain_ranks();
+             return stop(ps);
+         }
+-        if (img_gen_ && b->gen == RAD_GEN_PASS_COND) {
+-            for (auto& rk : ranks_) {
+-                auto& ctx = rk->ctx;
+-                const int rc = gen::reset_image_request(rk->program, *b, ctx.arena_bytes(),
+-                    [&](int64_t offset, int64_t bytes) {
+-                        auto* base = static_cast<char*>(ctx.arena_base());
+-                        return rad_memset_async(base + offset, 0, bytes, ctx.stream());
+-                    });
+-                if (rc < 0) {
+-                    RAD_ERR("Image request reset failed on rank %d: %s", rk->index, rad_strerror(rc));
+-                    drain_ranks();
+-                    return stop(rc);
+-                }
+-            }
+-        }
+-        /* What the pass reads from the host in plugin buffers (an external conditioning), on each
+-         * rank's stream ahead of the pass. */
+-        for (const gen::IPassDriver::Upload& u : gen_->uploads()) {
+-            for (auto& rk : ranks_) {
+-                void* dst = rk->ctx.buf_ptr(u.buf);
+-                if (!dst) {
+-                    RAD_ERR("the generator's input buffer '%s' was declared but never planned",
+-                            rk->program.buffers[u.buf].name.c_str());
+-                    drain_ranks();
+-                    return stop(RAD_E_STATE);
+-                }
+-                if (const int us = rad_memcpy_async(dst, u.host, u.bytes, rk->ctx.stream()); us < 0) {
+-                    drain_ranks();
+-                    return stop(us);
+-                }
++        /* Each rank's stream: an image request's reset (gen/image_reset.h), then what the pass
++         * reads from the host in plugin buffers (an external conditioning, a remote VAE's
++         * latents), so no clear lands on a fresh upload. */
++        for (auto& rk : ranks_) {
++            auto& ctx = rk->ctx;
++            const int rc = gen::stage_image_pass(rk->program, *b, ctx.arena_bytes(), img_gen_ != nullptr,
++                [&](int64_t offset, int64_t bytes) {
++                    auto* base = static_cast<char*>(ctx.arena_base());
++                    return rad_memset_async(base + offset, 0, bytes, ctx.stream());
++                },
++                [&]() -> int {
++                    for (const gen::IPassDriver::Upload& u : gen_->uploads()) {
++                        void* dst = ctx.buf_ptr(u.buf);
++                        if (!dst) {
++                            RAD_ERR("the generator's input buffer '%s' was declared but never planned",
++                                    rk->program.buffers[u.buf].name.c_str());
++                            return RAD_E_STATE;
++                        }
++                        if (const int us = rad_memcpy_async(dst, u.host, u.bytes, ctx.stream()); us < 0)
++                            return us;
++                    }
++                    return RAD_OK;
++                });
++            if (rc < 0) {
++                RAD_ERR("staging the generator pass failed on rank %d: %s", rk->index, rad_strerror(rc));
++                drain_ranks();
++                return stop(rc);
+             }
+         }
+         for (auto& rk : ranks_) rk->ctx.set_gen_lora_slot(gen_->lora_slot());
+diff --git a/core/gen/image_policy.h b/core/gen/image_policy.h
+new file mode 100644
+index 000000000..d837ad57c
+--- /dev/null
++++ b/core/gen/image_policy.h
+@@ -0,0 +1,47 @@
++#pragma once
++
++#include <string_view>
++
++#include "rad_builder.h"
++
++namespace rad::gen {
++
++/* Radman's per-generator handling of image models, decided in one place from the generator's
++ * declared name and layout. A flag is on only for the generators whose evidence asked for it;
++ * another generator with a different buffer layout is not swept in by a shared name check.
++ *
++ *   trim_spares_before_restore  0069 (Ideogram), 0077 (Krea 2): the card's spare device handles
++ *                               go back to the driver before the restore maps its chunks again.
++ *   cache_weights_on_park       0078 (Krea 2, Qwen Image 2.1): sealed weights a container could
++ *                               rebuild are kept in spare host memory across a park.
++ *   reset_request_lanes         0067 (Ideogram), 0079 (Krea 2): scratch and a new request's
++ *                               lat_state, lat_preview and cond_store lanes are cleared before its
++ *                               first conditioning branch. Needs RAD_GEN_LAYOUT_JOINT_STEP: only
++ *                               that layout numbers the guidance branches (Driver::build_cond), so
++ *                               on any other a reset would also run at the negative branch.
++ *   reset_repaint_and_staging   0079 (Krea 2): the request's lat_repaint and lat_mask lanes and the
++ *                               shared upload staging (ext_cond, ext_ref_lat) too.
++ *
++ * Qwen Image 2.1 is JOINT_GRID and keeps its conditioning in the KV cache, not cond_store; its
++ * outputs repeated exactly across switches, so it is cached but never reset. */
++struct ImagePolicy {
++    bool trim_spares_before_restore = false;
++    bool cache_weights_on_park = false;
++    bool reset_request_lanes = false;
++    bool reset_repaint_and_staging = false;
++};
++
++inline ImagePolicy image_policy(std::string_view name, int32_t layout) {
++    const bool krea = name == "krea-2" || name == "krea-2-turbo";
++    const bool ideogram = name == "ideogram-4.6-dev";
++    const bool qwen = name == "qwen-image-2.1" || name == "qwen-image-2.1-turbo";
++    const bool joint_step = layout == RAD_GEN_LAYOUT_JOINT_STEP;
++    ImagePolicy p;
++    p.trim_spares_before_restore = krea || ideogram;
++    p.cache_weights_on_park = krea || qwen;
++    p.reset_request_lanes = (krea || ideogram) && joint_step;
++    p.reset_repaint_and_staging = krea && joint_step;
++    return p;
++}
++
++}  // namespace rad::gen
+diff --git a/core/gen/image_reset.h b/core/gen/image_reset.h
+index c8be2a9df..a1512610c 100644
+--- a/core/gen/image_reset.h
++++ b/core/gen/image_reset.h
+@@ -1,17 +1,20 @@
+ #pragma once
+ 
+ #include "rad_core.h"
++#include "image_policy.h"
+ 
+ namespace rad::gen {
+ 
+ /* Called between drained passes, before the first conditioning branch of a new
+- * request. The top of the arena is transient and can even be recycled VRAM
+- * after a park. The fixed part also holds adapters and other lanes' live state.
+- * Krea also has shared staging buffers overwritten by the upcoming uploads. */
++ * request (image_policy: reset_request_lanes). The top of the arena is transient and
++ * can even be recycled VRAM after a park. The fixed part also holds adapters and other
++ * lanes' live state. Krea also has shared staging buffers overwritten by the upcoming
++ * uploads, which the caller issues after these clears on the same stream. */
+ template<class Clear>
+ int reset_image_request(const Program& p, const RadBatch& batch, int64_t arena_bytes, Clear clear) {
+-    const bool krea = p.gen_str.name == "krea-2" || p.gen_str.name == "krea-2-turbo";
+-    if (batch.gen != RAD_GEN_PASS_COND || (!krea && p.gen_str.name != "ideogram-4.6-dev") ||
++    const ImagePolicy policy = image_policy(p.gen_str.name, p.generator.layout);
++    const bool krea = policy.reset_repaint_and_staging;
++    if (batch.gen != RAD_GEN_PASS_COND || !policy.reset_request_lanes ||
+         !batch.gen_b || batch.gen_b->branch != 0) return RAD_OK;
+     const auto& g = *batch.gen_b;
+     const int64_t lanes = p.generator.max_lanes;
+@@ -46,4 +49,15 @@ int reset_image_request(const Program& p, const RadBatch& batch, int64_t arena_b
+     return RAD_OK;
+ }
+ 
++/* A pass's first writes on one rank's stream, in this order: an image request's reset (only
++ * for an image generator, `image`), then the host uploads the pass reads. Both are issued on the
++ * same stream, so the clears of shared staging never land on the new request's uploads. */
++template<class Clear, class Upload>
++int stage_image_pass(const Program& p, const RadBatch& batch, int64_t arena_bytes, bool image,
++                     Clear clear, Upload upload) {
++    if (image)
++        if (const int rc = reset_image_request(p, batch, arena_bytes, clear); rc < 0) return rc;
++    return upload();
++}
++
+ }  // namespace rad::gen
+diff --git a/tests/gen_test.cpp b/tests/gen_test.cpp
+index 81795940e..55fc40620 100644
+--- a/tests/gen_test.cpp
++++ b/tests/gen_test.cpp
+@@ -8,9 +8,11 @@ using namespace sched_fake;
+ #include "gen/driver.h"
+ #include "gen/remote.h"
+ #include "gen/image_reset.h"
++#include "gen/image_policy.h"
+ #include "gen/gen.h"
+ #include "gen/upscale.h"
+ 
++#include <algorithm>
+ #include <cmath>
+ #include <limits>
+ #include <string>
+@@ -1411,6 +1413,7 @@ TEST(ndtri_is_the_standard_normal_quantile) {
+ TEST(ideogram_resets_scratch_and_only_new_lanes_once) {
+     Program p;
+     p.gen_str.name = "ideogram-4.6-dev";
++    p.generator.layout = RAD_GEN_LAYOUT_JOINT_STEP;
+     p.generator.max_lanes = 2;
+     p.arena_fixed_bytes = 64;
+     p.buffers.resize(5);
+@@ -1455,6 +1458,7 @@ TEST(ideogram_resets_scratch_and_only_new_lanes_once) {
+ 
+ TEST(krea_resets_new_lanes_and_upload_staging_before_cond_only) {
+     Program p;
++    p.generator.layout = RAD_GEN_LAYOUT_JOINT_STEP;
+     p.generator.max_lanes = 2;
+     p.arena_fixed_bytes = 128;
+     const char* names[] = {"lat_state", "lat_preview", "cond_store", "lat_repaint", "lat_mask",
+@@ -1497,6 +1501,210 @@ TEST(krea_resets_new_lanes_and_upload_staging_before_cond_only) {
+     }
+ }
+ 
++/* One table decides Radman's per-generator handling (gen/image_policy.h). Qwen Image is cached
++ * but never reset: its layout is JOINT_GRID, whose conditioning passes all carry branch 0, and
++ * it keeps its conditioning in the KV cache. A Krea or Ideogram name on another layout is not
++ * reset either. */
++TEST(image_policy_names_each_generators_handling_once) {
++    struct Row { const char* name; int32_t layout; bool trim, cache, reset, staging; };
++    const Row rows[] = {
++        { "krea-2",               RAD_GEN_LAYOUT_JOINT_STEP, true,  true,  true,  true  },
++        { "krea-2-turbo",         RAD_GEN_LAYOUT_JOINT_STEP, true,  true,  true,  true  },
++        { "ideogram-4.6-dev",     RAD_GEN_LAYOUT_JOINT_STEP, true,  false, true,  false },
++        { "qwen-image-2.1",       RAD_GEN_LAYOUT_JOINT_GRID, false, true,  false, false },
++        { "qwen-image-2.1-turbo", RAD_GEN_LAYOUT_JOINT_GRID, false, true,  false, false },
++        { "qwen-image-2.1",       RAD_GEN_LAYOUT_JOINT_STEP, false, true,  false, false },
++        { "krea-2",               RAD_GEN_LAYOUT_JOINT_GRID, true,  true,  false, false },
++        { "qwen-image-edit-plus", RAD_GEN_LAYOUT_JOINT_STEP, false, false, false, false },
++        { "",                     0,                         false, false, false, false },
++    };
++    for (const Row& r : rows) {
++        const gen::ImagePolicy p = gen::image_policy(r.name, r.layout);
++        CHECK_EQ(p.trim_spares_before_restore, r.trim);
++        CHECK_EQ(p.cache_weights_on_park, r.cache);
++        CHECK_EQ(p.reset_request_lanes, r.reset);
++        CHECK_EQ(p.reset_repaint_and_staging, r.staging);
++    }
++}
++
++namespace {
++/* A Krea-shaped arena: three lanes of every per-lane store, shared staging, an adapter, then
++ * scratch from `fixed` on. */
++Program krea_reset_program(const char* name, int32_t layout) {
++    Program p;
++    p.gen_str.name = name;
++    p.generator.layout = layout;
++    p.generator.max_lanes = 3;
++    p.arena_fixed_bytes = 8 * 24;
++    const char* names[] = {"lat_state", "lat_preview", "cond_store", "lat_repaint", "lat_mask",
++                           "ext_cond", "ext_ref_lat", "lora"};
++    p.buffers.resize(9);
++    for (int i = 0; i < 8; ++i) {
++        auto& buf = p.buffers[i + 1];
++        buf.decl.kind = RAD_BUF_PERSIST;
++        buf.decl.domain = RAD_DOMAIN_DEVICE;
++        buf.name = names[i];
++        buf.arena_offset = 24 * i;
++        buf.bytes = 24;
++    }
++    return p;
++}
++}  // namespace
++
++/* Patch 0079 over several lanes: a two-image request on lanes 0 and 2 clears those lanes of every
++ * per-lane store and the shared staging, and keeps lane 1 (another request's images) and the
++ * adapter. A JOINT_GRID program, or Qwen's name, is never reset: no clear is issued at all. */
++TEST(image_reset_clears_only_the_new_requests_lanes_and_skips_other_layouts) {
++    Program p = krea_reset_program("krea-2", RAD_GEN_LAYOUT_JOINT_STEP);
++    const int64_t arena = 8 * 24 + 16;
++    int32_t lanes[2] = { 2, 0 };
++    RadGenBatch g{};
++    g.lane_h = lanes;
++    g.n_lane = 2;
++    RadBatch b{};
++    b.gen = RAD_GEN_PASS_COND;
++    b.gen_b = &g;
++    std::vector<uint8_t> bytes((size_t)arena, 123);
++    auto clear = [&](int64_t off, int64_t n) -> int {
++        CHECK(off >= 0 && off + n <= arena);
++        if (off < 0 || off + n > arena) return RAD_E_INVAL;
++        std::fill(bytes.begin() + off, bytes.begin() + off + n, 0);
++        return RAD_OK;
++    };
++    REQUIRE_EQ(gen::reset_image_request(p, b, arena, clear), RAD_OK);
++    for (int64_t i = 0; i < arena; ++i) {
++        const int64_t buf = i / 24, lane = (i % 24) / 8;
++        const bool want = i >= 8 * 24              /* scratch */
++                          || buf == 5 || buf == 6  /* ext_cond, ext_ref_lat */
++                          || (buf < 5 && lane != 1);
++        CHECK_EQ(bytes[(size_t)i], want ? 0 : 123);
++    }
++    int calls = 0;
++    auto count = [&](int64_t, int64_t) { ++calls; return RAD_OK; };
++    const std::pair<const char*, int32_t> others[] = {
++        { "krea-2", RAD_GEN_LAYOUT_JOINT_GRID },
++        { "qwen-image-2.1", RAD_GEN_LAYOUT_JOINT_GRID },
++        { "qwen-image-2.1", RAD_GEN_LAYOUT_JOINT_STEP },
++    };
++    for (const auto& [name, layout] : others) {
++        const Program q = krea_reset_program(name, layout);
++        CHECK_EQ(gen::reset_image_request(q, b, arena, count), RAD_OK);
++    }
++    CHECK_EQ(calls, 0);
++    /* A lane past the declared ones is refused before anything is cleared. */
++    lanes[1] = 3;
++    CHECK_EQ(gen::reset_image_request(p, b, arena, count), RAD_E_STATE);
++    CHECK_EQ(calls, 0);
++}
++
++/* The reset and the uploads go out in one order on a rank's stream: every clear, then every
++ * upload. A failed clear uploads nothing; a generator that is not an image model is not reset. */
++TEST(an_image_pass_is_reset_before_its_uploads) {
++    Program p = krea_reset_program("krea-2", RAD_GEN_LAYOUT_JOINT_STEP);
++    const int64_t arena = 8 * 24 + 16;
++    int32_t lane = 1;
++    RadGenBatch g{};
++    g.lane_h = &lane;
++    g.n_lane = 1;
++    RadBatch b{};
++    b.gen = RAD_GEN_PASS_COND;
++    b.gen_b = &g;
++    std::string order;
++    auto clear = [&](int64_t, int64_t) { order += 'c'; return RAD_OK; };
++    auto upload = [&]() { order += 'u'; return RAD_OK; };
++    REQUIRE_EQ(gen::stage_image_pass(p, b, arena, true, clear, upload), RAD_OK);
++    REQUIRE(!order.empty());
++    CHECK_EQ(order.back(), 'u');
++    CHECK_EQ(order.find('u'), order.size() - 1);
++    order.clear();
++    auto fail = [&](int64_t, int64_t) { order += 'c'; return RAD_E_DEVICE; };
++    CHECK_EQ(gen::stage_image_pass(p, b, arena, true, fail, upload), RAD_E_DEVICE);
++    CHECK_EQ(order, std::string("c"));
++    order.clear();
++    CHECK_EQ(gen::stage_image_pass(p, b, arena, false, clear, upload), RAD_OK);
++    CHECK_EQ(order, std::string("u"));
++    /* The guidance branch and the denoise passes of the same request upload without a reset. */
++    order.clear();
++    g.branch = 1;
++    CHECK_EQ(gen::stage_image_pass(p, b, arena, true, clear, upload), RAD_OK);
++    CHECK_EQ(order, std::string("u"));
++    g.branch = 0;
++    b.gen = RAD_GEN_PASS_DENOISE;
++    order.clear();
++    CHECK_EQ(gen::stage_image_pass(p, b, arena, true, clear, upload), RAD_OK);
++    CHECK_EQ(order, std::string("u"));
++}
++
++/* A cancelled request's lane goes to the next request, whose first conditioning pass (branch 0)
++ * names it, so the reset clears what the cancelled one left there; its guidance branch does not
++ * reset again, and the cancelled request's own guidance branch never runs. */
++TEST(a_lane_freed_by_a_cancelled_request_is_reset_for_the_next) {
++    Program prog;
++    prog.generator = decl_base();
++    RadGeneratorDecl& d = prog.generator;
++    d.layout = RAD_GEN_LAYOUT_JOINT_STEP;
++    d.cond_rows = 64;
++    d.pad_multiple = 8;
++    d.pad_token = 99;
++    d.max_lanes = 3;
++    prog.ctx.max_tok = 2048;
++    prog.ctx.max_seqs = 8;
++    prog.kv_groups.emplace_back();
++    gen::Driver drv;
++    REQUIRE_EQ(drv.init(prog, nullptr, { gen::Driver::RankIO{} }), (int)RAD_OK);
++    auto request = [] {
++        auto r = std::make_unique<gen::Request>();
++        r->width = 64;
++        r->height = 32;
++        r->n = 1;
++        r->pos.tokens = { 1, 2, 3 };
++        r->has_neg = true;
++        r->neg.tokens = { 1, 4 };
++        r->cfg = 3.0f;
++        r->ticket = std::make_shared<gen::Ticket>();
++        return r;
++    };
++    std::string why;
++    auto a = request();
++    auto ta = a->ticket;
++    REQUIRE_EQ(drv.submit(std::move(a), &why), (int)RAD_OK);
++    const RadBatch* b = drv.next(0);
++    REQUIRE(b != nullptr);
++    REQUIRE_EQ(b->gen, (int32_t)RAD_GEN_PASS_COND);
++    REQUIRE_EQ(b->gen_b->branch, (int32_t)0);
++    REQUIRE_EQ(b->gen_b->n_lane, (int64_t)1);
++    const int32_t lane_a = b->gen_b->lane_h[0];
++    CHECK_OK(drv.done());
++    ta->cancel.store(true, std::memory_order_release);
++
++    auto c = request();
++    REQUIRE_EQ(drv.submit(std::move(c), &why), (int)RAD_OK);
++    b = drv.next(1);
++    if (!b) b = drv.next(2);   /* the cancellation may take a tick of its own */
++    REQUIRE(b != nullptr);
++    CHECK(ta->finished());
++    REQUIRE_EQ(b->gen, (int32_t)RAD_GEN_PASS_COND);
++    REQUIRE_EQ(b->gen_b->branch, (int32_t)0);
++    REQUIRE_EQ(b->gen_b->n_lane, (int64_t)1);
++    CHECK_EQ(b->gen_b->lane_h[0], lane_a);
++
++    Program arena = krea_reset_program("krea-2", RAD_GEN_LAYOUT_JOINT_STEP);
++    std::vector<int64_t> cleared;
++    auto clear = [&](int64_t off, int64_t) { cleared.push_back(off); return RAD_OK; };
++    REQUIRE_EQ(gen::reset_image_request(arena, *b, 8 * 24, clear), RAD_OK);
++    CHECK_EQ(cleared.size(), (size_t)7);   /* five lanes' stores, two shared stagings */
++    CHECK(std::find(cleared.begin(), cleared.end(), (int64_t)lane_a * 8) != cleared.end());
++    CHECK_OK(drv.done());
++    b = drv.next(3);
++    REQUIRE(b != nullptr);
++    REQUIRE_EQ(b->gen, (int32_t)RAD_GEN_PASS_COND);
++    CHECK_EQ(b->gen_b->branch, (int32_t)1);
++    cleared.clear();
++    REQUIRE_EQ(gen::reset_image_request(arena, *b, 8 * 24, clear), RAD_OK);
++    CHECK(cleared.empty());
++    CHECK_OK(drv.done());
++}
++
+ TEST(the_logit_normal_schedule_is_ideograms) {
+     const RadGeneratorDecl d = ideogram_decl();
+     for (int n : { 1, 4, 12, 30 })
+-- 
+2.53.0
+

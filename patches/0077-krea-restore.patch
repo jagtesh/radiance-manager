@@ -1,0 +1,37 @@
+From aaa7883ccc117092df706fd1ca8d0580aac8e6e3 Mon Sep 17 00:00:00 2001
+From: radman <radman@localhost>
+Date: Mon, 14 Dec 2026 13:43:05 +0000
+Subject: [PATCH] engine: trim cached GPU allocations before Krea 2 restore
+
+Radman: carry
+
+A two-reference edit after repeated Qwen Image switches returned
+colored noise with HTTP 200. Extend the Ideogram remap precaution
+to Krea 2 and Krea 2 Turbo. Only the engine owns the card pause
+and allocation cache. No work is added to resident requests.
+---
+ core/engine.cpp | 8 ++++++--
+ 1 file changed, 6 insertions(+), 2 deletions(-)
+
+diff --git a/core/engine.cpp b/core/engine.cpp
+index 8857df73d..d0673def1 100644
+--- a/core/engine.cpp
++++ b/core/engine.cpp
+@@ -886,8 +886,12 @@ int Engine::page_back_in(int64_t* left) {
+     std::vector<PageSpan> refill;
+     {
+         TpCardPause pause(rank_devices());
+-        if (!ranks_.empty() && ranks_[0]->program.gen_str.name == "ideogram-4.6-dev") {
+-            for (int d : rank_devices()) dev_vmem_trim(d);
++        if (!ranks_.empty()) {
++            // Reusing cached GPU handles during remap can corrupt restored image weights.
++            const auto& name = ranks_[0]->program.gen_str.name;
++            if (name == "ideogram-4.6-dev" || name == "krea-2" || name == "krea-2-turbo") {
++                for (int d : rank_devices()) dev_vmem_trim(d);
++            }
+         }
+         if (const int rc = dev_page_in_begin(owner_, left, &refill); rc < 0) return rc;
+     }
+-- 
+2.53.0
+

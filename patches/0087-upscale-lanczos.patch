@@ -1,0 +1,114 @@
+From dbb2478aa63b7e0b3df71644a4e391fd7a9cfb04 Mon Sep 17 00:00:00 2001
+From: radman <radman@localhost>
+Date: Mon, 14 Dec 2026 18:22:21 +0000
+Subject: [PATCH] images: deliver a 1.25x Lanczos reduction from a 4x upscaler
+
+Radman: candidate
+
+The architecture sees individual tiles. The gateway only sees a compressed file. Filter once in the server after tile blending and before the first encode, preserving alpha and the requested codec. Keep auto at native scale.
+---
+ core/server/images.cpp | 13 ++++++++++--
+ tests/images_test.cpp  | 48 ++++++++++++++++++++++++++++++++++++++++++
+ 2 files changed, 59 insertions(+), 2 deletions(-)
+
+diff --git a/core/server/images.cpp b/core/server/images.cpp
+index 04bf692fd..c19074463 100644
+--- a/core/server/images.cpp
++++ b/core/server/images.cpp
+@@ -1477,9 +1477,11 @@ HttpResponse Server::handle_upscale(const HttpRequest& req, const json& body,
+         e.supported = { "png", "jpeg", "webp" };
+         return error_response(e, req.peer);
+     }
+-    if (str("size", &size) < 0 || (!size.empty() && size != "auto"))
++    if (str("size", &size) < 0 || (!size.empty() && size != "auto" &&
++                                    !(info.scale == 4 && size == "1.25x")))
+         return error_response(err_bad("size", "an upscale's size is the picture's times " +
+-                                                  std::to_string(info.scale) + "; send auto"),
++                                                  std::to_string(info.scale) + "; send auto" +
++                                                  (info.scale == 4 ? " or 1.25x" : "")),
+                               req.peer);
+     int32_t comp = -1;
+     if (body.contains("output_compression") && !body["output_compression"].is_null()) {
+@@ -1521,6 +1523,13 @@ HttpResponse Server::handle_upscale(const HttpRequest& req, const json& body,
+         e.message = why.empty() ? "the upscale failed" : why;
+         return error_response(e, req.peer);
+     }
++    if (size == "1.25x") {
++        // Filter the blended frame once, before encoding. Round each source side half up.
++        const auto side = [](int32_t n) { return int32_t((5LL * n + 2) / 4); };
++        mm::FrameRGBA reduced;
++        mm::resize_lanczos_rgba(up, side(src.w), side(src.h), &reduced);
++        up = std::move(reduced);
++    }
+     const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+     bool alpha = false;
+     for (size_t i = 3; i < src.rgba.size() && !alpha; i += 4) alpha = src.rgba[i] != 255;
+diff --git a/tests/images_test.cpp b/tests/images_test.cpp
+index a16c831f7..f272fe107 100644
+--- a/tests/images_test.cpp
++++ b/tests/images_test.cpp
+@@ -14,6 +14,7 @@
+ #include "server/media_req.h"
+ 
+ #include "mm/media.h"
++#include "mm/imaging.h"
+ 
+ #include <future>
+ 
+@@ -54,6 +55,53 @@ std::string data_url(const std::string& bytes) {
+ 
+ }  /* namespace */
+ 
++TEST(fourfold_upscale_can_deliver_a_single_lanczos_reduction_before_encoding) {
++    if (!mm::decoder_available()) SKIP("image codec unavailable");
++    struct Upscaler final : IUpscaler {
++        UpscaleInfo spec{"test", 4, 32, 1024 * 1024};
++        mm::FrameRGBA native;
++        int calls = 0;
++        const UpscaleInfo& info() const override { return spec; }
++        int64_t queued() const override { return 0; }
++        int64_t running() const override { return 0; }
++        int upscale(const mm::FrameRGBA& in, const std::atomic<bool>&, mm::FrameRGBA* out,
++                    std::string*) override {
++            ++calls;
++            mm::resize_bilinear_rgba(in, 4 * in.w, 4 * in.h, &native);
++            for (size_t i = 0; i < native.rgba.size(); i += 4)
++                native.rgba[i] = (uint8_t)((i / 4 * 73) % 256);
++            *out = native;
++            return 0;
++        }
++    } u;
++    Fixture f(Fixture::Tweak{[&](ServerOptions& o, Deps& d) {
++        d.upscale = &u;
++        o.image_model = true;
++    }});
++    json req = {{"image", data_url(png(61, 34, 0, 255))}, {"size", "1.25x"}};
++    auto post = [&] { return f.post("/v1/images/edits", req.dump()); };
++    auto response = post();
++    REQUIRE_EQ(response.status, 200);
++    const auto body = json::parse(response.body);
++    CHECK_EQ(body.value("size", ""), std::string("76x43"));
++    CHECK_EQ(body.value("background", ""), std::string("transparent"));
++    std::vector<uint8_t> bytes;
++    REQUIRE(base64_decode(body["data"][0]["b64_json"].get<std::string>(), &bytes));
++    mm::FrameRGBA actual, expected;
++    std::string why;
++    REQUIRE_EQ(mm::decode_image_rgba(bytes.data(), bytes.size(), 1024*1024, &actual, &why), 0);
++    mm::resize_lanczos_rgba(u.native, 76, 43, &expected);
++    CHECK(actual.w == 76 && actual.h == 43 && actual.rgba == expected.rgba);
++    req["size"] = "auto";
++    CHECK_EQ(json::parse(post().body).value("size", ""), std::string("244x136"));
++    req["size"] = "1.5x";
++    CHECK_EQ(post().status, 400);
++    req["size"] = "1.25x";
++    u.spec.scale = 2;
++    CHECK_EQ(post().status, 400);
++    CHECK_EQ(u.calls, 2);
++}
++
+ /* ================================================================== refusals */
+ 
+ /* A request this deployment cannot serve is a 400 naming the field it is about, before anything
+-- 
+2.53.0
+

@@ -190,6 +190,9 @@ pub struct ModelSpec {
     /// none advertised. The engine decides what it accepts (its `reasoning-effort-map`).
     #[serde(default, deserialize_with = "crate::yaml::strings")]
     pub reasoning_efforts: Vec<String>,
+    /// Canvas for omitted dimensions on generation and edit routes. Empty leaves sizing to the engine.
+    #[serde(default, deserialize_with = "crate::yaml::string")]
+    pub default_image_size: String,
     /// Image tools: aligned edit references and beside generation references (Krea Identity
     /// Edit V2).
     #[serde(default)]

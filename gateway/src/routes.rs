@@ -7,7 +7,7 @@
 //!     model: krea2                         # the engine model it goes to
 //!     name: Krea 2 · mid                   # /v1/models `name` and `description`; listed: false hides it
 //!     description: ...
-//!     set: {size: "1536x1536"}             # fields that replace what the client sent (objects whole)
+//!     set: {size: "1024x1024"}             # fields that replace what the client sent (objects whole)
 //!     defaults: {lora_profile: aster}       # fields set only when the request lacks them
 //!
 //!   "krea2-{profile}":                     # one ID per LoRA profile of the model
@@ -187,13 +187,13 @@ mod tests {
         let load = |routes: &str| load_text(&d.join("gateway.yaml"), &format!("{BASE}routes:\n{routes}"));
         let c = load(
             "  # comment\n  krea2-aster:\n    model: krea2\n    defaults: {lora_profile: aster}\n\
-             \x20 krea2-mid:\n    model: krea2\n    name: Mid\n    set: {size: \"1536x1536\"}\n  k2:\n    model: krea2\n",
+             \x20 krea2-mid:\n    model: krea2\n    name: Mid\n    set: {size: \"1024x1024\"}\n  k2:\n    model: krea2\n",
         )
         .unwrap();
         let ids: Vec<&str> = c.routes.iter().map(|(id, _)| id.as_str()).collect();
         assert_eq!(ids, ["krea2-aster", "krea2-mid", "k2"]);
         assert_eq!(c.routes[0].1.params, serde_json::json!({"lora_profile?": "aster"}).as_object().unwrap().clone());
-        assert_eq!((c.routes[1].1.name.as_str(), c.routes[1].1.params["size"].as_str()), ("Mid", Some("1536x1536")));
+        assert_eq!((c.routes[1].1.name.as_str(), c.routes[1].1.params["size"].as_str()), ("Mid", Some("1024x1024")));
         assert!(c.routes[2].1.params.is_empty());
         let bad = |routes: &str| load(routes).unwrap_err();
         assert!(bad("  x:\n    model: krea2\n    params: {}\n").contains("unknown field `params`"));
@@ -260,6 +260,20 @@ mod tests {
         assert!(c.routes.iter().any(|(id, _)| id == "krea2-mid"));
         assert!(!c.routes.iter().any(|(_, r)| r.model == "radiance-qwen-amd"));
         let route = |id: &str| &c.routes.iter().find(|(x, _)| x == id).unwrap().1;
+        let upscale = crate::routing::Routes::new(&c).target(&c, "Esrgan1.25x");
+        assert_eq!(upscale.model, "esrgan-4x");
+        assert!(upscale.listed && upscale.is_image_edit_preset());
+        assert_eq!(upscale.params.unwrap()["size"], "1.25x");
+        for id in ["krea2", "krea2-hq", "kroma", "kroma-031", "qwen-image", "moss", "ideogram-4.6-dev"] {
+            assert_eq!(c.model(id).default_image_size, "768x768", "{id}");
+        }
+        for (id, r) in &c.routes {
+            for (suffix, size) in [("-mid", "1024x1024"), ("-hi", "1536x1536")] {
+                if id.ends_with(suffix) {
+                    assert_eq!(r.params["size"], size, "{id}");
+                }
+            }
+        }
         // krea2-edit: the identity edit, listed; krea2-dual refused.
         assert_eq!((route("krea2-edit").listed, route("krea2-edit").params["mode"].as_str()), (true, Some("identity_edit")));
         assert!(!route("krea2-dual").listed && route("krea2-dual").refuse.contains("no such sampler"));

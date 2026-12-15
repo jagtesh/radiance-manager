@@ -1,0 +1,268 @@
+From 61b2881285bd46d8a419a1e514a92fd75fae6bfe Mon Sep 17 00:00:00 2001
+From: radman <radman@localhost>
+Date: Mon, 14 Dec 2026 17:28:14 +0000
+Subject: [PATCH] images: remote text conditioning must be the plugin's width a
+ token, both branches
+
+Radman: candidate
+
+remote_condition checks that a reply is consistent with its own header.
+The server checked the row width for Ideogram only. The driver checked
+only that a branch fit `ext_cond` and that its values divided evenly by
+its tokens, then uploaded the bytes it received. A wrong width that
+fit was accepted. Qwen Image and MOSS-Image could then read the previous
+upload's tail of `ext_cond`, and Krea 2's negative branch could read the
+positive branch's taps.
+
+The plugins' layouts, from their declarations: Krea 2 reads twelve rows
+of n_embd a token, token-major (kNTaps; step_cond slices drop * kNTaps
+rows). Ideogram reads one row of 13 n_embd (53248). Qwen Image 2.1 and
+MOSS-Image read one row of n_embd. image_policy gives the rows a token
+fills (12 for Krea 2, 1 otherwise). Driver::ext_token_width is that
+times `ext_cond`'s declared width. Submit requires each branch to hold
+exactly tokens times that width, and the server refuses a remote reply
+whose rows are any other width.
+
+Only the engine knows the plugin's buffer layout. The gateway cannot
+check this.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ core/engine_server.cpp  |  1 +
+ core/gen/driver.cpp     | 21 +++++++++---
+ core/gen/driver.h       |  4 +++
+ core/gen/image_policy.h |  7 ++++
+ core/server/iface.h     |  2 ++
+ core/server/images.cpp  |  5 +++
+ tests/gen_test.cpp      | 72 +++++++++++++++++++++++++++++++++++++++++
+ 7 files changed, 108 insertions(+), 4 deletions(-)
+
+diff --git a/core/engine_server.cpp b/core/engine_server.cpp
+index 879643759..e8320f396 100644
+--- a/core/engine_server.cpp
++++ b/core/engine_server.cpp
+@@ -1074,6 +1074,7 @@ int Engine::run_server() {
+             return RAD_E_INVAL;
+         }
+         in.encoder_url = cfg_.image_encoder_url;
++        in.ext_width = img_gen_->ext_token_width();
+         /* Likewise a plugin reading its references' latents from outside (`ext_ref_lat`) needs
+          * the remote VAE, and only such a plugin takes one. */
+         if (img_gen_->takes_ext_refs() != !cfg_.image_vae_url.empty()) {
+diff --git a/core/gen/driver.cpp b/core/gen/driver.cpp
+index b87c9d28e..111c265e1 100644
+--- a/core/gen/driver.cpp
++++ b/core/gen/driver.cpp
+@@ -1,5 +1,6 @@
+ /* driver.cpp -- the image generator's pass driver (driver.h). */
+ #include "driver.h"
++#include "image_policy.h"
+ #include "sched/mem_iface.h"
+ 
+ #include <algorithm>
+@@ -166,6 +167,9 @@ int Driver::init(const Program& prog, IKVManager* kv, const std::vector<RankIO>&
+         if (prog.buffers[i].name == "ext_cond" && prog.buffers[i].decl.dtype == RAD_BF16) {
+             ext_buf_ = (rad_buf)i;
+             ext_bytes_ = prog.buffers[i].bytes;
++            const RadBufDecl& ed = prog.buffers[i].decl;
++            ext_token_width_ = (ed.rank >= 1 ? ed.shape[ed.rank - 1] : 0) *
++                               image_policy(prog.gen_str.name, prog.generator.layout).ext_cond_rows_per_token;
+         }
+     /* A plugin that repaints (the sampler puts a kept picture back) declares `lat_repaint`. */
+     repaints_ = false;
+@@ -296,13 +300,22 @@ int Driver::submit(std::unique_ptr<Request> r, std::string* why) {
+     }
+     for (const Branch* b : { &r->pos, &r->neg }) {
+         if (b == &r->neg && !r->has_neg) continue;
++        /* Exactly the plugin's width a token, on each branch: a branch with fewer values would
++         * leave the plugin reading the previous upload's tail (the other branch's, or the last
++         * request's) where its rows should be. */
+         if (!b->ext.empty() && (!takes_external() || b->tokens.empty() ||
+-                                (int64_t)b->ext.size() * 2 > ext_bytes_ ||
+-                                b->ext.size() % b->tokens.size()))
+-            return no(takes_external()
++                                (int64_t)b->ext.size() * 2 > ext_bytes_ || ext_token_width_ <= 0 ||
++                                (int64_t)b->ext.size() != (int64_t)b->tokens.size() * ext_token_width_))
++            return no(!takes_external()
++                          ? std::string("this model encodes its own prompts")
++                          : (int64_t)b->ext.size() * 2 > ext_bytes_
+                           ? "the external conditioning is " + std::to_string(b->ext.size() * 2) +
+                                 " bytes; this model's buffer holds " + std::to_string(ext_bytes_)
+-                          : std::string("this model encodes its own prompts"));
++                          : std::string(b == &r->neg ? "the negative prompt's" : "the prompt's") +
++                                " external conditioning is " + std::to_string(b->ext.size()) +
++                                " values for " + std::to_string(b->tokens.size()) +
++                                " tokens; this model reads " + std::to_string(ext_token_width_) +
++                                " a token");
+         if (b->ext.empty() && takes_external())
+             return no("this model's conditioning comes from a remote encoder (image-encoder-url)");
+         if (d.aux_tokens && (b->aux.empty() || (int64_t)b->aux.size() > d.aux_max_tokens))
+diff --git a/core/gen/driver.h b/core/gen/driver.h
+index 89825a443..63f260d6c 100644
+--- a/core/gen/driver.h
++++ b/core/gen/driver.h
+@@ -113,6 +113,9 @@ public:
+     /* The plugin declares `ext_cond`: its conditioning comes from outside (--image-encoder-url). */
+     bool external_decode() const { return external_decode_; }
+     bool takes_external() const { return ext_buf_ != RAD_NULL_HANDLE; }
++    /* The bf16 values one remote conditioning token carries (`ext_cond`'s row width times the
++     * rows a token fills, gen/image_policy.h); 0 when the plugin takes no external conditioning. */
++    int64_t ext_token_width() const { return ext_token_width_; }
+     /* The plugin declares `ext_ref_lat`: its references' latents come from a remote VAE. */
+     bool takes_ext_refs() const { return ref_buf_ != RAD_NULL_HANDLE; }
+     /* The latent the remote VAE must return for one picture when the plugin reads it unpacked
+@@ -193,6 +196,7 @@ private:
+     bool external_decode_ = false;
+     rad_buf               ext_buf_ = RAD_NULL_HANDLE;
+     int64_t               ext_bytes_ = 0;
++    int64_t               ext_token_width_ = 0;
+     bool                  repaints_ = false;
+     rad_buf               ref_buf_ = RAD_NULL_HANDLE;
+     int64_t               ref_bytes_ = 0;
+diff --git a/core/gen/image_policy.h b/core/gen/image_policy.h
+index d837ad57c..2282ff14e 100644
+--- a/core/gen/image_policy.h
++++ b/core/gen/image_policy.h
+@@ -22,6 +22,8 @@ namespace rad::gen {
+  *   reset_repaint_and_staging   0079 (Krea 2): the request's lat_repaint and lat_mask lanes and the
+  *                               shared upload staging (ext_cond, ext_ref_lat) too.
+  *
++ *   ext_cond_rows_per_token     0086: the remote conditioning a token must carry, exactly.
++ *
+  * Qwen Image 2.1 is JOINT_GRID and keeps its conditioning in the KV cache, not cond_store; its
+  * outputs repeated exactly across switches, so it is cached but never reset. */
+ struct ImagePolicy {
+@@ -29,6 +31,10 @@ struct ImagePolicy {
+     bool cache_weights_on_park = false;
+     bool reset_request_lanes = false;
+     bool reset_repaint_and_staging = false;
++    /* Rows of the plugin's `ext_cond` one remote conditioning token fills: Krea 2 reads twelve
++     * language-model taps a token, token-major (kNTaps); Ideogram's thirteen taps, Qwen Image's
++     * and MOSS-Image's single hidden state are one row of their declared width. */
++    int ext_cond_rows_per_token = 1;
+ };
+ 
+ inline ImagePolicy image_policy(std::string_view name, int32_t layout) {
+@@ -41,6 +47,7 @@ inline ImagePolicy image_policy(std::string_view name, int32_t layout) {
+     p.cache_weights_on_park = krea || qwen;
+     p.reset_request_lanes = (krea || ideogram) && joint_step;
+     p.reset_repaint_and_staging = krea && joint_step;
++    p.ext_cond_rows_per_token = krea ? 12 : 1;
+     return p;
+ }
+ 
+diff --git a/core/server/iface.h b/core/server/iface.h
+index e3b1bf22f..2b586134d 100644
+--- a/core/server/iface.h
++++ b/core/server/iface.h
+@@ -700,6 +700,8 @@ struct ImageGenInfo {
+     /* What the remote VAE must return for a picture the plugin reads unpacked (Krea 2: 16
+      * channels at 1/8 of its sides); 0: not checked here (the driver still checks the total). */
+     int32_t vae_channels = 0, vae_scale = 0;
++    /* The values a remote conditioning row must carry (Driver::ext_token_width); 0: none. */
++    int64_t ext_width = 0;
+ 
+     /* The largest picture a request may ask for, in pixels: max_tokens latent tokens. */
+     int64_t max_output_pixels() const { return max_tokens * latent_scale * latent_scale; }
+diff --git a/core/server/images.cpp b/core/server/images.cpp
+index 21f5c426f..04bf692fd 100644
+--- a/core/server/images.cpp
++++ b/core/server/images.cpp
+@@ -1087,6 +1087,11 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
+             *err = err_bad(field, "expected 13 Ideogram hidden states per token");
+             return RAD_E_SHAPE;
+         }
++        if (rows.width != info.ext_width) {
++            *err = err_bad(field, "the remote encoder returned rows of " + std::to_string(rows.width) +
++                                      " values; this model reads " + std::to_string(info.ext_width));
++            return RAD_E_SHAPE;
++        }
+         out->ext = std::move(rows.bf16);
+         out->tokens.assign((size_t)rows.rows, 0);
+         out->n_drop = 0;
+diff --git a/tests/gen_test.cpp b/tests/gen_test.cpp
+index dafeb364d..55d19d63b 100644
+--- a/tests/gen_test.cpp
++++ b/tests/gen_test.cpp
+@@ -1788,6 +1788,78 @@ TEST(remote_reference_latents_must_be_each_pictures_whole) {
+     CHECK_EQ(edit(whole), (int)RAD_OK);
+ }
+ 
++/* Remote text conditioning must be exactly the plugin's width a token, on both branches: Krea 2
++ * twelve `ext_cond` rows of its width a token (kNTaps), Qwen Image, MOSS-Image and Ideogram one.
++ * A branch that is short, even one that divides evenly and fits the buffer, would leave the plugin
++ * reading the previous upload's tail where its rows should be (for Krea's negative branch, the
++ * positive branch's taps). */
++TEST(remote_conditioning_is_exactly_the_plugins_width_on_both_branches) {
++    CHECK_EQ(gen::image_policy("krea-2", RAD_GEN_LAYOUT_JOINT_STEP).ext_cond_rows_per_token, 12);
++    CHECK_EQ(gen::image_policy("krea-2-turbo", RAD_GEN_LAYOUT_JOINT_GRID).ext_cond_rows_per_token, 12);
++    for (const char* other : { "qwen-image-2.1", "ideogram-4.6-dev", "moss-image", "" })
++        CHECK_EQ(gen::image_policy(other, RAD_GEN_LAYOUT_JOINT_STEP).ext_cond_rows_per_token, 1);
++
++    constexpr int64_t kD = 8;
++    auto driver = [&](const char* name, gen::Driver& drv) {
++        Program prog;
++        prog.gen_str.name = name;
++        prog.generator = decl_base();
++        prog.generator.layout = RAD_GEN_LAYOUT_JOINT_STEP;
++        prog.generator.cond_rows = 64;
++        prog.generator.pad_multiple = 8;
++        prog.ctx.max_tok = 4096;
++        prog.ctx.max_seqs = 8;
++        prog.kv_groups.emplace_back();
++        prog.buffers.resize(2);
++        auto& ext = prog.buffers[1];
++        ext.name = "ext_cond";
++        ext.decl.kind = RAD_BUF_PERSIST;
++        ext.decl.domain = RAD_DOMAIN_DEVICE;
++        ext.decl.dtype = RAD_BF16;
++        ext.decl.rank = 2;
++        ext.decl.shape[0] = 64 * 12;
++        ext.decl.shape[1] = kD;
++        ext.bytes = 64 * 12 * kD * 2;
++        return drv.init(prog, nullptr, { gen::Driver::RankIO{} });
++    };
++    auto submit = [](gen::Driver& drv, size_t pos_values, size_t neg_values) {
++        auto q = std::make_unique<gen::Request>();
++        q->width = 64;
++        q->height = 64;
++        q->n = 1;
++        q->pos.tokens.assign(3, 0);
++        q->pos.ext.assign(pos_values, 0);
++        if (neg_values) {
++            q->has_neg = true;
++            q->cfg = 3.0f;
++            q->neg.tokens.assign(2, 0);
++            q->neg.ext.assign(neg_values, 0);
++        }
++        q->ticket = std::make_shared<gen::Ticket>();
++        std::string why;
++        return drv.submit(std::move(q), &why);
++    };
++
++    gen::Driver krea;
++    REQUIRE_EQ(driver("krea-2", krea), (int)RAD_OK);
++    const size_t w = 12 * kD;
++    CHECK_EQ(krea.ext_token_width(), (int64_t)w);
++    CHECK_EQ(submit(krea, 3 * w, 2 * w), (int)RAD_OK);
++    CHECK_EQ(submit(krea, 3 * w, 0), (int)RAD_OK);
++    CHECK_EQ(submit(krea, 3 * kD, 0), (int)RAD_E_INVAL);          /* one tap a token: divides, fits */
++    CHECK_EQ(submit(krea, 3 * w, 2 * w - kD), (int)RAD_E_INVAL);  /* a short negative branch */
++    CHECK_EQ(submit(krea, 3 * w, 2 * kD), (int)RAD_E_INVAL);      /* negative at one row a token */
++    CHECK_EQ(submit(krea, 3 * w, 2 * w + 2 * kD), (int)RAD_E_INVAL);
++    CHECK_EQ(submit(krea, 3 * w + 3, 2 * w), (int)RAD_E_INVAL);
++
++    gen::Driver qwen;
++    REQUIRE_EQ(driver("qwen-image-2.1", qwen), (int)RAD_OK);
++    CHECK_EQ(qwen.ext_token_width(), kD);
++    CHECK_EQ(submit(qwen, 3 * kD, 2 * kD), (int)RAD_OK);
++    CHECK_EQ(submit(qwen, 3 * 2 * kD, 2 * 2 * kD), (int)RAD_E_INVAL);   /* twice the width */
++    CHECK_EQ(submit(qwen, 3 * kD, kD), (int)RAD_E_INVAL);               /* a short negative branch */
++}
++
+ TEST(the_logit_normal_schedule_is_ideograms) {
+     const RadGeneratorDecl d = ideogram_decl();
+     for (int n : { 1, 4, 12, 30 })
+-- 
+2.53.0
+

@@ -1,0 +1,123 @@
+From 46ccae471fd5182692f23045f2e6563d54a9f91c Mon Sep 17 00:00:00 2001
+From: radman <radman@localhost>
+Date: Mon, 14 Dec 2026 17:20:41 +0000
+Subject: [PATCH] lora: a failed full LoKr copy waits for its copies and leaves
+ the slot empty
+
+Radman: candidate
+
+copy_full_lokr issues each module's W1 and W2 (or its MXFP4 or int8
+planes) with rad_memcpy_async from host vectors local to the call. A
+later module's failed encode or copy returned at once. Copies already
+issued could still read those vectors after the frame ended, and the
+caller destroyed the stream next. The call now syncs the stream before
+any failure returns. A stream that does not drain is fatal, as in the
+generator loop (engine_gen.cpp): its copies may still read the host
+factors, and the AQL backend keeps an undrained queue alive rather than
+free it (a_stream_destroy). This covers the success path's final sync
+too, which also used to return and free the factors.
+
+The engine's load never publishes a slot whose copy failed. A rank that
+had finished kept its modules marked active, and every rank kept the
+failed combination's pool ranks in lora_rused, until the slot's next
+load overwrote them. Clear both on every rank when any rank fails, so no
+part of a half-loaded combination remains attached to the slot.
+
+The adapter pools and their publication belong to the engine. A plugin
+or the gateway cannot clear them.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ core/engine_lora.cpp | 23 ++++++++++++++++++++---
+ core/lora/lokr.cpp   | 21 +++++++++++++++++----
+ 2 files changed, 37 insertions(+), 7 deletions(-)
+
+diff --git a/core/engine_lora.cpp b/core/engine_lora.cpp
+index 0a10c54ad..52f22dde1 100644
+--- a/core/engine_lora.cpp
++++ b/core/engine_lora.cpp
+@@ -951,13 +951,30 @@ int Engine::gen_lora_request(const std::vector<LoraUse>& uses_in, int32_t* slot,
+                 P.lora_rused[p * S + (size_t)sl] = packed[ri][p].empty ? 0 : (int32_t)packed[ri][p].r_used;
+     }
+     const auto t_lokr = std::chrono::steady_clock::now();
++    /* A slot whose full LoKr factors did not reach every rank is never published. Leave no rank
++     * marking its modules active or its pools' ranks used, so no state of the half-loaded
++     * combination survives into the slot's next load. */
++    auto unload_slot = [&] {
++        const size_t S = (size_t)cfg_.lora.slots();
++        for (auto& rp : ranks_) {
++            Program& P = rp->program;
++            for (LokrPool& lp : P.lokr_pools)
++                if ((size_t)sl < lp.active.size()) lp.active[(size_t)sl] = 0;
++            for (size_t p = 0; p * S + (size_t)sl < P.lora_rused.size(); ++p)
++                P.lora_rused[p * S + (size_t)sl] = 0;
++        }
++    };
+     for (auto& rp : ranks_) {
+-        if (rad_dev_set(rp->device) < 0) return RAD_E_DEVICE;
++        if (rad_dev_set(rp->device) < 0) { unload_slot(); return RAD_E_DEVICE; }
+         RadStream st{};
+-        if (rad_stream_create(&st, 0) < 0) { *err = "no copy stream for the full LoKr factors"; return RAD_E_DEVICE; }
++        if (rad_stream_create(&st, 0) < 0) {
++            unload_slot();
++            *err = "no copy stream for the full LoKr factors";
++            return RAD_E_DEVICE;
++        }
+         const int rc = lora::copy_full_lokr(rp->program, sl, ss, st, err);
+         rad_stream_destroy(st);
+-        if (rc < 0) return rc;
++        if (rc < 0) { unload_slot(); return rc; }
+     }
+     int64_t lokr_sites = 0, lokr_mx = 0;
+     for (const LokrPool& lp : ranks_[0]->program.lokr_pools) {
+diff --git a/core/lora/lokr.cpp b/core/lora/lokr.cpp
+index 0135039f5..28d781c22 100644
+--- a/core/lora/lokr.cpp
++++ b/core/lora/lokr.cpp
+@@ -786,16 +786,29 @@ int copy_full_lokr(Program& p, int slot, const std::vector<Strength>& ads, RadSt
+             });
+         for (auto& t : th) t.join();
+     }
+-    /* The host factors live until the sync below. */
++    /* The host factors live until the sync below. A failure after a copy was issued waits for
++     * the stream too: the copies read w1s, w2s and the stored planes, which go with this frame,
++     * and the caller destroys the stream next. A stream that does not drain may still be reading
++     * them, and freeing them under it is not survivable: stop, as the generator loop does
++     * (engine_gen.cpp). The slot's modules stay inactive. */
++    auto drain = [&] {
++        if (const int rc = rad_stream_sync(stream); rc < 0)
++            fatal("full LoKr: the factor copies did not drain (%s); refusing to free their host "
++                  "buffers under the card", rad_strerror(rc));
++    };
+     std::vector<std::vector<float>> w1s;
+     std::vector<std::vector<uint16_t>> w2s;
+     w1s.reserve(copies.size());
+     w2s.reserve(copies.size());
++    auto failed = [&](const std::string& why) {
++        drain();
++        return fail(err, why);
++    };
+     for (size_t i = 0; i < list.size(); ++i) {
+         const Copy& cp = *list[i];
+         const LokrPool& lp = p.lokr_pools[cp.pool];
+         const FileModule& m = *cp.module;
+-        if (!stored[i].err.empty()) return fail(err, "full LoKr " + lp.module + ": " + stored[i].err);
++        if (!stored[i].err.empty()) return failed("full LoKr " + lp.module + ": " + stored[i].err);
+         std::vector<float>& w1 = w1s.emplace_back((size_t)(lp.A * lp.B));
+         for (int64_t i = 0; i < lp.A; ++i) {
+             const int64_t src = lp.w1_rows.empty() ? i : lp.w1_rows[(size_t)i];
+@@ -818,9 +831,9 @@ int copy_full_lokr(Program& p, int slot, const std::vector<Strength>& ads, RadSt
+             if (rc >= 0)
+                 rc = rad_memcpy_async((char*)p.buffers[lp.w2].ptr + (size_t)slot * w2_bytes, src2, w2_bytes, stream);
+         }
+-        if (rc < 0) return fail(err, "full LoKr " + lp.module + ": the copy to the card failed");
++        if (rc < 0) return failed("full LoKr " + lp.module + ": the copy to the card failed");
+     }
+-    if (rad_stream_sync(stream) < 0) return fail(err, "full LoKr: the copy to the card failed");
++    drain();
+     for (const auto& [k, cp] : copies) p.lokr_pools[k].active[(size_t)slot] = 1;
+     return RAD_OK;
+ }
+-- 
+2.53.0
+
