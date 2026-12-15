@@ -1,0 +1,63 @@
+From 051b10d65d773c0b18c66ed2ffd81790af103a8d Mon Sep 17 00:00:00 2001
+From: Jagtesh Chadha <27375+jagtesh@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 09:52:37 +0000
+Subject: [PATCH] fleet: allow gpu-memory-mib below single-seq KV floor when
+ need exceeds card
+
+Radman: candidate
+
+Core fleet grant validation (core/fleet/fleet.cpp) controls per-model VRAM
+claims across the engine; neither a kernel plugin nor the HTTP gateway can
+alter Fleet::grant() enforcement of --gpu-memory-mib.
+
+When a model's one-sequence KV floor (ask.kv_one) pushes ask.need above the
+physical card size (card_cap), the uncapped path already caps the claim to
+card headroom while letting the KV cache size to fit. Mirror that check for
+explicit --gpu-memory-mib when ask.need > card_cap and the requested budget
+still covers the non-KV-floor hard minimum (hard_floor + 1 MiB).
+---
+ core/fleet/fleet.cpp | 17 +++++++++++++----
+ 1 file changed, 13 insertions(+), 4 deletions(-)
+
+diff --git a/core/fleet/fleet.cpp b/core/fleet/fleet.cpp
+index cf91f2cba..5a05ef22d 100644
+--- a/core/fleet/fleet.cpp
++++ b/core/fleet/fleet.cpp
+@@ -2210,13 +2210,23 @@ bool Fleet::make_host_room(int64_t need, const Model* keep, bool force, bool unl
+ 
+ int Fleet::grant(Model& m, const VramAsk& ask, int64_t* grant, std::string* why) {
+     const Config& cfg = m.entry.cfg;
++    const int64_t card_cap = smallest_card(ask.cards);
+     int64_t claim = 0;
+     if (cfg.given.count("--gpu-memory-mib")) {
+         claim = cfg.gpu_memory_mib * kMiB;
+         if (claim < ask.need) {
+-            *why = "gpu-memory-mib " + std::to_string(cfg.gpu_memory_mib) + " is below the " +
+-                   std::to_string((ask.need + kMiB - 1) / kMiB) + " MiB it needs";
+-            return RAD_E_NOMEM;
++            const int64_t hard_floor = std::max<int64_t>(ask.need - ask.kv_one + ask.kv_fixed, 0);
++            if (ask.kv_one > ask.kv_fixed && card_cap != INT64_MAX && ask.need > card_cap &&
++                claim >= hard_floor + kMiB) {
++                RAD_INFO("model %s: gpu-memory-mib %lld is below one full-length sequence's "
++                         "cache floor (%s, larger than card(s) %s); cache will size to fit",
++                         m.entry.name.c_str(), (long long)cfg.gpu_memory_mib,
++                         humanb(ask.need).c_str(), cards_str(ask.cards).c_str());
++            } else {
++                *why = "gpu-memory-mib " + std::to_string(cfg.gpu_memory_mib) + " is below the " +
++                       std::to_string((ask.need + kMiB - 1) / kMiB) + " MiB it needs";
++                return RAD_E_NOMEM;
++            }
+         }
+     } else {
+         claim = flex_claim(ask.need, ask.want, ask.kv_fixed, ask.kv_ceiling, ask.kv_one,
+@@ -2227,7 +2237,6 @@ int Fleet::grant(Model& m, const VramAsk& ask, int64_t* grant, std::string* why)
+          * can ever satisfy `claim`. Cap upfront to the card's usable VRAM when the hard floor
+          * (without kv_one) fits, so make_room() plans an achievable eviction instead of failing
+          * and ping-ponging across cards. */
+-        const int64_t card_cap = smallest_card(ask.cards);
+         if (ask.kv_one > ask.kv_fixed && card_cap != INT64_MAX && claim > card_cap) {
+             int64_t max_hr = 0;
+             for (int c : ask.cards) max_hr = std::max(max_hr, headroom_on(c));
+-- 
+2.53.0
+

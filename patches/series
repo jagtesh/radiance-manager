@@ -91,3 +91,4 @@
 0095-lora-fast-fp8-match-affine-mxfp4-encoding.patch
 0096-lora-fast-fp8-allow-row-col-shard-on-tp1.patch
 0097-fleet-account-for-park-discardable-arena-ranges-in-u.patch
+0098-fleet-allow-gpu-memory-mib-below-single-seq-KV-floor.patch
