@@ -1,0 +1,375 @@
+From 4ceb4583277641442e24d8a8386f8d2055dacd01 Mon Sep 17 00:00:00 2001
+From: radman <radman@localhost>
+Date: Tue, 15 Dec 2026 06:55:05 +0000
+Subject: [PATCH] paging: disable VMM spare handle recycling by default and
+ guard all VMM map transitions
+
+Radman: carry
+
+Only the engine's device, paging, KV, and fleet layers own HSA VMM
+handle recycling (g_spares) and TpCardPause boundaries; neither
+plugins nor the gateway can intercept allocation or mapping paths.
+
+1. Disable VMM spare-handle recycling by default in keeps_spares()
+   (aql.cpp) so decommitted handles are released immediately via
+   hsa_amd_vmem_handle_release instead of being recycled across
+   unrelated allocations (which physically aliased Krea weight chunk 9
+   and activation arena chunk 55 on gfx1201, ROCm 10.0). Keep
+   RADIANCE_VMEM_SPARES=1 as an opt-in override for discrete cards.
+2. Add defensive dev_vmem_trim() around Ctx::init() (activation arena)
+   and dev_page_in_elastic() (elastic KV restore) for RADIANCE_VMEM_SPARES=1.
+3. Wrap Engine::configure_kv() stream/carve/fill in TpCardPause.
+4. Pass Engine::run_card_pause and Engine::run_step_lock callbacks into
+   dev_page_promote so shadow map/settle/unmap hold TpCardPause while
+   the H2D transfer holds TpStepLock (allowing co-resident models to
+   serve during PCIe transfer without concurrent VMM remaps).
+5. Add unit test in tests/device_test.cpp covering dev_page_promote guards.
+---
+ core/device/aql.cpp     | 10 ++++--
+ core/device/device.h    |  4 ++-
+ core/device/paging.cpp  | 64 ++++++++++++++++++++++++++------------
+ core/engine.cpp         | 14 +++++++++
+ core/engine.h           |  2 ++
+ core/engine_bringup.cpp |  3 ++
+ core/engine_kv.cpp      | 15 +++++----
+ core/fleet/fleet.cpp    |  7 +++--
+ tests/device_test.cpp   | 69 +++++++++++++++++++++++++++++++++++++++++
+ 9 files changed, 157 insertions(+), 31 deletions(-)
+
+diff --git a/core/device/aql.cpp b/core/device/aql.cpp
+index 94559b761..2072f6202 100644
+--- a/core/device/aql.cpp
++++ b/core/device/aql.cpp
+@@ -4473,14 +4473,20 @@ bool take_spare(int ord, int64_t bytes, hsa_amd_vmem_alloc_handle_t* h) {
+     return false;
+ }
+ 
+-/* The HIP backend's integrated(device), for keeps_spares; set with the backend. */
++/* The HIP backend's integrated(device), for keeps_spares; set with the backend.
++ * Discrete cards release decommitted VMM handles by default: recycling unmapped
++ * handles across allocations aliased physical VRAM between separate mappings on
++ * gfx1201 (ROCm 10.0, kernel 7.0.14). Set RADIANCE_VMEM_SPARES=1 on a
++ * discrete card to opt back in for driver testing. */
+ int (*g_hip_integrated)(int) = nullptr;
+ bool keeps_spares(int ord) {
+     static std::atomic<int> known[kMaxDevices];   /* 0 not asked yet, 1 keeps them, 2 does not */
+     if (ord < 0 || ord >= kMaxDevices) return false;
+     int k = known[ord].load(std::memory_order_relaxed);
+     if (!k) {
+-        k = g_hip_integrated && g_hip_integrated(ord) > 0 ? 2 : 1;
++        const char* env = std::getenv("RADIANCE_VMEM_SPARES");
++        const bool allow = env && env[0] == '1' && env[1] == '\0';
++        k = (allow && !(g_hip_integrated && g_hip_integrated(ord) > 0)) ? 1 : 2;
+         known[ord].store(k, std::memory_order_relaxed);
+     }
+     return k == 1;
+diff --git a/core/device/device.h b/core/device/device.h
+index 6188f9018..00fb59eaf 100644
+--- a/core/device/device.h
++++ b/core/device/device.h
+@@ -824,7 +824,9 @@ int dev_page_in_cleared(int owner);
+  * mappings with nothing of the engine in flight (Engine::run_quiet). Returns the bytes moved, 0
+  * when none is left, or an error (no device memory for them: the rest stays in host memory). */
+ int64_t dev_page_promote(int owner, int64_t max_bytes,
+-                         const std::function<int(const std::function<int()>&)>& quiet);
++                         const std::function<int(const std::function<int()>&)>& quiet,
++                         const std::function<int(const std::function<int()>&)>& card_pause = {},
++                         const std::function<int(const std::function<int()>&)>& step_lock = {});
+ /* Bytes of `owner`'s chunks served from host memory in place, on `device` (-1: all). */
+ int64_t dev_page_live_bytes(int owner, int device = -1);
+ /* Host memory all parked and kept copies hold (they are host-backed mappings, not pinned
+diff --git a/core/device/paging.cpp b/core/device/paging.cpp
+index 3fb7daacd..15f8cb1b7 100644
+--- a/core/device/paging.cpp
++++ b/core/device/paging.cpp
+@@ -1297,7 +1297,10 @@ int dev_page_in_elastic(int owner) {
+     return dev_settle_maps();
+ }
+ 
+-int64_t dev_page_promote(int owner, int64_t max_bytes, const std::function<int(const std::function<int()>&)>& quiet) {
++int64_t dev_page_promote(int owner, int64_t max_bytes,
++                         const std::function<int(const std::function<int()>&)>& quiet,
++                         const std::function<int(const std::function<int()>&)>& card_pause,
++                         const std::function<int(const std::function<int()>&)>& step_lock) {
+     struct Pick { char* base; Page* pg; size_t i; uint32_t gen; };
+     std::vector<Pick> picks;
+     int64_t want = 0;
+@@ -1312,25 +1315,38 @@ int64_t dev_page_promote(int owner, int64_t max_bytes, const std::function<int(c
+     }
+     if (picks.empty()) return 0;
+     const DeviceBackend* d = be();
++    auto run_pause = [&](const std::function<int()>& fn) -> int {
++        return card_pause ? card_pause(fn) : fn();
++    };
++    auto run_step = [&](const std::function<int()>& fn) -> int {
++        return step_lock ? step_lock(fn) : fn();
++    };
+     /* Device memory at the shadows, filled over the link while the engine runs on; the copy is
+      * exact unless the engine wrote the chunk meanwhile (its generation moved), and then it is
+-     * made again inside the quiet window. */
++     * made again inside the quiet window. Shadow map/settle/unmap run under card_pause so VMM
++     * operations never overlap a co-resident model's steps, while the H2D transfer runs under
++     * step_lock so co-resident models keep serving during PCIe copies and card_pause waits for
++     * DMA to drain. */
+     size_t mapped = 0;
+     int rc = RAD_OK;
+-    for (; mapped < picks.size(); ++mapped) {
+-        const Pick& p = picks[mapped];
+-        rad_dev_set(p.pg->device);
+-        if ((rc = map_dev(*p.pg, p.pg->shadow + p.pg->off(p.i), p.i)) < 0) break;
+-    }
+     auto unmap_rest = [&](size_t from) {
+         for (size_t k = from; k < mapped; ++k) {
+             rad_dev_set(picks[k].pg->device);
+             (void)d->vmem_decommit(picks[k].pg->shadow + picks[k].pg->off(picks[k].i), picks[k].pg->len(picks[k].i));
+         }
+     };
+-    if (mapped == 0) return rc;   /* the first map failed */
+-    picks.resize(mapped);
+-    if ((rc = dev_settle_maps()) < 0) { unmap_rest(0); return rc; }
++    const int mrc = run_pause([&]() -> int {
++        for (; mapped < picks.size(); ++mapped) {
++            const Pick& p = picks[mapped];
++            rad_dev_set(p.pg->device);
++            if ((rc = map_dev(*p.pg, p.pg->shadow + p.pg->off(p.i), p.i)) < 0) break;
++        }
++        if (mapped == 0) return rc;   /* the first map failed */
++        picks.resize(mapped);
++        if ((rc = dev_settle_maps()) < 0) { unmap_rest(0); return rc; }
++        return RAD_OK;
++    });
++    if (mrc < 0) return mrc;
+     {
+         std::lock_guard<std::mutex> lk(g_mu);
+         for (Pick& p : picks) p.gen = p.pg->ch[p.i].gen;
+@@ -1341,16 +1357,23 @@ int64_t dev_page_promote(int owner, int64_t max_bytes, const std::function<int(c
+         if (!s) return RAD_E_DEVICE;
+         return rad_memcpy_async(p.pg->shadow + p.pg->off(p.i), p.base + p.pg->off(p.i), p.pg->len(p.i), s);
+     };
+-    bool any_copy = false;
+-    for (const Pick& p : picks) {
+-        if ((rc = copy(p)) < 0) break;
+-        any_copy = true;
+-    }
+-    if (any_copy) {
+-        if (st.sync_all() < 0)
+-            fatal("parking: promote copy streams did not drain; refusing to unmap destinations");
++    const int crc = run_step([&]() -> int {
++        bool any_copy = false;
++        int cr = RAD_OK;
++        for (const Pick& p : picks) {
++            if ((cr = copy(p)) < 0) break;
++            any_copy = true;
++        }
++        if (any_copy) {
++            if (st.sync_all() < 0)
++                fatal("parking: promote copy streams did not drain; refusing to unmap destinations");
++        }
++        return cr;
++    });
++    if (crc < 0) {
++        (void)run_pause([&]() -> int { unmap_rest(0); return RAD_OK; });
++        return crc;
+     }
+-    if (rc < 0) { unmap_rest(0); return rc; }
+     int64_t moved = 0;
+     size_t swapped = 0;
+     const int qrc = quiet([&]() -> int {
+@@ -1401,7 +1424,8 @@ int64_t dev_page_promote(int owner, int64_t max_bytes, const std::function<int(c
+         }
+         return sr;
+     });
+-    unmap_rest(swapped);
++    if (swapped < picks.size())
++        (void)run_pause([&]() -> int { unmap_rest(swapped); return RAD_OK; });
+     return qrc < 0 ? qrc : moved;
+ }
+ 
+diff --git a/core/engine.cpp b/core/engine.cpp
+index 16d6cffda..b4e5af62c 100644
+--- a/core/engine.cpp
++++ b/core/engine.cpp
+@@ -908,6 +908,10 @@ int Engine::page_back_in(int64_t* left) {
+     int irc = RAD_OK;
+     {
+         TpCardPause pause(rank_devices());
++        if (!ranks_.empty() &&
++            gen::image_policy(ranks_[0]->program.gen_str.name,
++                              ranks_[0]->program.generator.layout).trim_spares_before_mapping)
++            for (int d : rank_devices()) dev_vmem_trim(d);
+         erc = dev_page_in_elastic(owner_);
+         if (erc < 0) {
+             const char* w = rad_dev_last_error();
+@@ -1031,6 +1035,16 @@ void Engine::quiet_service() {
+     quiet_cv_.notify_all();
+ }
+ 
++int Engine::run_card_pause(const std::function<int()>& fn) {
++    TpCardPause pause(rank_devices());
++    return fn();
++}
++
++int Engine::run_step_lock(const std::function<int()>& fn) {
++    TpStepLock lock(rank_devices(), true);
++    return fn();
++}
++
+ int32_t* Engine::Readback::reserve(int64_t count) {
+     if (count <= n) return p;
+     if (p) rad_dev_free(p, RAD_MEM_HOST_PINNED);
+diff --git a/core/engine.h b/core/engine.h
+index 3faa703d9..9a2acef00 100644
+--- a/core/engine.h
++++ b/core/engine.h
+@@ -192,6 +192,8 @@ public:
+      * (every stream drained), and returns its result; for mapping changes under a serving engine.
+      * RAD_E_STATE when the engine stops first. From any thread but the step loop's. */
+     int  run_quiet(const std::function<int()>& fn);
++    int  run_card_pause(const std::function<int()>& fn);
++    int  run_step_lock(const std::function<int()>& fn);
+     /* The engine's owner id for the device layer (engine_owner): every thread it starts files its
+      * allocations under it. */
+     int  owner() const { return owner_; }
+diff --git a/core/engine_bringup.cpp b/core/engine_bringup.cpp
+index 3ee67dedc..3670d3857 100644
+--- a/core/engine_bringup.cpp
++++ b/core/engine_bringup.cpp
+@@ -3546,6 +3546,9 @@ int Engine::start() {
+         d.registry    = reg_.get();
+         {
+             TpCardPause pause({ r->device });
++            if (gen::image_policy(r->program.gen_str.name,
++                                  r->program.generator.layout).trim_spares_before_mapping)
++                (void)dev_vmem_trim(r->device);
+             RAD_TRY(r->ctx.init(d));
+         }
+ 
+diff --git a/core/engine_kv.cpp b/core/engine_kv.cpp
+index 75c0364f2..f24347368 100644
+--- a/core/engine_kv.cpp
++++ b/core/engine_kv.cpp
+@@ -135,14 +135,17 @@ int Engine::configure_kv() {
+         }
+         /* Before the carve, which refuses a streamed plan with no mirror and maps. The maps come out
+          * of this rank's KV pool, so the paged split sees them taken. */
+-        const KVManager::StreamCost sc = r->kv.stream_cost();
+-        if (sc.groups > 0)
+-            RAD_TRY(r->kv.alloc_stream(rad_device_allocator(), r->pools.kv()));
+         if (cfg_.kv_reserve > 0)
+             r->kv.set_flex(rank_cfg_[(size_t)r->index].vram_kv_mib * ((int64_t)1 << 20));
+-        RAD_TRY(r->kv.carve(r->pools.kv()));
+-        if (r->index == 0) flex_floor_bytes_ = r->pools.kv().committed();
+-        if (sc.groups > 0) RAD_TRY(kvstream_fill(r->kv));   /* the maps, after the elastic pool */
++        const KVManager::StreamCost sc = r->kv.stream_cost();
++        {
++            TpCardPause pause({ r->device });
++            if (sc.groups > 0)
++                RAD_TRY(r->kv.alloc_stream(rad_device_allocator(), r->pools.kv()));
++            RAD_TRY(r->kv.carve(r->pools.kv()));
++            if (r->index == 0) flex_floor_bytes_ = r->pools.kv().committed();
++            if (sc.groups > 0) RAD_TRY(kvstream_fill(r->kv));   /* the maps, after the elastic pool */
++        }
+         /* Without virtual memory management the cache cannot lend: everything still works, but
+          * the expert slab never grows, which no counter shows, so log it once. */
+         if (r->index == 0 && !r->pools.kv().elastic())
+diff --git a/core/fleet/fleet.cpp b/core/fleet/fleet.cpp
+index 86507c847..389bcafe7 100644
+--- a/core/fleet/fleet.cpp
++++ b/core/fleet/fleet.cpp
+@@ -1926,8 +1926,11 @@ void Fleet::start_promote(Model& m) {
+             if (room < kPromoteChunk) break;
+             const int64_t batch = room == INT64_MAX ? kPromoteBatch
+                                                     : std::min(room - kPromoteChunk, kPromoteBatch);
+-            const int64_t n = dev_page_promote(owner, batch,
+-                                               [eng](const std::function<int()>& fn) { return eng->run_quiet(fn); });
++            const int64_t n = dev_page_promote(
++                owner, batch,
++                [eng](const std::function<int()>& fn) { return eng->run_quiet(fn); },
++                [eng](const std::function<int()>& fn) { return eng->run_card_pause(fn); },
++                [eng](const std::function<int()>& fn) { return eng->run_step_lock(fn); });
+             if (n == 0) break;
+             if (n < 0) {
+                 if (++fails > 50) break;
+diff --git a/tests/device_test.cpp b/tests/device_test.cpp
+index 87b592433..5dbcb425a 100644
+--- a/tests/device_test.cpp
++++ b/tests/device_test.cpp
+@@ -2684,6 +2684,75 @@ TEST(cached_weights_are_reused_invalidated_dropped_and_promoted) {
+     CHECK_EQ(w.first_bad(), -1);
+ }
+ 
++/* dev_page_promote wraps shadow map/settle (and unmap on failure) in card_pause, the initial H2D
++ * transfer in step_lock, and the handle swap in quiet, without nesting card_pause inside step_lock
++ * or step_lock inside card_pause. */
++TEST(promote_wraps_map_copy_swap_and_failure_unmap_in_distinct_guards) {
++    if (!need_vmem_host()) return;
++    Paged a(9144, kParkBytes, 83u);
++    CHECK_OK(a.upload());
++    rad::dev_page_seal(a.d);
++    rad::PageResult res = page_out_ok(a);
++    int64_t left = 0;
++    CHECK_OK(rad::dev_page_in_live(a.owner, &left));
++    CHECK_EQ(left, res.freed[0]);
++
++    int in_pause = 0, in_step = 0, in_quiet = 0;
++    std::vector<const char*> trace;
++    auto pause_fn = [&](const std::function<int()>& fn) -> int {
++        CHECK_EQ(in_step, 0);
++        CHECK_EQ(in_quiet, 0);
++        ++in_pause;
++        trace.push_back("pause");
++        const int r = fn();
++        --in_pause;
++        return r;
++    };
++    auto step_fn = [&](const std::function<int()>& fn) -> int {
++        CHECK_EQ(in_pause, 0);
++        CHECK_EQ(in_quiet, 0);
++        ++in_step;
++        trace.push_back("step");
++        const int r = fn();
++        --in_step;
++        return r;
++    };
++    auto quiet_fail = [&](const std::function<int()>&) -> int {
++        CHECK_EQ(in_pause, 0);
++        CHECK_EQ(in_step, 0);
++        ++in_quiet;
++        trace.push_back("quiet_fail");
++        --in_quiet;
++        return RAD_E_STATE;
++    };
++    /* A failure in quiet() must unmap the shadow chunks inside a second card_pause. */
++    CHECK_EQ(rad::dev_page_promote(a.owner, kParkChunk, quiet_fail, pause_fn, step_fn), RAD_E_STATE);
++    REQUIRE_EQ(trace.size(), (size_t)4);
++    CHECK_EQ(std::string(trace[0]), "pause");
++    CHECK_EQ(std::string(trace[1]), "step");
++    CHECK_EQ(std::string(trace[2]), "quiet_fail");
++    CHECK_EQ(std::string(trace[3]), "pause");
++
++    /* Normal promote takes card_pause (map+settle), step_lock (H2D copy), quiet (swap) only. */
++    trace.clear();
++    auto quiet_ok = [&](const std::function<int()>& fn) -> int {
++        CHECK_EQ(in_pause, 0);
++        CHECK_EQ(in_step, 0);
++        ++in_quiet;
++        trace.push_back("quiet");
++        const int r = fn();
++        --in_quiet;
++        return r;
++    };
++    CHECK_EQ(rad::dev_page_promote(a.owner, (int64_t)1 << 40, quiet_ok, pause_fn, step_fn), left);
++    REQUIRE_EQ(trace.size(), (size_t)3);
++    CHECK_EQ(std::string(trace[0]), "pause");
++    CHECK_EQ(std::string(trace[1]), "step");
++    CHECK_EQ(std::string(trace[2]), "quiet");
++    CHECK_EQ(rad::dev_page_live_bytes(a.owner), 0);
++    CHECK_EQ(a.first_bad(), -1);
++}
++
+ /* The stale-translation case of the old stack (/path/to/radiance 7f7831c55: gfx1201 on Linux 7.0.14
+  * kept a decommitted range's translations): range A is written and decommitted, B is committed
+  * and takes A's pages (a spare handle on a card), then A is committed again and written. Every
+-- 
+2.53.0
+
