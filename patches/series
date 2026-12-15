@@ -87,3 +87,4 @@
 0091-gen-preview-ni-and-drop-prefix.patch
 0092-lora-fast-fp8-stochastic-block-merge.patch
 0093-server-overlap-remote-image-encode-and-restore.patch
+0094-sidecar-verify-container-fingerprint.patch
