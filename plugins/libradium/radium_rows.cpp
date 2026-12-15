@@ -135,8 +135,13 @@ const RadKernelInfo kRows[] = {
 
 }  // namespace
 
+extern "C" void radium_lokr_freed(const void* base, int64_t bytes);
+
 RAD_PLUGIN_ABI_LAYOUT_EXPORT
 extern "C" uint32_t rad_plugin_abi_version(void) { return RAD_ABI_VERSION; }
+extern "C" void rad_plugin_freed(const void* base, int64_t bytes) {
+    radium_lokr_freed(base, bytes);
+}
 
 extern "C" const RadPluginInfo* rad_plugin_info(void) {
     static const RadPluginInfo i = {
