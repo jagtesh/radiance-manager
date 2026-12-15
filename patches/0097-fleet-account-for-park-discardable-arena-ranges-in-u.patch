@@ -1,0 +1,265 @@
+From cf6365cafb338f0ebac149f845566fe194547fb0 Mon Sep 17 00:00:00 2001
+From: Jagtesh Chadha <27375+jagtesh@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 09:37:07 +0000
+Subject: [PATCH] fleet: account for park-discardable arena ranges in uncopied
+ estimate
+
+Radman: candidate
+
+Core device paging (core/device/paging.cpp), engine arena parking layout
+(core/engine.{h,cpp}), and the fleet host-room estimator
+(core/fleet/fleet.cpp) are core engine responsibilities that neither a
+kernel plugin nor the HTTP gateway can fix without access to engine-owned
+paging tables and program arena bounds.
+
+1. Extend dev_page_uncopied(owner, discard) to skip chunks wholly inside
+   read-only discard ranges without mutating Chunk::discard.
+2. Factor Engine::park_arena_discard_ranges() out of Engine::park() and
+   expose Engine::park_uncopied_bytes() so Fleet::park() excludes
+   discardable activation-arena and contiguous FP8-merge buffers (whose
+   Chunk::discard flags clear on dev_page_in()) when estimating host copy
+   pressure before parking.
+3. Add a paging unit test verifying dev_page_uncopied() honors discard
+   ranges read-only.
+---
+ core/device/device.h   |   5 +-
+ core/device/paging.cpp |  13 +++++-
+ core/engine.cpp        | 101 +++++++++++++++++++++++------------------
+ core/engine.h          |   6 +++
+ core/fleet/fleet.cpp   |   2 +-
+ tests/device_test.cpp  |  13 ++++++
+ 6 files changed, 92 insertions(+), 48 deletions(-)
+
+diff --git a/core/device/device.h b/core/device/device.h
+index 00fb59eaf..5d8d0aeab 100644
+--- a/core/device/device.h
++++ b/core/device/device.h
+@@ -802,8 +802,9 @@ int     dev_page_file(const char* path);
+  * memory that is not pageable. */
+ void    dev_page_source(const void* dst, int file, int64_t foff, int64_t wb, int64_t ny, int64_t sp);
+ /* Bytes of the owner's mapped chunks a page-out would have to copy (no discard, no kept copy,
+- * not loaded verbatim from a container, not refilled by the owner). */
+-int64_t dev_page_uncopied(int owner);
++ * not loaded verbatim from a container, not refilled by the owner, and not inside `discard`). */
++int64_t dev_page_uncopied(int owner,
++                          const std::vector<std::pair<const void*, int64_t>>& discard = {});
+ /* A restore that serves at once: like dev_page_in, but a sealed chunk parked in host memory stays
+  * there, read in place over the link, until dev_page_promote moves it; *left is how much. */
+ int dev_page_in_live(int owner, int64_t* left, std::vector<PageSpan>* refill = nullptr,
+diff --git a/core/device/paging.cpp b/core/device/paging.cpp
+index 15f8cb1b7..5bf9fa1b2 100644
+--- a/core/device/paging.cpp
++++ b/core/device/paging.cpp
+@@ -1547,17 +1547,26 @@ void dev_page_refilled(void* p) {
+     for (Chunk& c : pg.ch) c.src = false;
+ }
+ 
+-int64_t dev_page_uncopied(int owner) {
++int64_t dev_page_uncopied(int owner,
++                          const std::vector<std::pair<const void*, int64_t>>& discard) {
+     int64_t n = 0;
+     {
+         std::lock_guard<std::mutex> lk(g_mu);
+-        for_owned_chunks(owner, [&](char*, Page& pg, size_t i) {
++        for_owned_chunks(owner, [&](char* base, Page& pg, size_t i) {
+             const Chunk& c = pg.ch[i];
+             /* A chunk the load filled from the container is counted as free: the check against it
+              * almost always passes. */
+             if (c.out || c.discard || (c.sealed && (pg.refill || pg.has_copy(i))) ||
+                 pg.checkable(i))
+                 return;
++            if (!discard.empty()) {
++                const char* lo = base + pg.off(i);
++                const char* hi = lo + pg.len(i);
++                for (const auto& [r, len] : discard)
++                    if (len > 0 && lo >= static_cast<const char*>(r) &&
++                        hi <= static_cast<const char*>(r) + len)
++                        return;
++            }
+             n += pg.patchable(i) ? c.dirty_bytes() : pg.len(i);
+         });
+     }
+diff --git a/core/engine.cpp b/core/engine.cpp
+index d7e5bae0a..3a97def39 100644
+--- a/core/engine.cpp
++++ b/core/engine.cpp
+@@ -377,6 +377,63 @@ void Engine::wake_hold() {
+     hold_cv_.notify_all();
+ }
+ 
++void Engine::park_arena_discard_ranges(std::vector<std::pair<const void*, int64_t>>* out,
++                                       bool* discarded_fp8,
++                                       bool require_loan_free) const {
++    if (!out) return;
++    for (const auto& r : ranks_) {
++        if (!r || !r->ctx.arena_base()) continue;
++        if (require_loan_free && r->mover.loan_held(Mover::kLendArena) != 0) continue;
++        const int64_t fixed = r->program.arena_fixed_bytes, top = r->ctx.arena_bytes();
++        const Program& P = r->program;
++        bool fp8_cont = !P.fp8_merge_pools.empty();
++        int64_t fp8_lo = fixed, fp8_hi = 0;
++        if (fp8_cont) {
++            std::set<rad_buf> fp8_bufs;
++            if (P.fp8_merge_stage) fp8_bufs.insert(P.fp8_merge_stage);
++            for (const Fp8MergePool& fp : P.fp8_merge_pools) {
++                if (fp.fp8_w) fp8_bufs.insert(fp.fp8_w);
++                if (fp.fp8_s) fp8_bufs.insert(fp.fp8_s);
++            }
++            for (rad_buf bh : fp8_bufs) {
++                if (bh == 0 || bh >= P.buffers.size()) { fp8_cont = false; break; }
++                const BufferInfo& bi = P.buffers[bh];
++                if (bi.decl.domain != RAD_DOMAIN_DEVICE || bi.decl.kind != RAD_BUF_PERSIST) {
++                    fp8_cont = false; break;
++                }
++                const int64_t end = (bi.arena_offset + bi.bytes + 255) & ~(int64_t)255;
++                fp8_lo = std::min(fp8_lo, bi.arena_offset);
++                fp8_hi = std::max(fp8_hi, std::min(fixed, end));
++            }
++            for (size_t i = 1; fp8_cont && i < P.buffers.size(); ++i) {
++                if (fp8_bufs.count((rad_buf)i)) continue;
++                const BufferInfo& bi = P.buffers[i];
++                if (bi.decl.domain != RAD_DOMAIN_DEVICE || bi.decl.kind != RAD_BUF_PERSIST) continue;
++                const int64_t end = (bi.arena_offset + bi.bytes + 255) & ~(int64_t)255;
++                if (bi.arena_offset < fp8_hi && end > fp8_lo) fp8_cont = false;
++            }
++        }
++        const char* base = static_cast<const char*>(r->ctx.arena_base());
++        if (fp8_cont && fp8_hi > fp8_lo) {
++            if (discarded_fp8) *discarded_fp8 = true;
++            if (top > fixed && fp8_hi == fixed) {
++                out->push_back({ base + fp8_lo, top - fp8_lo });
++            } else {
++                out->push_back({ base + fp8_lo, fp8_hi - fp8_lo });
++                if (top > fixed) out->push_back({ base + fixed, top - fixed });
++            }
++        } else if (top > fixed) {
++            out->push_back({ base + fixed, top - fixed });
++        }
++    }
++}
++
++int64_t Engine::park_uncopied_bytes() const {
++    std::vector<std::pair<const void*, int64_t>> spare;
++    park_arena_discard_ranges(&spare, nullptr, /*require_loan_free=*/false);
++    return dev_page_uncopied(owner_, spare);
++}
++
+ int Engine::park(int64_t drain_ms, const PageOut& req, PageResult* got, std::string* why) {
+     using clk = std::chrono::steady_clock;
+     const auto secs = [](clk::time_point a, clk::time_point b) {
+@@ -478,50 +535,8 @@ int Engine::park(int64_t drain_ms, const PageOut& req, PageResult* got, std::str
+         if (r->heat.enabled())
+             if (const int rc = r->mover.drop_slab(&r->heat, &spare); rc < 0)
+                 return refuse(rc, "emptying the expert slab failed");
+-        const int64_t fixed = r->program.arena_fixed_bytes, top = r->ctx.arena_bytes();
+-        if (r->ctx.arena_base() && r->mover.loan_held(Mover::kLendArena) == 0) {
+-            const Program& P = r->program;
+-            bool fp8_cont = !P.fp8_merge_pools.empty();
+-            int64_t fp8_lo = fixed, fp8_hi = 0;
+-            if (fp8_cont) {
+-                std::set<rad_buf> fp8_bufs;
+-                if (P.fp8_merge_stage) fp8_bufs.insert(P.fp8_merge_stage);
+-                for (const Fp8MergePool& fp : P.fp8_merge_pools) {
+-                    if (fp.fp8_w) fp8_bufs.insert(fp.fp8_w);
+-                    if (fp.fp8_s) fp8_bufs.insert(fp.fp8_s);
+-                }
+-                for (rad_buf bh : fp8_bufs) {
+-                    if (bh == 0 || bh >= P.buffers.size()) { fp8_cont = false; break; }
+-                    const BufferInfo& bi = P.buffers[bh];
+-                    if (bi.decl.domain != RAD_DOMAIN_DEVICE || bi.decl.kind != RAD_BUF_PERSIST) {
+-                        fp8_cont = false; break;
+-                    }
+-                    const int64_t end = (bi.arena_offset + bi.bytes + 255) & ~(int64_t)255;
+-                    fp8_lo = std::min(fp8_lo, bi.arena_offset);
+-                    fp8_hi = std::max(fp8_hi, std::min(fixed, end));
+-                }
+-                for (size_t i = 1; fp8_cont && i < P.buffers.size(); ++i) {
+-                    if (fp8_bufs.count((rad_buf)i)) continue;
+-                    const BufferInfo& bi = P.buffers[i];
+-                    if (bi.decl.domain != RAD_DOMAIN_DEVICE || bi.decl.kind != RAD_BUF_PERSIST) continue;
+-                    const int64_t end = (bi.arena_offset + bi.bytes + 255) & ~(int64_t)255;
+-                    if (bi.arena_offset < fp8_hi && end > fp8_lo) fp8_cont = false;
+-                }
+-            }
+-            const char* base = static_cast<const char*>(r->ctx.arena_base());
+-            if (fp8_cont && fp8_hi > fp8_lo) {
+-                discarded_fp8 = true;
+-                if (top > fixed && fp8_hi == fixed) {
+-                    spare.push_back({ base + fp8_lo, top - fp8_lo });
+-                } else {
+-                    spare.push_back({ base + fp8_lo, fp8_hi - fp8_lo });
+-                    if (top > fixed) spare.push_back({ base + fixed, top - fixed });
+-                }
+-            } else if (top > fixed) {
+-                spare.push_back({ base + fixed, top - fixed });
+-            }
+-        }
+     }
++    park_arena_discard_ranges(&spare, &discarded_fp8, /*require_loan_free=*/true);
+     if (const int rc = drain_streams(); rc < 0) return refuse(rc, "post-recall device fence failed");
+     int unback_rc = RAD_OK;
+     const char* unback_op = nullptr;
+diff --git a/core/engine.h b/core/engine.h
+index 33ebde294..e29fdebc0 100644
+--- a/core/engine.h
++++ b/core/engine.h
+@@ -154,6 +154,9 @@ public:
+      * may take and the disk tier for the rest (device.h, PageOut); `got` what left. A parked
+      * engine may be asked again for more. */
+     int  park(int64_t drain_ms, const PageOut& req, PageResult* got, std::string* why);
++    /* Bytes of mapped device memory park() would have to copy after dropping discardable
++     * activation arena and FP8-merged regions. Safe to call before park() pauses the engine. */
++    int64_t park_uncopied_bytes() const;
+     int  unpark(std::string* why);
+     /* unpark() that takes requests at once: the weights parked in host memory stay there, read in
+      * place over the link, and dev_page_promote moves them onto the card while the engine serves
+@@ -665,6 +668,9 @@ private:
+                        RefillDestination destination = RefillDestination::Device);
+     /* dev_page_in (or the live form with `left`) and the refill of what it mapped back empty. */
+     int page_back_in(int64_t* left);
++    void park_arena_discard_ranges(std::vector<std::pair<const void*, int64_t>>* out,
++                                   bool* discarded_fp8,
++                                   bool require_loan_free) const;
+     int configure_kv();
+     /* Resolves --checkpoint-slots auto for snapshots of `slot` bytes (`what` names their kind;
+      * `stored`, appended to the line, what --checkpoint-dtype narrowed). */
+diff --git a/core/fleet/fleet.cpp b/core/fleet/fleet.cpp
+index 389bcafe7..cf91f2cba 100644
+--- a/core/fleet/fleet.cpp
++++ b/core/fleet/fleet.cpp
+@@ -1682,7 +1682,7 @@ int Fleet::park(Model& m, const std::map<int, int64_t>& want, const std::string&
+     /* The copies this park makes: what it takes past the chunks that need none (dropped ones,
+      * sealed ones already copied). Host room for them, kept copies of others going first; past the
+      * budget they go to the disk tier, and without one the park stops where host memory does. */
+-    const int64_t uncopied = dev_page_uncopied(m.engine->owner());
++    const int64_t uncopied = m.engine->park_uncopied_bytes();
+     const int64_t copy = std::min(uncopied, std::max<int64_t>(asked - (dev_b - uncopied), 0));
+     /* Room for the copy from what costs nothing to give (kept copies, snapshot stores, parked
+      * copies with another copy), never from other parked models: unloading them for it took every
+diff --git a/tests/device_test.cpp b/tests/device_test.cpp
+index 5dbcb425a..7761356bc 100644
+--- a/tests/device_test.cpp
++++ b/tests/device_test.cpp
+@@ -2564,6 +2564,19 @@ TEST(an_allocation_its_owner_refills_parks_with_no_copy_and_comes_back_to_be_fil
+     CHECK_EQ(a.first_bad(), -1);
+ }
+ 
++TEST(dev_page_uncopied_skips_discard_ranges_without_mutating_state) {
++    if (!need_vmem()) return;
++    Paged a(9112, kParkBytes, 71u);
++    CHECK_OK(a.upload());
++    const int64_t total = rad::dev_page_uncopied(a.owner);
++    CHECK(total >= kParkBytes);
++    CHECK_EQ(rad::dev_page_uncopied(a.owner, { { a.d, total } }), 0);
++    /* A single trailing-chunk range leaves the earlier chunk(s) counted as uncopied. */
++    CHECK(rad::dev_page_uncopied(a.owner, { { (const char*)a.d + kParkChunk, total - kParkChunk } }) >= kParkChunk);
++    /* Read-only query: must not mutate Chunk::discard. */
++    CHECK_EQ(rad::dev_page_uncopied(a.owner), total);
++}
++
+ TEST(spare_host_memory_keeps_weights_after_reserving_the_adapter) {
+     if (!need_vmem_host()) return;
+     for (int copies : {1, 2}) {
+-- 
+2.53.0
+
