@@ -213,7 +213,8 @@ pub struct ModelSpec {
     #[serde(default, deserialize_with = "crate::yaml::string")]
     pub edit_lora: String,
     /// The stack an identity edit naming no profile and no LoRAs gets (empty: `lora-profile`).
-    /// Radium's `image-edit-lora-profile`.
+    /// Also enables `mode = "identity_edit"` even without `edit-lora`. Radium's
+    /// `image-edit-lora-profile`.
     #[serde(default, deserialize_with = "crate::yaml::string")]
     pub edit_lora_profile: String,
     /// The identity edit's `ref_boost` when the client sends none (radium's
@@ -332,8 +333,10 @@ impl Config {
     /// What gateway.yaml says of the model's image modes (crate::images).
     pub fn modes(&self, model: &str) -> Result<crate::images::Modes, String> {
         let s = self.model(model);
+        let edit_lora = self.edit_lora(model)?;
         Ok(crate::images::Modes {
-            edit_lora: self.edit_lora(model)?,
+            identity_edit: edit_lora.is_some() || !s.edit_lora_profile.is_empty(),
+            edit_lora,
             edit_ref_boost: s.edit_ref_boost,
             enhance: s.enhance,
             enhance_steps: s.enhance_steps,
@@ -472,13 +475,10 @@ pub fn load_text(path: &Path, text: &str) -> Result<Config, String> {
             let cat = cfg.loras.as_ref().ok_or_else(|| format!("{ps}: models.{name}.{key} needs lora-profiles"))?;
             cat.loras_of(cfg.lora_section(name), profile).map_err(|e| format!("{ps}: models.{name}.{key}: {e}"))?;
         }
-        if !s.edit_lora_profile.is_empty() && s.edit_lora.is_empty() {
-            return Err(format!("{ps}: models.{name}.edit-lora-profile needs edit-lora"));
-        }
         cfg.edit_lora(name).map_err(|e| format!("{ps}: models.{name}.{e}"))?;
         if let Some(b) = s.edit_ref_boost {
-            if s.edit_lora.is_empty() {
-                return Err(format!("{ps}: models.{name}.edit-ref-boost needs edit-lora"));
+            if s.edit_lora.is_empty() && s.edit_lora_profile.is_empty() {
+                return Err(format!("{ps}: models.{name}.edit-ref-boost needs edit-lora or edit-lora-profile"));
             }
             if !b.is_finite() || b < 0.0 {
                 return Err(format!("{ps}: models.{name}.edit-ref-boost = {b}: must be a number >= 0"));
@@ -621,15 +621,18 @@ mod tests {
         assert!(load("  krea2:\n    edit-lora: nope\n").unwrap_err().contains("not one of krea2's LoRAs"));
         assert!(load("  krea2:\n    edit-lora: \"id:x\"\n").unwrap_err().contains("not a number"));
         assert!(load("  krea2:\n    edit-lora: \"id:0\"\n").unwrap_err().contains("nonzero"));
-        assert!(load("  krea2:\n    edit-lora-profile: edit\n").unwrap_err().contains("needs edit-lora"));
+        // edit-lora-profile works standalone (without edit-lora) to select the edit stack in loras.yaml.
+        let c2 = load("  krea2:\n    lora-profile: default\n    edit-lora-profile: edit\n    edit-ref-boost: 2\n").unwrap();
+        let m2 = c2.modes("krea2").unwrap();
+        assert!((m2.identity_edit && m2.edit_lora.is_none() && m2.edit_ref_boost == Some(2.0)));
         assert!(load("  krea2:\n    edit-lora: id\n    edit-lora-profile: nope\n").unwrap_err().contains("unknown LoRA profile"));
         // edit-ref-boost and enhance.
         let c = load("  krea2:\n    edit-lora: id\n    edit-ref-boost: 2\n  kroma:\n    enhance: true\n    enhance-steps: 12\n").unwrap();
         let m = c.modes("krea2").unwrap();
-        assert_eq!((m.edit_ref_boost, m.enhance), (Some(2.0), false));
+        assert_eq!((m.identity_edit, m.edit_ref_boost, m.enhance), (true, Some(2.0), false));
         let m = c.modes("kroma").unwrap();
-        assert_eq!((m.edit_lora.is_none(), m.enhance, m.enhance_steps), (true, true, Some(12)));
-        assert!(load("  krea2:\n    edit-ref-boost: 2\n").unwrap_err().contains("needs edit-lora"));
+        assert_eq!((m.identity_edit, m.edit_lora.is_none(), m.enhance, m.enhance_steps), (false, true, true, Some(12)));
+        assert!(load("  krea2:\n    edit-ref-boost: 2\n").unwrap_err().contains("needs edit-lora or edit-lora-profile"));
         assert!(load("  kroma:\n    enhance-steps: 12\n").unwrap_err().contains("needs enhance"));
         assert!(load("  kroma:\n    enhance: true\n    enhance-steps: 51\n").unwrap_err().contains("[1, 50]"));
         assert!(load("  kroma:\n    enhance: true\n    enhance-steps: 12.5\n").unwrap_err().contains("invalid type"));

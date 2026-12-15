@@ -119,7 +119,7 @@ pub fn load(cfg: &Config, specs: yaml::Map<Spec>) -> Result<(Vec<(String, Route)
                         continue;
                     }
                     let one = id.replace("{profile}", profile);
-                    let missing = stack.iter().map(|(k, _)| sec.lora(k).unwrap()).find(|l| !l.file.is_file());
+                    let missing = stack.iter().map(|e| sec.lora(&e.key).unwrap()).find(|l| !l.file.is_file());
                     if let Some(l) = missing {
                         warnings.push(format!(
                             "routes: {one} left out: profile '{profile}' uses {}, whose file {} is not there",
@@ -247,6 +247,20 @@ mod tests {
         assert!(c.warnings[0].contains("k-gone left out") && c.warnings[0].contains("missing.safetensors"));
         let r = "routes:\n  \"k-{profile}\":\n    model: krea2\n    for-each: lora-profile\n    skip: [nope]\n";
         assert!(load_text(&d.join("gateway.yaml"), &format!("{BASE}{r}")).unwrap_err().contains("skip names 'nope'"));
+        // A missing file in `base:` warns for every expanded profile because every profile carries `base`.
+        std::fs::write(
+            d.join("loras.yaml"),
+            "krea2:\n  loras: {a: a.safetensors, basegone: missing_base.safetensors}\n  base: {basegone: 1}\n  profiles: {zeta: {a: 1}}\n",
+        )
+        .unwrap();
+        let cb = load_text(
+            &d.join("gateway.yaml"),
+            &format!("{BASE}routes:\n  \"k-{{profile}}\":\n    model: krea2\n    for-each: lora-profile\n"),
+        )
+        .unwrap();
+        assert!(cb.routes.is_empty());
+        assert_eq!(cb.warnings.len(), 1, "{:?}", cb.warnings);
+        assert!(cb.warnings[0].contains("k-zeta left out") && cb.warnings[0].contains("missing_base.safetensors"));
         std::fs::remove_dir_all(&d).unwrap();
     }
 

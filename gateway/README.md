@@ -137,11 +137,11 @@ for one ID, the engine's refusal passes on with its status (404 unknown, 409 pin
    - `mode = "generate"`: removed; the request goes to `/v1/images/generations` unless it carries
      pictures (upstream reads references on its edits route only).
    - `mode = "identity_edit"`: removed; the request goes to `/v1/images/edits`, its default stack
-     is the model's `edit-lora-profile`, and the model's `edit-lora` (example_edit_v2 at 1)
-     goes first in `loras`, any other mention of it taken out; `ref_boost` is the model's
-     `edit-ref-boost` (2 for krea2) unless the client sent one. A model without `edit-lora`: 400.
-     With `lora` or a `<lora:...>` tag instead of `loras`: 400. This is the engine's grounded krea2
-     edit (patches 0028, 0029); krea2-edit is listed.
+     is the model's `edit-lora-profile` (and optional `edit-lora` if configured is put first in
+     `loras`, any other mention of it taken out); `ref_boost` is the model's `edit-ref-boost` (2
+     for krea2) unless the client sent one. A model without `edit-lora` or `edit-lora-profile`: 400.
+     With `edit-lora` set and `lora` or a `<lora:...>` tag instead of `loras`: 400. This is the
+     engine's grounded krea2 edit (patches 0028, 0029); krea2-edit is listed.
    - `mode = "enhance"`, on a model with `enhance: true` (kroma, kroma-031; any other: 400):
      removed; the request goes to `/v1/images/edits` (one picture) with `strength` 0.25 (radium's
      Kroma enhancement denoise) and `num_inference_steps` four times the request's steps (`steps`,
@@ -166,22 +166,26 @@ krea2-hq), keeping the route's fields. An HTTP body's `quality` is passed on unc
 
 ## LoRA profiles
 
-`loras.yaml` has one entry a model: `loras` names its LoRA files, `profiles` lists each stack's
-strengths (an empty stack is `{}`).
+`loras.yaml` has one entry a model: `loras` names its LoRA files, optional `base` lists adapters
+always merged into every profile (sent with `"base": true` so the engine fuses them once and
+reuses them across profiles), and `profiles` lists each stack's strengths (`{}` keeps only
+`base`, or no LoRA when `base` is absent). A profile naming a `base` key overrides its strength.
 The engine finds a LoRA by name in its `lora-dir`, as the file's path under that directory without
 `.safetensors`. So the gateway turns
 
     krea2:
       loras:
+        realism: example_style_v1.safetensors
         aster: example-style-a.safetensors
+      base:
+        realism: 1.0
       profiles:
         aster:
-          realism: 1.0
           aster: 0.8
 
 and `{"model": "krea2", "lora_profile": "aster"}` into
 
-    {"model": "krea2", "loras": [{"name": "example_style_v1", "weight": 1.0},
+    {"model": "krea2", "loras": [{"name": "example_style_v1", "weight": 1.0, "base": true},
                                  {"name": "example-style-a", "weight": 0.8}]}
 
 In a multipart form, `loras` is a field holding that array as JSON text, which the engine reads the

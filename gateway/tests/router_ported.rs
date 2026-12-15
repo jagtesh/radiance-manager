@@ -143,6 +143,8 @@ struct Setup {
     extra: String,
     engine_section: String,
     routes: String,
+    loras: String,
+    models: String,
 }
 
 impl Setup {
@@ -151,11 +153,10 @@ impl Setup {
         let dir = std::env::temp_dir().join(format!("gw-e2e-{tag}-{}-{port}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("loras")).unwrap();
-        for f in ["example_style_v1", "example-style-a", "example_edit_v2"] {
+        for f in ["example_style_v1", "example_style_v2", "example-style-a", "example_edit_v2"] {
             std::fs::write(dir.join("loras").join(format!("{f}.safetensors")), "x").unwrap();
         }
         std::fs::write(dir.join("keys"), format!("{KEY}\n")).unwrap();
-        std::fs::write(dir.join("loras.yaml"), LORAS).unwrap();
         Setup {
             dir,
             port,
@@ -164,6 +165,8 @@ impl Setup {
             extra: String::new(),
             engine_section: String::new(),
             routes: ROUTES.into(),
+            loras: LORAS.into(),
+            models: MODELS.into(),
         }
     }
 
@@ -171,15 +174,17 @@ impl Setup {
         let mut e = self.engine.clone();
         e["port"] = json!(self.engine_port);
         std::fs::write(self.dir.join("engine.json"), e.to_string()).unwrap();
+        std::fs::write(self.dir.join("loras.yaml"), &self.loras).unwrap();
         let es: String = self.engine_section.lines().map(|l| format!("  {l}\n")).collect();
         let conf = format!(
             "listen: \"127.0.0.1:{port}\"\nkeys-file: keys\nlora-profiles: loras.yaml\n\
              lora-dir: loras\n{extra}\nengine:\n  binary: {fake}\n  config: engine.json\n  url: \"http://127.0.0.1:{ep}\"\n\
              \x20 health-poll-ms: 50\n  stop-timeout-s: 5\n  restart-backoff-s: 1\n{es}mcp:\n  store: mcp\n  public-url: \"http://localhost:8000\"\n\
-             \x20 default-image: krea2\n  default-edit: krea2\n{MODELS}routes:\n{routes}",
+             \x20 default-image: krea2\n  default-edit: krea2\n{models}routes:\n{routes}",
             port = self.port,
             ep = self.engine_port,
             extra = self.extra,
+            models = self.models,
             routes = self.routes,
             fake = env!("CARGO_BIN_EXE_radman-fake-engine"),
         );
@@ -1159,7 +1164,113 @@ fn enhance_is_an_edit_with_strength_over_four_times_the_steps() {
     ] {
         let v = edit(fields);
         let f = &v["fields"];
-        assert_eq!((f["num_inference_steps"].as_str(), f["strength"].as_str()), (Some(steps), Some("0.25")), "{v}");
+        assert!((f["num_inference_steps"].as_str(), f["strength"].as_str()) == (Some(steps), Some("0.25")), "{v}");
         assert!(f.get("mode").is_none() && f.get("steps").is_none(), "{f}");
     }
+}
+
+/// Top-level `base:` stack in loras.yaml marks base entries with `"base": true` for every profile,
+/// allows profile overrides without duplication, works with standalone `edit-lora-profile` (no
+/// `edit-lora` special case), and leaves sibling models without a default profile (`kroma`) clean.
+#[test]
+fn loras_base_stack_and_edit_profile_without_edit_lora() {
+    let mut s = Setup::new("lorabase");
+    s.loras = r#"krea2:
+  loras:
+    realism: example_style_v1.safetensors
+    openkrea2: example_style_v2.safetensors
+    edit: example_edit_v2.safetensors
+    aster: example-style-a.safetensors
+  base:
+    realism: 1.0
+    openkrea2: 0.8
+  profiles:
+    default: {}
+    edit:
+      edit: 1.0
+    aster:
+      aster: 0.8
+    custom:
+      openkrea2: 0.5
+      aster: 0.9
+"#
+    .into();
+    s.models = r#"models:
+  krea2:
+    default-image-size: 768x768
+    capabilities-in: [text, image]
+    capabilities-out: [image]
+    lora-profile: default
+    edit-lora-profile: edit
+    edit-ref-boost: 2
+  kroma-031:
+    capabilities-in: [text]
+    capabilities-out: [image]
+    enhance: true
+    enhance-steps: 12
+    lora-section: krea2
+"#
+    .into();
+    s.routes = r#"  "krea2-{profile}":
+    model: krea2
+    for-each: lora-profile
+    skip: [default, edit]
+    defaults: {lora_profile: "{profile}"}
+  krea2-edit:
+    model: krea2
+    set: {mode: identity_edit}
+"#
+    .into();
+    let g = s.start();
+    g.ready();
+
+    let default_base = json!([
+        {"name": "example_style_v1", "weight": 1.0, "base": true},
+        {"name": "example_style_v2", "weight": 0.8, "base": true}
+    ]);
+    let skye_stack = json!([
+        {"name": "example_style_v1", "weight": 1.0, "base": true},
+        {"name": "example_style_v2", "weight": 0.8, "base": true},
+        {"name": "example-style-a", "weight": 0.8}
+    ]);
+    let edit_stack = json!([
+        {"name": "example_style_v1", "weight": 1.0, "base": true},
+        {"name": "example_style_v2", "weight": 0.8, "base": true},
+        {"name": "example_edit_v2", "weight": 1.0}
+    ]);
+    let custom_stack = json!([
+        {"name": "example_style_v1", "weight": 1.0, "base": true},
+        {"name": "example_style_v2", "weight": 0.5, "base": true},
+        {"name": "example-style-a", "weight": 0.9}
+    ]);
+
+    assert_eq!(g.post("/v1/images/generations", json!({"model": "krea2", "prompt": "p"})).json()["received"]["loras"], default_base);
+    assert_eq!(g.post("/v1/images/generations", json!({"model": "krea2-aster", "prompt": "p"})).json()["received"]["loras"], skye_stack);
+    assert_eq!(g.post("/v1/images/generations", json!({"model": "krea2", "prompt": "p", "lora_profile": "custom"})).json()["received"]["loras"], custom_stack);
+    let r = g.post("/v1/images/generations", json!({"model": "krea2-edit", "prompt": "p"})).json();
+    assert_eq!(r["path"], "/v1/images/edits");
+    assert_eq!(r["received"]["loras"], edit_stack);
+    assert_eq!(r["received"]["ref_boost"], 2.0);
+    // Standalone edit-lora-profile allows switching profile on krea2-edit explicitly.
+    let r_skye_edit = g.post("/v1/images/generations", json!({"model": "krea2-edit", "prompt": "p", "lora_profile": "aster"})).json();
+    assert_eq!(r_skye_edit["received"]["loras"], skye_stack);
+    // Sibling model with lora-section: krea2 and no default lora-profile sends no LoRAs.
+    let k = g.post("/v1/images/generations", json!({"model": "kroma-031", "prompt": "p"})).json()["received"].clone();
+    assert!(k.get("loras").is_none(), "{k}");
+
+    // Multipart form edit with krea2-edit carries `"base": true` in serialized JSON.
+    let bnd = "----radlorabase";
+    let mut form = Vec::new();
+    for (k, v) in [("model", "krea2-edit"), ("prompt", "x"), ("steps", "4")] {
+        form.extend_from_slice(format!("--{bnd}\r\nContent-Disposition: form-data; name=\"{k}\"\r\n\r\n{v}\r\n").as_bytes());
+    }
+    form.extend_from_slice(format!("--{bnd}\r\nContent-Disposition: form-data; name=\"image[]\"; filename=\"a.png\"\r\nContent-Type: image/png\r\n\r\n").as_bytes());
+    form.extend_from_slice(b"\x89PNG");
+    form.extend_from_slice(format!("\r\n--{bnd}--\r\n").as_bytes());
+    let ct = format!("multipart/form-data; boundary={bnd}");
+    let mp = g.req("POST", "/v1/images/edits", &[("Authorization", &auth()), ("Content-Type", &ct)], &form);
+    assert_eq!(mp.status, 200, "{}", mp.text());
+    let mv = mp.json();
+    assert_eq!(serde_json::from_str::<Value>(mv["fields"]["loras"].as_str().unwrap()).unwrap(), edit_stack);
+    assert_eq!(mv["fields"]["ref_boost"], "2.0");
 }

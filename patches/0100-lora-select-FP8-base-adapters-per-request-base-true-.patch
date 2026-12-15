@@ -1,0 +1,835 @@
+From 061d5d1f3a1f06238d0e0484ba34e3985b7bbfab Mon Sep 17 00:00:00 2001
+From: Jagtesh Chadha <27375+jagtesh@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 13:38:04 +0000
+Subject: [PATCH] lora: select FP8 base adapters per request ("base": true) and
+ drop --lora-fp8-base
+
+Remove --lora-fp8-base from LoraConfig and CLI parsing so no base adapter names live in engine configuration. Add an optional boolean "base" field on object entries in `loras` (parse_loras / server::LoraChoice -> Engine::LoraUse), keeping string entries, {name: weight} maps, and <lora:...> tags at base=false. Under --lora-fast fp8, lora_declare() always allocates the split layout (fp.S = 1 shared FP8 merge pool + S overlay LoraPool slots), gen_lora_start() leaves fp8_base empty until the first request instead of eagerly merging __base__, and gen_lora_request() routes "base": true and full-LoKr adapters into the shared FP8 base while running remaining adapters as runtime overlays. Also fix the swapped targeted/slot fields in pack_modules_fp8_site_mods_separates_overlay_from_non_fp8.
+
+Radman: candidate
+---
+ core/config.cpp                      | 45 --------------
+ core/engine.h                        |  2 +-
+ core/engine_lora.cpp                 | 91 ++++++++++------------------
+ core/engine_server.cpp               | 10 +--
+ core/lora/config.h                   | 14 +----
+ core/lora/declare.cpp                | 15 +----
+ core/server/images.cpp               |  7 ++-
+ core/server/loras.cpp                | 22 ++++---
+ core/server/loras.h                  | 13 ++--
+ core/server/server.cpp               |  2 +-
+ core/server/server.h                 |  5 +-
+ core/server/videos.cpp               |  2 +-
+ tests/config_test.cpp                | 26 --------
+ tests/gen_lora_test.cpp              | 52 +++++++++++-----
+ tests/generator_lora_engine_test.cpp |  6 --
+ tests/images_test.cpp                | 38 ++++++++++--
+ 16 files changed, 146 insertions(+), 204 deletions(-)
+
+diff --git a/core/config.cpp b/core/config.cpp
+index 1e340a59d..21551631a 100644
+--- a/core/config.cpp
++++ b/core/config.cpp
+@@ -489,37 +489,6 @@ bool parse_lora_targets(const char*, const char* v, Config* c, ParseCtx*) {
+     return true;
+ }
+ 
+-bool parse_lora_fp8_base(const char* f, const char* v, Config* c, ParseCtx*) {
+-    std::vector<std::string> names;
+-    std::set<std::string> seen;
+-    std::string cur;
+-    auto flush = [&]() {
+-        size_t lo = 0, hi = cur.size();
+-        while (lo < hi && (cur[lo] == ' ' || cur[lo] == '\t')) ++lo;
+-        while (hi > lo && (cur[hi - 1] == ' ' || cur[hi - 1] == '\t')) --hi;
+-        if (lo < hi) {
+-            std::string item = cur.substr(lo, hi - lo);
+-            if (seen.insert(item).second) names.push_back(std::move(item));
+-        }
+-        cur.clear();
+-    };
+-    for (const char* q = v;; ++q) {
+-        const unsigned char ch = (unsigned char)*q;
+-        if (ch == ',' || !ch) {
+-            flush();
+-            if (!ch) break;
+-        } else if (ch == '/' || ch == '|' || ch == '*' || ch <= 0x1f || ch == 0x7f) {
+-            RAD_ERR("%s takes adapter names; '%s' holds invalid character '%c'", f, v, *q);
+-            return false;
+-        } else {
+-            cur += *q;
+-        }
+-    }
+-    if (names.empty()) { RAD_ERR("%s names no adapter", f); return false; }
+-    c->lora.fp8_base = std::move(names);
+-    return true;
+-}
+-
+ bool parse_draft_min_accept(const char* f, const char* v, Config* c, ParseCtx*) {
+     double d = 0;
+     if (!parse_num(f, v, &d)) return false;
+@@ -1019,12 +988,6 @@ const std::vector<ConfigOpt>& config_opts() {
+                         default:                        return std::string("off");
+                     }
+                 }),
+-        opt_custom("--lora-fp8-base", "LIST",
+-                "comma-separated adapter names fused into a single shared FP8\n"
+-                "                                    base slot under --lora-fast fp8; other adapters run as\n"
+-                "                                    runtime LoRA overlays without re-merging MXFP4 weights",
+-                parse_lora_fp8_base,
+-                [](const Config& c) { return joined_vec(c.lora.fp8_base, "all (full merge)"); }),
+         opt_custom("--lora-alias", "FROM=TO",
+                 "a text adapter's module path spelled another way than the\n"
+                 "                                    checkpoint's: dotted components FROM read as TO\n"
+@@ -2172,14 +2135,6 @@ int config_parse(int argc, char** argv, Config* c) {
+                     rank_given ? "--max-lora-rank" : "--lora-target-modules");
+             return RAD_E_INVAL;
+         }
+-        if (!L.fp8_base.empty() && !L.fp8_merge()) {
+-            RAD_ERR("--lora-fp8-base requires --lora-fast fp8");
+-            return RAD_E_INVAL;
+-        }
+-        if (!L.fp8_base.empty() && !L.enabled()) {
+-            RAD_ERR("--lora-fp8-base sizes runtime LoRA slots, and there are none: give --lora or --max-loras");
+-            return RAD_E_INVAL;
+-        }
+         if (!L.dir.empty()) {
+             struct stat sb{};
+             if (stat(L.dir.c_str(), &sb) != 0 || !S_ISDIR(sb.st_mode)) {
+diff --git a/core/engine.h b/core/engine.h
+index ad4f70a41..6a920799c 100644
+--- a/core/engine.h
++++ b/core/engine.h
+@@ -535,7 +535,7 @@ public:
+      * used idle) slot when none holds it yet. `note` says what the composition left out or
+      * approximated, for the reply. RAD_E_NOTFOUND names an adapter neither --lora nor --lora-dir
+      * provides; RAD_E_FULL means every slot is held by running requests. */
+-    struct LoraUse { std::string name; double weight = 1.0; };
++    struct LoraUse { std::string name; double weight = 1.0; bool base = false; };
+     int gen_lora_acquire(const std::vector<LoraUse>& uses, int32_t* slot,
+                          std::shared_ptr<void>* hold, std::string* note, std::string* err);
+     /* Strict CPU compatibility check through the same composition/packing path. It takes no
+diff --git a/core/engine_lora.cpp b/core/engine_lora.cpp
+index a9c854439..ec5efddf4 100644
+--- a/core/engine_lora.cpp
++++ b/core/engine_lora.cpp
+@@ -71,12 +71,14 @@ bool is_file(const std::string& p) {
+ 
+ /* '|' is excluded from adapter names and never appears in a printed strength. */
+ std::string combo_key(const std::vector<Engine::LoraUse>& uses,
+-                      const std::vector<std::string>& versions) {
++                      const std::vector<std::string>& versions,
++                      bool tag_base = false) {
+     std::string k;
+     for (size_t i = 0; i < uses.size(); ++i) {
+         const auto& u = uses[i];
+         k += fmt("%s%s*%.17g", k.empty() ? "" : "|", u.name.c_str(), u.weight);
+         k += "@" + versions[i];
++        if (tag_base && u.base) k += "#b";
+     }
+     return k;
+ }
+@@ -670,29 +672,12 @@ int Engine::gen_lora_start() {
+     lora_keys_ = std::make_unique<lora::KeyMap>(ranks_[0]->program, ranks_[0]->lora_sites);
+     lora_slot_state_.assign((size_t)cfg_.lora.slots(), LoraSlotState{});
+     if (!ranks_[0]->program.fp8_merge_pools.empty()) {
+-        std::vector<std::vector<lora::PackedSite>> empty_packed(ranks_.size());
+-        for (size_t ri = 0; ri < ranks_.size(); ++ri)
+-            empty_packed[ri].resize(ranks_[ri]->program.lora_pools.size());
+-        LoraReplacements base_repl;
+-        std::string err;
+-        RAD_TRY(gen_lora_prepare_replacements({}, {}, &base_repl, &err));
+-        if (lora_copy(0, empty_packed, &err, &base_repl) < 0) {
+-            RAD_ERR("lora-fast fp8: initial base slot copy failed: %s", err.c_str());
+-            return RAD_E_DEVICE;
+-        }
+-        if (fp8_merge_slot(0, {}, {}, &err) < 0) {
+-            RAD_ERR("lora-fast fp8: initial base merge into slot 0 failed: %s", err.c_str());
+-            return RAD_E_DEVICE;
+-        }
+-        if (cfg_.lora.fp8_split()) {
+-            fp8_base_key_ = "__base__";
+-            fp8_base_non_fp8_comp_.clear();
+-            fp8_base_biases_.clear();
+-            fp8_base_lokr_.assign(ranks_.size(), {});
+-            fp8_base_has_lokr_ = false;
+-            fp8_base_report_ = {};
+-        }
+-        lora_table_.publish(0, "__base__", "");
++        fp8_base_key_.clear();
++        fp8_base_non_fp8_comp_.clear();
++        fp8_base_biases_.clear();
++        fp8_base_lokr_.clear();
++        fp8_base_has_lokr_ = false;
++        fp8_base_report_ = {};
+     }
+     for (const auto& [name, path] : cfg_.lora.adapters) {
+         std::string err;
+@@ -825,24 +810,29 @@ int Engine::gen_lora_request(const std::vector<LoraUse>& uses_in, int32_t* slot,
+     if (note) note->clear();
+     if (!lora_gen_) { *err = "this model takes no adapters (start it with --lora or --lora-dir)"; return RAD_E_STATE; }
+     /* One entry per adapter, strengths of a repeated name summed; strength 0 is no adapter. */
+-    std::map<std::string, double> by;
++    struct Agg {
++        double weight = 0.0;
++        bool   base = false;
++    };
++    std::map<std::string, Agg> by;
+     for (const LoraUse& u : uses_in) {
+         if (!std::isfinite(u.weight) || std::fabs(u.weight) > 16.0) {
+             *err = fmt("adapter '%s': strength %g is outside [-16, 16]", u.name.c_str(), u.weight);
+             return RAD_E_INVAL;
+         }
+-        by[u.name] += u.weight;
++        Agg& a = by[u.name];
++        a.weight += u.weight;
++        a.base = a.base || u.base;
+     }
+     std::vector<LoraUse> uses;
+-    for (const auto& [n, w] : by) {
+-        if (!std::isfinite(w) || std::fabs(w) > 16.0) {
+-            *err = fmt("adapter '%s': combined strength %g is outside [-16, 16]", n.c_str(), w);
++    for (const auto& [n, a] : by) {
++        if (!std::isfinite(a.weight) || std::fabs(a.weight) > 16.0) {
++            *err = fmt("adapter '%s': combined strength %g is outside [-16, 16]", n.c_str(), a.weight);
+             return RAD_E_INVAL;
+         }
+-        if (w != 0.0) uses.push_back({ n, w });
++        if (a.weight != 0.0) uses.push_back({ n, a.weight, a.base });
+     }
+     const bool has_fp8_merge = !ranks_.empty() && !ranks_[0]->program.fp8_merge_pools.empty();
+-    const bool fp8_split = has_fp8_merge && cfg_.lora.fp8_split();
+     if (uses.empty()) {
+         if (validate_only) {
+             *err = "expected a nonzero adapter combination";
+@@ -855,8 +845,8 @@ int Engine::gen_lora_request(const std::vector<LoraUse>& uses_in, int32_t* slot,
+         if (all_held) { *err = "all adapter slots are in use"; return RAD_E_FULL; }
+         std::lock_guard<std::mutex> lk(lora_mu_);
+         if (lora_table_.acquire("__base__", slot, &base_uid, hold) == RAD_OK) return RAD_OK;
+-        const bool need_fp8_merge = !fp8_split || fp8_base_key_ != "__base__";
+-        if (fp8_split && need_fp8_merge) {
++        const bool need_fp8_merge = (fp8_base_key_ != "__base__");
++        if (need_fp8_merge) {
+             if (lora_table_.evict_all_idle() != RAD_OK) {
+                 *err = "the shared FP8 base is held by a running request; retry when it finishes";
+                 return RAD_E_FULL;
+@@ -923,17 +913,14 @@ int Engine::gen_lora_request(const std::vector<LoraUse>& uses_in, int32_t* slot,
+         if (sl >= 0 && (size_t)sl < lora_slot_state_.size())
+             lora_slot_state_[(size_t)sl] = LoraSlotState{};
+         if (need_fp8_merge) {
+-            const int fp8_sl = fp8_split ? 0 : sl;
+-            if (const int rc = fp8_merge_slot(fp8_sl, {}, {}, err); rc < 0) {
++            if (const int rc = fp8_merge_slot(0, {}, {}, err); rc < 0) {
+                 unload_base();
+                 return rc;
+             }
+-            if (fp8_split) {
+-                fp8_base_key_ = "__base__";
+-                fp8_base_lokr_.assign(ranks_.size(), {});
+-                fp8_base_has_lokr_ = false;
+-                fp8_base_report_ = {};
+-            }
++            fp8_base_key_ = "__base__";
++            fp8_base_lokr_.assign(ranks_.size(), {});
++            fp8_base_has_lokr_ = false;
++            fp8_base_report_ = {};
+         }
+         lora_table_.publish(sl, "__base__", "");
+         if (lora_table_.acquire("__base__", slot, &base_uid, hold) != RAD_OK) {
+@@ -958,7 +945,7 @@ int Engine::gen_lora_request(const std::vector<LoraUse>& uses_in, int32_t* slot,
+             versions.push_back(std::to_string(sources[i].version));
+             req_adapters.emplace_back(uses[i].name, sources[i].version);
+         }
+-        key = combo_key(uses, versions);
++        key = combo_key(uses, versions, /*tag_base=*/has_fp8_merge);
+         return RAD_OK;
+     };
+     RAD_TRY(resolve_sources());
+@@ -974,11 +961,11 @@ int Engine::gen_lora_request(const std::vector<LoraUse>& uses_in, int32_t* slot,
+     const int rank = cfg_.lora.rank(true);
+     const auto give_up = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+ 
+-    /* ---- Split FP8-base + runtime overlay path (--lora-fp8-base) ---- */
+-    if (!validate_only && fp8_split) {
++    /* ---- Split FP8-base + runtime overlay path (--lora-fast fp8) ---- */
++    if (!validate_only && has_fp8_merge) {
+         std::vector<size_t> fp8_idx, overlay_idx;
+         for (size_t i = 0; i < uses.size(); ++i) {
+-            if (cfg_.lora.is_fp8_base(uses[i].name)) fp8_idx.push_back(i);
++            if (uses[i].base) fp8_idx.push_back(i);
+             else overlay_idx.push_back(i);
+         }
+         auto t_open0 = std::chrono::steady_clock::now();
+@@ -1524,7 +1511,7 @@ int Engine::gen_lora_request(const std::vector<LoraUse>& uses_in, int32_t* slot,
+     mods.clear();
+     LoraReplacements replacements;
+     RAD_TRY(gen_lora_prepare_replacements(comp, biases, &replacements, err));
+-    if (!has_fp8_merge) comp.clear();
++    comp.clear();
+     if (validate_only) {
+         std::vector<std::map<std::string, std::string>> issues;
+         std::vector<std::set<std::string>> required_slices(ranks_.size());
+@@ -1607,15 +1594,6 @@ int Engine::gen_lora_request(const std::vector<LoraUse>& uses_in, int32_t* slot,
+         }
+         if (rc < 0) { unload_slot(); return rc; }
+     }
+-    const auto t_fp80 = std::chrono::steady_clock::now();
+-    if (has_fp8_merge) {
+-        if (const int rc = fp8_merge_slot(sl, comp, ss, err); rc < 0) {
+-            unload_slot();
+-            return rc;
+-        }
+-    }
+-    const double ms_fp8 =
+-        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_fp80).count();
+     /* Retain ONLY the tiny rank->adapter map (~120 KiB total, 0 B of A/B) for future in-place
+      * r_scale updates once every rank's uploads succeeded. */
+     if (sl >= 0 && (size_t)sl < lora_slot_state_.size()) {
+@@ -1658,9 +1636,6 @@ int Engine::gen_lora_request(const std::vector<LoraUse>& uses_in, int32_t* slot,
+         RAD_INFO("lokr: slot %d: %lld full-factor modules at %lld sites, factored: %lld exact, %lld through "
+                  "krea2_lokr_mx (%.0f ms of the above)", sl, (long long)n_full_lokr, (long long)lokr_sites,
+                  (long long)(lokr_sites - lokr_mx), (long long)lokr_mx, ms_lokr);
+-    if (has_fp8_merge)
+-        RAD_INFO("lora-fast fp8: slot %d <- %s: fused %zu MXFP4 weights in %.0f ms",
+-                 sl, key.c_str(), ranks_[0]->program.fp8_merge_pools.size(), ms_fp8);
+     if (note) *note = n;
+     if (lora_table_.acquire(key, slot, &uid, hold) != RAD_OK) {
+         *err = "the combination's slot was taken back before the request could hold it; retry";
+diff --git a/core/engine_server.cpp b/core/engine_server.cpp
+index f611147dc..67144aadb 100644
+--- a/core/engine_server.cpp
++++ b/core/engine_server.cpp
+@@ -591,17 +591,19 @@ int Engine::run_server() {
+     o.diagnostics_json = [this] { return diagnostics_json(); };
+     if (cfg_.lora.enabled() && ranks_[0]->program.is_pass_driven()) {
+         /* A generator's request names its adapters in `loras`; `model` stays the model. */
+-        o.gen_lora_acquire = [this](const std::vector<std::pair<std::string, double>>& u,
++        o.gen_lora_acquire = [this](const std::vector<server::LoraChoice>& u,
+                                     int32_t* slot, std::shared_ptr<void>* hold, std::string* note,
+                                     std::string* e) {
+             std::vector<LoraUse> uses;
+-            for (const auto& [n, w] : u) uses.push_back({ n, w });
++            uses.reserve(u.size());
++            for (const auto& c : u) uses.push_back({ c.name, c.weight, c.base });
+             return gen_lora_acquire(uses, slot, hold, note, e);
+         };
+-        o.gen_lora_validate = [this](const std::vector<std::pair<std::string, double>>& choices,
++        o.gen_lora_validate = [this](const std::vector<server::LoraChoice>& choices,
+                                      std::string* err) {
+             std::vector<LoraUse> uses;
+-            for (const auto& [name, weight] : choices) uses.push_back({name, weight});
++            uses.reserve(choices.size());
++            for (const auto& c : choices) uses.push_back({ c.name, c.weight, c.base });
+             return gen_lora_validate(uses, err);
+         };
+         o.gen_loras = [this] { return gen_loras(); };
+diff --git a/core/lora/config.h b/core/lora/config.h
+index 560dbdddb..832719b0c 100644
+--- a/core/lora/config.h
++++ b/core/lora/config.h
+@@ -31,21 +31,13 @@ struct LoraConfig {
+     /* --lora-fast (off by default):
+      *   off  exact LoKr and exact separate-LoRA shrink/expand
+      *   on   krea2_lokr_mx / krea2_lokr_i8 (W2 encoded to MXFP4/INT8 through site GEMM)
+-     *   fp8  fuse MXFP4 base + FP32 LoKr + FP32 LoRA into block-scaled E4M3FN once per slot load,
+-     *        replacing the base MXFP4 VRAM copy and running denoise on gemm_nt_q fp8a8 */
++     *   fp8  fuse MXFP4 base + FP32 base/LoKr adapters into a single shared block-scaled
++     *        E4M3FN weight table (fp.S = 1) while running remaining request adapters as runtime
++     *        overlays (LoraPool) without re-merging MXFP4 base weights */
+     enum class LoraFast : int { Off = 0, On = 1, Fp8 = 2 };
+     LoraFast fast = LoraFast::Off;
+-    /* --lora-fp8-base: adapter names fused into the single shared FP8 weight table; all other
+-     * adapters run as runtime overlays (LoraPool) without re-merging MXFP4 base weights. */
+-    std::vector<std::string> fp8_base;
+     bool fast_lokr() const { return fast != LoraFast::Off; }
+     bool fp8_merge() const { return fast == LoraFast::Fp8; }
+-    bool fp8_split() const { return fp8_merge() && !fp8_base.empty(); }
+-    bool is_fp8_base(const std::string& name) const {
+-        for (const std::string& b : fp8_base)
+-            if (b == name) return true;
+-        return false;
+-    }
+     static constexpr int kDefaultRank = 16, kDefaultGenRank = 64;
+     int rank(bool generator) const {
+         return max_rank > 0 ? max_rank : generator ? kDefaultGenRank : kDefaultRank;
+diff --git a/core/lora/declare.cpp b/core/lora/declare.cpp
+index 17a79f607..0af0eb540 100644
+--- a/core/lora/declare.cpp
++++ b/core/lora/declare.cpp
+@@ -195,7 +195,6 @@ int lora_declare(Builder& b, const LoraDeclare& d) {
+     P.fp8_merge_stage_bytes = 0;
+     P.fp8_merge_pools.clear();
+     P.fp8_merge_sites.clear();
+-    const bool fp8_split = d.cfg->fp8_split();
+     if (gen && d.cfg->fp8_merge() && b.op_declared("mxfp4_merge_fp8")) {
+         const RadParam mp[] = { RAD_INT("N", 128), RAD_INT("K", 128) };
+         const rad_op merge_op = b.decl_op_detached("mxfp4_merge_fp8", mp, 2);
+@@ -335,7 +334,7 @@ int lora_declare(Builder& b, const LoraDeclare& d) {
+                 fp.w_ref = w_ref;
+                 fp.N = pool_N;
+                 fp.K = pool_K;
+-                fp.S = fp8_split ? 1 : S;
++                fp.S = 1;
+                 fp.slices = std::move(pool_slices);
+                 P.fp8_merge_pools.push_back(std::move(fp));
+ 
+@@ -359,20 +358,8 @@ int lora_declare(Builder& b, const LoraDeclare& d) {
+                     P.fp8_merge_sites.push_back(fs);
+                     x.fp8_merged = true;
+                     x.fp8_pool = fp_idx;
+-                    if (!fp8_split) x.pool = -1;
+                 }
+             }
+-            if (!fp8_split) {
+-                std::map<int32_t, int32_t> remap;
+-                std::vector<std::string> new_weights;
+-                for (lora::Site& x : sites) {
+-                    if (x.fp8_merged || x.pool < 0) continue;
+-                    auto [it, ins] = remap.emplace(x.pool, (int32_t)new_weights.size());
+-                    if (ins) new_weights.push_back(pool_weights[(size_t)x.pool]);
+-                    x.pool = it->second;
+-                }
+-                pool_weights = std::move(new_weights);
+-            }
+         }
+     }
+ 
+diff --git a/core/server/images.cpp b/core/server/images.cpp
+index c340603f4..dfa9a7428 100644
+--- a/core/server/images.cpp
++++ b/core/server/images.cpp
+@@ -252,7 +252,7 @@ struct PreparedImageWork {
+ 
+     ImgReq      r;
+     std::string requested_model;
+-    std::vector<std::pair<std::string, double>> loras;
++    std::vector<LoraChoice> loras;
+     edit_frame::Frame frame{};
+     int         delivered_w = 0, delivered_h = 0;
+     mm::Frame   outfill_source;
+@@ -1331,7 +1331,7 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
+             s->image_adapter_turn_.notify_all();
+         }
+         /* The slot, tried by the head of the line only; RAD_E_FULL after a short wait otherwise. */
+-        int take(const std::vector<std::pair<std::string, double>>& loras, gen::Request* g,
++        int take(const std::vector<LoraChoice>& loras, gen::Request* g,
+                  std::string* why) {
+             std::unique_lock lock(s->image_adapter_mutex_);
+             if (at == s->image_adapter_waiters_.begin()) {
+@@ -1377,7 +1377,8 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
+     }
+     admission.release(); // The response now owns the admission count.
+     std::string lora_s;
+-    for (const auto& [n, w] : loras) lora_s += (lora_s.empty() ? " loras=" : ",") + n + fmt(":%g", w);
++    for (const auto& c : loras)
++        lora_s += (lora_s.empty() ? " loras=" : ",") + c.name + fmt(":%g%s", c.weight, c.base ? "[base]" : "");
+     RAD_INFO("images: %s %dx%d n=%d steps=%d seed=%llu%s%s%s%s", edit ? "edit" : "generation", r.w,
+              r.h, r.n, r.steps > 0 ? r.steps : (int)info.default_steps,
+              (unsigned long long)r.seed, r.has_neg ? " guided" : "",
+diff --git a/core/server/loras.cpp b/core/server/loras.cpp
+index 1836014d6..6cab93d93 100644
+--- a/core/server/loras.cpp
++++ b/core/server/loras.cpp
+@@ -5,6 +5,7 @@
+ #include <algorithm>
+ #include <cmath>
+ #include <cstdlib>
++#include <tuple>
+ 
+ namespace rad {
+ namespace server {
+@@ -31,7 +32,7 @@ bool split_entry(const std::string& s, std::string* name, double* w) {
+ }  /* namespace */
+ 
+ int parse_loras(const Json& body, std::string* prompt,
+-                std::vector<std::pair<std::string, double>>* out, std::string* field,
++                std::vector<LoraChoice>* out, std::string* field,
+                 std::string* why) {
+     out->clear();
+     const char* key = body.contains("loras") ? "loras" : "lora";
+@@ -41,6 +42,7 @@ int parse_loras(const Json& body, std::string* prompt,
+         auto entry = [&](const Json& e) -> bool {
+             std::string name;
+             double w = 1.0;
++            bool is_base = false;
+             if (e.is_string()) {
+                 if (!split_entry(e.get<std::string>(), &name, &w)) return false;
+             } else if (e.is_object()) {
+@@ -51,17 +53,21 @@ int parse_loras(const Json& body, std::string* prompt,
+                         if (!e[k].is_number()) return false;
+                         w = e[k].get<double>();
+                     }
++                if (e.contains("base") && !e["base"].is_null()) {
++                    if (!e["base"].is_boolean()) return false;
++                    is_base = e["base"].get<bool>();
++                }
+             } else {
+                 return false;
+             }
+             if (name.empty() || !std::isfinite(w)) return false;
+-            out->push_back({ name, w });
++            out->push_back({ name, w, is_base });
+             return true;
+         };
+         if (v.is_array()) {
+             for (const Json& e : v)
+                 if (!entry(e)) {
+-                    *why = "each entry is a name, \"name:strength\" or {\"name\", \"weight\"}";
++                    *why = "each entry is a name, \"name:strength\" or {\"name\", \"weight\", optional \"base\"}";
+                     return RAD_E_INVAL;
+                 }
+         } else if (v.is_object() && !v.contains("name")) {
+@@ -70,13 +76,15 @@ int parse_loras(const Json& body, std::string* prompt,
+                     *why = "a {name: strength} object's strengths are numbers";
+                     return RAD_E_INVAL;
+                 }
+-                out->push_back({ it.key(), it.value().get<double>() });
++                out->push_back({ it.key(), it.value().get<double>(), false });
+             }
+             /* By name, not as written: the adapters apply in the order they are listed, and a
+              * {name: strength} object has none of its own. */
+-            std::sort(out->begin(), out->end());
++            std::sort(out->begin(), out->end(), [](const LoraChoice& a, const LoraChoice& b) {
++                return std::tie(a.name, a.weight, a.base) < std::tie(b.name, b.weight, b.base);
++            });
+         } else if (!entry(v)) {
+-            *why = "expected a list of adapters (names, \"name:strength\" or {\"name\", \"weight\"})";
++            *why = "expected a list of adapters (names, \"name:strength\" or {\"name\", \"weight\", optional \"base\"})";
+             return RAD_E_INVAL;
+         }
+     }
+@@ -96,7 +104,7 @@ int parse_loras(const Json& body, std::string* prompt,
+                 *why = "a <lora:...> tag names no adapter";
+                 return RAD_E_INVAL;
+             }
+-            out->push_back({ name, w });
++            out->push_back({ name, w, false });
+             p += prompt->substr(at, open - at);
+             at = close + 1;
+         }
+diff --git a/core/server/loras.h b/core/server/loras.h
+index e7f9fe6ce..125e52e76 100644
+--- a/core/server/loras.h
++++ b/core/server/loras.h
+@@ -3,8 +3,8 @@
+  * Two spellings, merged:
+  *
+  *   `loras` in the body: a list whose entries are a name, "name:strength", or an object
+- *   {"name": ..., "weight" | "strength" | "scale": ...}; or an object {name: strength}.
+- *   `lora` is the same field.
++ *   {"name": ..., "weight" | "strength" | "scale": ..., "base": bool}; or an object
++ *   {name: strength}. `lora` is the same field.
+  *
+  *   <lora:name> or <lora:name:strength> in the prompt, as Stable Diffusion web UIs write it: the
+  *   tag is taken out of the prompt, the text around it kept.
+@@ -14,16 +14,21 @@
+ #include "util/json.h"
+ 
+ #include <string>
+-#include <utility>
+ #include <vector>
+ 
+ namespace rad {
+ namespace server {
+ 
++struct LoraChoice {
++    std::string name;
++    double      weight = 1.0;
++    bool        base = false;
++};
++
+ /* RAD_OK with the adapters in `out` (possibly none) and their tags removed from *prompt;
+  * RAD_E_INVAL with `why` for a malformed entry. `field` receives the field the error is about. */
+ int parse_loras(const Json& body, std::string* prompt,
+-                std::vector<std::pair<std::string, double>>* out, std::string* field,
++                std::vector<LoraChoice>* out, std::string* field,
+                 std::string* why);
+ 
+ }  /* namespace server */
+diff --git a/core/server/server.cpp b/core/server/server.cpp
+index 04d0d143e..69bb1ec54 100644
+--- a/core/server/server.cpp
++++ b/core/server/server.cpp
+@@ -2890,7 +2890,7 @@ HttpResponse Server::handle_validate_loras(const HttpRequest& req) {
+         return error_response(err_bad("model", "query and body name different models"), req.peer);
+     if (!deps_.front && model != opt_.model_id)
+         return fail("model", "unknown model", 404, "not_found_error");
+-    std::vector<std::pair<std::string, double>> choices;
++    std::vector<LoraChoice> choices;
+     std::string field, why;
+     if (parse_loras(body, nullptr, &choices, &field, &why) < 0)
+         return error_response(err_bad(field.c_str(), why), req.peer);
+diff --git a/core/server/server.h b/core/server/server.h
+index 1c97e47c2..ea0591781 100644
+--- a/core/server/server.h
++++ b/core/server/server.h
+@@ -23,6 +23,7 @@
+ #include "adapters/readout.h"
+ #include "adapters/mica.h"
+ #include "liveview.h"
++#include "loras.h"
+ #include "metrics.h"
+ #include "oai.h"
+ #include "documents.h"
+@@ -295,10 +296,10 @@ struct ServerOptions {
+     /* A generator's adapters (Engine::gen_lora_acquire): the images and videos endpoints' `loras`
+      * and <lora:...> tags get a slot holding that combination, a hold on it and a note on what was
+      * left out; `gen_loras` (name to file) is GET /v1/loras. Unset without adapters. */
+-    std::function<int(const std::vector<std::pair<std::string, double>>&, int32_t*,
++    std::function<int(const std::vector<LoraChoice>&, int32_t*,
+                       std::shared_ptr<void>*, std::string*, std::string*)> gen_lora_acquire;
+     std::function<std::map<std::string, std::string>()> gen_loras;
+-    std::function<int(const std::vector<std::pair<std::string, double>>&, std::string*)> gen_lora_validate;
++    std::function<int(const std::vector<LoraChoice>&, std::string*)> gen_lora_validate;
+ 
+     std::string api_key;
+     /* Extra Host authorities the keyless "loopback only" guards accept (--allow-host): names an
+diff --git a/core/server/videos.cpp b/core/server/videos.cpp
+index 6eae03873..907e0aa6a 100644
+--- a/core/server/videos.cpp
++++ b/core/server/videos.cpp
+@@ -378,7 +378,7 @@ HttpResponse Server::handle_video_create(const HttpRequest& req) {
+         return bad("prompt", "the prompt is required, as a non-empty string");
+     std::string prompt = body["prompt"].get<std::string>();
+     /* Runtime LoRA adapters: `loras` and <lora:...> tags, which leave the prompt. */
+-    std::vector<std::pair<std::string, double>> loras;
++    std::vector<LoraChoice> loras;
+     {
+         std::string field, why;
+         if (parse_loras(body, &prompt, &loras, &field, &why) < 0) return bad(field.c_str(), why);
+diff --git a/tests/config_test.cpp b/tests/config_test.cpp
+index 836933fb2..a08807722 100644
+--- a/tests/config_test.cpp
++++ b/tests/config_test.cpp
+@@ -842,7 +842,6 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
+         { "--lora-fast", { "on" } },
+         { "--lora-fast", { "off" } },
+         { "--lora-fast", { "fp8" } },
+-        { "--lora-fp8-base", { "style_a,style_b", "--lora-fast", "fp8", "--max-loras", "2" } },
+         { "--lora", { "a=/adapters/a" } },
+         { "--lora-dir", { "/" } },
+         { "--lora-alias", { "self_attn.q_proj.linear=attn.wq_du" } },
+@@ -2326,29 +2325,4 @@ TEST(autodiagnose_flag_and_mutual_exclusion) {
+     CHECK_EQ(parse_fresh({ "--autodiagnose", "--kld-record", "/tmp/r" }), RAD_E_INVAL);
+ }
+ 
+-TEST(lora_fp8_base_flag_validation_and_dedup) {
+-    Config c;
+-    CHECK_EQ(parse({ "--lora-fast", "fp8", "--max-loras", "2",
+-                     "--lora-fp8-base", " example_style_v1 , example_style_v2 , example_style_v1 " },
+-                   &c),
+-             RAD_OK);
+-    CHECK(c.lora.fp8_split());
+-    REQUIRE_EQ(c.lora.fp8_base.size(), (size_t)2);
+-    CHECK_EQ(c.lora.fp8_base[0], "example_style_v1");
+-    CHECK_EQ(c.lora.fp8_base[1], "example_style_v2");
+-    CHECK(c.lora.is_fp8_base("example_style_v1"));
+-    CHECK(c.lora.is_fp8_base("example_style_v2"));
+-    CHECK(!c.lora.is_fp8_base("aster"));
+-
+-    CHECK_EQ(parse_fresh({ "--max-loras", "2", "--lora-fp8-base", "realism" }), RAD_E_INVAL);
+-    CHECK_EQ(parse_fresh({ "--lora-fast", "on", "--max-loras", "2", "--lora-fp8-base", "realism" }),
+-             RAD_E_INVAL);
+-    CHECK_EQ(parse_fresh({ "--lora-fast", "fp8", "--lora-fp8-base", "realism" }), RAD_E_INVAL);
+-    CHECK_EQ(parse_fresh({ "--lora-fast", "fp8", "--max-loras", "2", "--lora-fp8-base", "" }), RAD_E_INVAL);
+-    CHECK_EQ(parse_fresh({ "--lora-fast", "fp8", "--max-loras", "2", "--lora-fp8-base", "bad/name" }),
+-             RAD_E_INVAL);
+-    CHECK_EQ(parse_fresh({ "--lora-fast", "fp8", "--max-loras", "2", "--lora-fp8-base", "bad|name" }),
+-             RAD_E_INVAL);
+-}
+-
+ RAD_TEST_MAIN()
+diff --git a/tests/gen_lora_test.cpp b/tests/gen_lora_test.cpp
+index 8627c44b3..38bf02dc6 100644
+--- a/tests/gen_lora_test.cpp
++++ b/tests/gen_lora_test.cpp
+@@ -546,21 +546,38 @@ TEST(stacked_adapters_of_every_kind_pack_to_their_dense_delta_on_every_rank) {
+ 
+ /* ================================================================== the request fields */
+ TEST(requests_name_adapters_in_a_field_or_in_prompt_tags) {
+-    std::vector<std::pair<std::string, double>> out;
++    std::vector<server::LoraChoice> out;
+     std::string field, why;
+     std::string prompt = "a cat, <lora:pixel art:0.7>, sitting <lora:detail>";
+-    Json body = { { "loras", { "style", "ink:0.5", { { "name", "x:y" }, { "weight", 2 } } } } };
++    Json body = { { "loras", { "style", "ink:0.5", { { "name", "x:y" }, { "weight", 2 } },
++                               { { "name", "b" }, { "weight", 0.8 }, { "base", true } },
++                               { { "name", "o" }, { "weight", 0.5 }, { "base", false } },
++                               { { "name", "n" }, { "weight", 0.5 }, { "base", nullptr } } } } };
+     REQUIRE_EQ(server::parse_loras(body, &prompt, &out, &field, &why), RAD_OK);
+-    REQUIRE_EQ(out.size(), (size_t)5);
+-    CHECK_EQ(out[0].first, std::string("style"));
+-    CHECK_EQ(out[0].second, 1.0);
+-    CHECK_EQ(out[1].first, std::string("ink"));
+-    CHECK_EQ(out[1].second, 0.5);
+-    CHECK_EQ(out[2].first, std::string("x:y"));
+-    CHECK_EQ(out[2].second, 2.0);
+-    CHECK_EQ(out[3].first, std::string("pixel art"));
+-    CHECK_NEAR(out[3].second, 0.7, 1e-12);
+-    CHECK_EQ(out[4].first, std::string("detail"));
++    REQUIRE_EQ(out.size(), (size_t)8);
++    CHECK_EQ(out[0].name, std::string("style"));
++    CHECK_EQ(out[0].weight, 1.0);
++    CHECK(!out[0].base);
++    CHECK_EQ(out[1].name, std::string("ink"));
++    CHECK_EQ(out[1].weight, 0.5);
++    CHECK(!out[1].base);
++    CHECK_EQ(out[2].name, std::string("x:y"));
++    CHECK_EQ(out[2].weight, 2.0);
++    CHECK(!out[2].base);
++    CHECK_EQ(out[3].name, std::string("b"));
++    CHECK_NEAR(out[3].weight, 0.8, 1e-12);
++    CHECK(out[3].base);
++    CHECK_EQ(out[4].name, std::string("o"));
++    CHECK_NEAR(out[4].weight, 0.5, 1e-12);
++    CHECK(!out[4].base);
++    CHECK_EQ(out[5].name, std::string("n"));
++    CHECK_NEAR(out[5].weight, 0.5, 1e-12);
++    CHECK(!out[5].base);
++    CHECK_EQ(out[6].name, std::string("pixel art"));
++    CHECK_NEAR(out[6].weight, 0.7, 1e-12);
++    CHECK(!out[6].base);
++    CHECK_EQ(out[7].name, std::string("detail"));
++    CHECK(!out[7].base);
+     CHECK_EQ(prompt, std::string("a cat, sitting"));
+     body = { { "lora", { { "a", 0.25 }, { "b", 1 } } } };
+     prompt = "p";
+@@ -569,6 +586,9 @@ TEST(requests_name_adapters_in_a_field_or_in_prompt_tags) {
+     body = { { "loras", { 3 } } };
+     CHECK_EQ(server::parse_loras(body, &prompt, &out, &field, &why), (int)RAD_E_INVAL);
+     CHECK_EQ(field, std::string("loras"));
++    body = { { "loras", { { { "name", "x" }, { "base", "yes" } } } } };
++    CHECK_EQ(server::parse_loras(body, &prompt, &out, &field, &why), (int)RAD_E_INVAL);
++    CHECK_EQ(field, std::string("loras"));
+ 
+     /* Regression: O(N) tag-gap tidying on huge runs of commas/spaces (no O(N^2) erase DoS). */
+     body = Json::object();
+@@ -1391,7 +1411,8 @@ TEST(lora_fast_fp8_promotes_affine_mxfp4_site) {
+     run_declare(LoraConfig::LoraFast::Fp8, &fp8_prog, &fp8_sites, &wc, &ws, &wr);
+     REQUIRE_EQ(fp8_prog.fp8_merge_pools.size(), (size_t)2);
+     REQUIRE_EQ(fp8_prog.fp8_merge_sites.size(), (size_t)2);
+-    CHECK(fp8_prog.lora_pools.empty());
++    for (const Fp8MergePool& fp : fp8_prog.fp8_merge_pools) CHECK_EQ(fp.S, 1);
++    CHECK_EQ(fp8_prog.lora_pools.size(), (size_t)2);
+     CHECK(fp8_prog.weights[wc].replaced_fp8);
+     CHECK(fp8_prog.weights[ws].replaced_fp8);
+     CHECK(fp8_prog.weights[wr].replaced_fp8);
+@@ -1470,8 +1491,7 @@ TEST(lora_fast_fp8_split_declares_single_fp8_slot_and_overlay_pools) {
+     cfg.max_loras = 2;
+     cfg.max_rank = 64;
+     cfg.fast = LoraConfig::LoraFast::Fp8;
+-    cfg.fp8_base = { "realism", "openkrea2" };
+-    REQUIRE(cfg.fp8_split());
++    REQUIRE(cfg.fp8_merge());
+     LoraDeclare ld;
+     ld.cfg = &cfg;
+     ld.targets = { "*" };
+@@ -1509,7 +1529,7 @@ TEST(pack_modules_fp8_site_mods_separates_overlay_from_non_fp8) {
+         s.fp8_merged = fp8_merged;
+         s.parts_resolved = true;
+         s.parts = { { m, 0, 16, 0, 0, 0 } };
+-        s.sources = { { m, 0, true, 0, 1 } };
++        s.sources = { { m, true, 0, 0, 1 } };
+         s.part_total = { 16 };
+         s.part_lo = { 0 };
+         s.part_hi = { 16 };
+diff --git a/tests/generator_lora_engine_test.cpp b/tests/generator_lora_engine_test.cpp
+index db62c4eed..8e06077d8 100644
+--- a/tests/generator_lora_engine_test.cpp
++++ b/tests/generator_lora_engine_test.cpp
+@@ -335,12 +335,6 @@ TEST(lora_fast_enum_and_config_helpers) {
+     cfg.fast = rad::LoraConfig::LoraFast::Fp8;
+     CHECK(cfg.fast_lokr());
+     CHECK(cfg.fp8_merge());
+-    CHECK(!cfg.fp8_split());
+-    cfg.fp8_base = { "realism", "openkrea2" };
+-    CHECK(cfg.fp8_split());
+-    CHECK(cfg.is_fp8_base("realism"));
+-    CHECK(cfg.is_fp8_base("openkrea2"));
+-    CHECK(!cfg.is_fp8_base("aster"));
+ }
+ 
+ TEST(slot_table_evict_all_idle_respects_in_flight_holds) {
+diff --git a/tests/images_test.cpp b/tests/images_test.cpp
+index a1b16143a..f8a4b25c9 100644
+--- a/tests/images_test.cpp
++++ b/tests/images_test.cpp
+@@ -864,6 +864,33 @@ TEST(an_admitted_image_waits_for_the_previous_adapter_slot) {
+     CHECK_EQ(f.srv->in_flight(), 0);
+ }
+ 
++TEST(image_generation_forwards_lora_base_flag) {
++    if (!mm::decoder_available()) SKIP("image codec unavailable");
++    FakeImageGen image;
++    std::vector<server::LoraChoice> seen;
++    Fixture f(Fixture::Tweak{[&](ServerOptions& o, Deps& d) {
++        d.images = &image;
++        o.image_model = true;
++        o.gen_lora_acquire = [&](const std::vector<server::LoraChoice>& choices, int32_t* slot,
++                                 std::shared_ptr<void>* hold, std::string*, std::string*) {
++            seen = choices;
++            *slot = 0;
++            *hold = std::make_shared<int>(0);
++            return RAD_OK;
++        };
++    }});
++    const auto result = f.post("/v1/images/generations",
++        R"({"prompt":"a cup","size":"64x64","loras":[{"name":"base_ad","weight":1.0,"base":true},{"name":"overlay_ad","weight":0.8}]})");
++    REQUIRE_EQ(result.status, 200);
++    REQUIRE_EQ(seen.size(), (size_t)2);
++    CHECK_EQ(seen[0].name, std::string("base_ad"));
++    CHECK_NEAR(seen[0].weight, 1.0, 1e-12);
++    CHECK(seen[0].base);
++    CHECK_EQ(seen[1].name, std::string("overlay_ad"));
++    CHECK_NEAR(seen[1].weight, 0.8, 1e-12);
++    CHECK(!seen[1].base);
++}
++
+ /* A streamed request in line for an adapter slot waits inside its event stream, which carries the
+  * Front's keepalive comment until the slot frees and the picture follows. */
+ TEST(a_streamed_image_waits_for_its_adapter_slot_with_keepalives) {
+@@ -914,7 +941,7 @@ TEST(disconnecting_the_head_image_waiter_releases_its_turn_and_admission) {
+         o.image_model = true;
+         o.gen_lora_acquire = [&](const auto& choices, int32_t* slot, std::shared_ptr<void>* hold,
+                                  std::string*, std::string*) {
+-            if (choices.front().first == "busy") {
++            if (choices.front().name == "busy") {
+                 if (!tried.exchange(true)) attempted.set_value();
+                 return RAD_E_FULL;
+             }
+@@ -971,7 +998,7 @@ TEST(image_adapter_waiters_acquire_in_fifo_order_even_for_a_cached_choice) {
+         o.image_model = true;
+         o.gen_lora_acquire = [&](const auto& choices, int32_t* slot, std::shared_ptr<void>* hold,
+                                  std::string*, std::string*) {
+-            const auto& name = choices.front().first;
++            const auto& name = choices.front().name;
+             if (name == "busy" && !release_head.load()) {
+                 if (!attempted.exchange(true)) head_seen.set_value();
+                 return RAD_E_FULL;
+@@ -1059,11 +1086,12 @@ TEST(adapter_validation_uses_the_selected_model_without_generating_or_holding_a_
+         o.api_key = "fixture";
+         o.gen_lora_validate = [&](const auto& choices, std::string* why) {
+             ++validations;
+-            if (choices.front().first != "turbo") {
++            if (choices.front().name != "turbo") {
+                 *why = "unmatched adapter";
+                 return RAD_E_NOTFOUND;
+             }
+-            CHECK_EQ(choices.front().second, 0.6);
++            CHECK_EQ(choices.front().weight, 0.6);
++            CHECK(choices.front().base);
+             return RAD_OK;
+         };
+     }});
+@@ -1073,7 +1101,7 @@ TEST(adapter_validation_uses_the_selected_model_without_generating_or_holding_a_
+     CHECK_EQ(validate("missing", {"turbo"}).status, 404);
+     CHECK_EQ(validate("test-model", json::array()).status, 400);
+     CHECK_EQ(validations, 0);
+-    const auto answer = validate("test-model", {{"turbo", 0.6}});
++    const auto answer = validate("test-model", { json{{"name", "turbo"}, {"weight", 0.6}, {"base", true}} });
+     REQUIRE_EQ(answer.status, 200);
+     CHECK_EQ(json::parse(answer.body)["compatibility"].get<std::string>(), std::string("compatible"));
+     CHECK_EQ(validate("test-model", {"unknown"}).status, 404);
+-- 
+2.53.0
+

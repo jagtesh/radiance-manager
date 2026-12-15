@@ -6,11 +6,14 @@
 //! ```yaml
 //! krea2:
 //!   loras:                 # the model's LoRAs, NAME: FILE. A file name alone is in lora-dir; a path
+//!     realism: realism.safetensors
 //!     aster: example-style-a.safetensors   # with a '/' is relative to this file, and must still be under lora-dir
+//!   base:                  # optional stack merged into every profile and marked `"base": true`
+//!     realism: 1.0
 //!   profiles:              # named stacks, LORA: STRENGTH, each LORA one of `loras`, strengths
-//!     aster:                # nonzero within [-16, 16], at most 16 a stack (the engine's limits)
+//!     aster:                # nonzero within [-16, 16], at most 16 total (`base` + profile)
 //!       aster: 0.8
-//!     base: {}             # no LoRA
+//!     default: {}          # keeps `base` alone (or no LoRA when the model has no `base`)
 //! ```
 //!
 //! The engine opens an adapter by name: NAME.safetensors under its lora-dir (Engine::
@@ -30,6 +33,8 @@ struct EntrySpec {
     #[serde(default)]
     loras: yaml::Map<Str>,
     #[serde(default)]
+    base: yaml::Map<f64>,
+    #[serde(default)]
     profiles: yaml::Map<yaml::Map<f64>>,
 }
 
@@ -42,18 +47,27 @@ pub struct Lora {
     pub engine_name: String,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct StackEntry {
+    pub key: String,
+    pub weight: f64,
+    pub base: bool,
+}
+
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Section {
     pub loras: Vec<Lora>,
-    /// In file order: each profile's LoRAs (their NAMEs) and strengths.
-    pub profiles: Vec<(String, Vec<(String, f64)>)>,
+    /// In file order: LoRAs merged into every profile (their NAMEs and strengths).
+    pub base: Vec<(String, f64)>,
+    /// In file order: each profile's resolved LoRAs (`base` + profile).
+    pub profiles: Vec<(String, Vec<StackEntry>)>,
 }
 
 impl Section {
     pub fn lora(&self, key: &str) -> Option<&Lora> {
         self.loras.iter().find(|l| l.key == key)
     }
-    pub fn profile(&self, name: &str) -> Option<&[(String, f64)]> {
+    pub fn profile(&self, name: &str) -> Option<&[StackEntry]> {
         self.profiles.iter().find(|(n, _)| n == name).map(|(_, s)| s.as_slice())
     }
 }
@@ -130,19 +144,52 @@ pub fn load_text(path: &Path, text: &str, lora_dir: Option<&Path>) -> Result<Cat
             }
             sec.loras.push(Lora { key, file, engine_name });
         }
+        let mut base_by_engine: BTreeMap<String, f64> = BTreeMap::new();
+        for (key, w) in entry.base.0 {
+            let at = format!("{ps}: {name}.base.{key}");
+            let Some(lora) = sec.lora(&key) else {
+                return Err(format!("{at}: not one of {name}'s LoRAs"));
+            };
+            if !w.is_finite() || w == 0.0 || w.abs() > 16.0 {
+                return Err(format!("{at}: the strength must be nonzero and within [-16, 16]"));
+            }
+            *base_by_engine.entry(lora.engine_name.clone()).or_insert(0.0) += w;
+            sec.base.push((key, w));
+        }
+        for (eng, sum) in base_by_engine {
+            if !sum.is_finite() || sum.abs() > 16.0 {
+                return Err(format!(
+                    "{ps}: {name}.base: combined strength {sum} for '{eng}' is outside [-16, 16]"
+                ));
+            }
+        }
+        if sec.base.len() > 16 {
+            return Err(format!("{ps}: {name}.base has {} LoRAs; the engine takes at most 16 in one request", sec.base.len()));
+        }
         for (profile, stack) in entry.profiles.0 {
-            let mut out = Vec::new();
-            let mut by_engine: BTreeMap<String, f64> = BTreeMap::new();
+            let mut out: Vec<StackEntry> = sec
+                .base
+                .iter()
+                .map(|(k, w)| StackEntry { key: k.clone(), weight: *w, base: true })
+                .collect();
             for (key, w) in stack.0 {
                 let at = format!("{ps}: {name}.profiles.{profile}.{key}");
-                let Some(lora) = sec.lora(&key) else {
+                if sec.lora(&key).is_none() {
                     return Err(format!("{at}: not one of {name}'s LoRAs"));
-                };
+                }
                 if !w.is_finite() || w == 0.0 || w.abs() > 16.0 {
                     return Err(format!("{at}: the strength must be nonzero and within [-16, 16]"));
                 }
-                *by_engine.entry(lora.engine_name.clone()).or_insert(0.0) += w;
-                out.push((key, w));
+                if let Some(existing) = out.iter_mut().find(|e| e.key == key) {
+                    existing.weight = w;
+                } else {
+                    out.push(StackEntry { key, weight: w, base: false });
+                }
+            }
+            let mut by_engine: BTreeMap<String, f64> = BTreeMap::new();
+            for e in &out {
+                let lora = sec.lora(&e.key).unwrap();
+                *by_engine.entry(lora.engine_name.clone()).or_insert(0.0) += e.weight;
             }
             for (eng, sum) in by_engine {
                 if !sum.is_finite() || sum.abs() > 16.0 {
@@ -172,7 +219,17 @@ impl Catalog {
             return Err(format!("unknown LoRA profile: {profile} ({section} has {})", names.join(", ")));
         };
         Ok(Value::Array(
-            stack.iter().map(|(k, w)| json!({"name": sec.lora(k).unwrap().engine_name, "weight": w})).collect(),
+            stack
+                .iter()
+                .map(|e| {
+                    let name = &sec.lora(&e.key).unwrap().engine_name;
+                    if e.base {
+                        json!({"name": name, "weight": e.weight, "base": true})
+                    } else {
+                        json!({"name": name, "weight": e.weight})
+                    }
+                })
+                .collect(),
         ))
     }
 }
@@ -291,6 +348,34 @@ mod tests {
         assert!(expand_json(&mut o, None, "krea2", "").unwrap_err().contains("no LoRA profiles are configured"));
     }
 
+    #[test]
+    fn loras_base_merges_into_every_profile_and_allows_overrides() {
+        let yaml = "krea2:\n  loras:\n    r: realism.safetensors\n    o: openkrea2.safetensors\n    s: aster.safetensors\n    same: realism.safetensors\n\
+                    \x20 base:\n    r: 1.0\n    o: 0.8\n\
+                    \x20 profiles:\n    default: {}\n    aster:\n      s: 0.8\n    custom:\n      o: 0.5\n      s: 0.9\n";
+        let c = load_text(Path::new("/srv/conf/loras.yaml"), yaml, Some(Path::new("/srv/loras"))).unwrap();
+        assert_eq!(
+            c.loras_of("krea2", "default").unwrap(),
+            json!([{"name": "realism", "weight": 1.0, "base": true}, {"name": "openkrea2", "weight": 0.8, "base": true}])
+        );
+        assert_eq!(
+            c.loras_of("krea2", "aster").unwrap(),
+            json!([{"name": "realism", "weight": 1.0, "base": true}, {"name": "openkrea2", "weight": 0.8, "base": true}, {"name": "aster", "weight": 0.8}])
+        );
+        // Overriding a base LoRA in a profile updates its strength in-place and keeps `"base": true` without duplication.
+        assert_eq!(
+            c.loras_of("krea2", "custom").unwrap(),
+            json!([{"name": "realism", "weight": 1.0, "base": true}, {"name": "openkrea2", "weight": 0.5, "base": true}, {"name": "aster", "weight": 0.9}])
+        );
+
+        let bad = |t: &str| load_text(Path::new("/srv/conf/loras.yaml"), t, Some(Path::new("/srv/loras"))).unwrap_err();
+        assert!(bad("m:\n  loras: {a: a.safetensors}\n  base: {missing: 1}\n").contains("m.base.missing: not one of m's LoRAs"));
+        assert!(bad("m:\n  loras: {a: a.safetensors}\n  base: {a: 0}\n").contains("nonzero"));
+        assert!(bad("m:\n  loras: {a: same.safetensors, b: same.safetensors}\n  base: {a: 10, b: 10}\n").contains("m.base: combined strength"));
+        assert!(bad("m:\n  loras: {a: same.safetensors, b: same.safetensors}\n  base: {a: 10}\n  profiles: {p: {b: 8}}\n")
+            .contains("m.profiles.p: combined strength"));
+    }
+
     /// conf/loras.yaml, as checked in, loads against the machine's LoRA directory when it is there,
     /// and every file it names is in it.
     #[test]
@@ -299,6 +384,29 @@ mod tests {
         let dir = Path::new("/path/to/models/loras");
         let c = load(path, Some(dir)).unwrap();
         assert!(c.sections["krea2"].profile("aster").is_some());
+        assert_eq!(
+            c.loras_of("krea2", "default").unwrap(),
+            json!([
+                {"name": "example_style_v1", "weight": 1.0, "base": true},
+                {"name": "example_style_v2", "weight": 0.8, "base": true}
+            ])
+        );
+        assert_eq!(
+            c.loras_of("krea2", "edit").unwrap(),
+            json!([
+                {"name": "example_style_v1", "weight": 1.0, "base": true},
+                {"name": "example_style_v2", "weight": 0.8, "base": true},
+                {"name": "example_edit_v2", "weight": 1.0}
+            ])
+        );
+        assert_eq!(
+            c.loras_of("krea2", "aster").unwrap(),
+            json!([
+                {"name": "example_style_v1", "weight": 1.0, "base": true},
+                {"name": "example_style_v2", "weight": 0.8, "base": true},
+                {"name": "example-style-a", "weight": 0.8}
+            ])
+        );
         if dir.is_dir() {
             for l in &c.sections["krea2"].loras {
                 assert!(l.file.is_file(), "{} is not there", l.file.display());

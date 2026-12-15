@@ -25,7 +25,9 @@ const MAX_STEPS: u64 = 200;
 /// What gateway.yaml says of a model's image modes.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Modes {
-    /// `edit-lora`: the identity edit's LoRA (engine name, strength); None: no identity edit.
+    /// Whether the model serves mode "identity_edit" (via `edit-lora-profile` or `edit-lora`).
+    pub identity_edit: bool,
+    /// `edit-lora`: optional identity edit LoRA prepended to `loras` (engine name, strength).
     pub edit_lora: Option<(String, f64)>,
     /// `edit-ref-boost`: the identity edit's `ref_boost` unless the client sends one.
     pub edit_ref_boost: Option<f64>,
@@ -58,13 +60,14 @@ pub struct Plan {
     pub set: Vec<(&'static str, Value)>,
     /// Fields set whatever the request had (after `remove`).
     pub replace: Vec<(&'static str, Value)>,
-    /// An identity edit: the LoRA put first in `loras` (its engine name and strength).
+    /// An identity edit: the optional `edit-lora` put first in `loras` (its engine name and strength).
     pub edit_lora: Option<(String, f64)>,
+    pub identity_edit: bool,
 }
 
 impl Plan {
     pub fn identity_edit(&self) -> bool {
-        self.edit_lora.is_some()
+        self.identity_edit
     }
 }
 
@@ -120,19 +123,22 @@ pub fn plan(field: &dyn Fn(&str) -> Option<Value>, has_pictures: bool, model: &s
             }
         }
         Value::String(m) if m == "identity_edit" => {
-            let Some(lora) = modes.edit_lora.clone() else {
+            if !modes.identity_edit {
                 return Err(bad(format!(
-                    "mode \"identity_edit\": model '{model}' has no identity edit here (gateway.yaml models.{model}.edit-lora)"
-                )));
-            };
-            if field("lora").is_some() || field("prompt").and_then(|v| v.as_str().map(|s| s.contains("<lora:"))).unwrap_or(false) {
-                return Err(bad(format!(
-                    "mode \"identity_edit\": name LoRAs with `loras` or `lora_profile`, not `lora` or a <lora:...> tag (the gateway puts {} first in `loras`)",
-                    lora.0
+                    "mode \"identity_edit\": model '{model}' has no identity edit here (gateway.yaml models.{model}.edit-lora-profile)"
                 )));
             }
+            if let Some(lora) = modes.edit_lora.clone() {
+                if field("lora").is_some() || field("prompt").and_then(|v| v.as_str().map(|s| s.contains("<lora:"))).unwrap_or(false) {
+                    return Err(bad(format!(
+                        "mode \"identity_edit\": name LoRAs with `loras` or `lora_profile`, not `lora` or a <lora:...> tag (the gateway puts {} first in `loras`)",
+                        lora.0
+                    )));
+                }
+                p.edit_lora = Some(lora);
+            }
+            p.identity_edit = true;
             p.path = Some(EDITS);
-            p.edit_lora = Some(lora);
             if let Some(b) = modes.edit_ref_boost {
                 p.set.push(("ref_boost", json!(b)));
             }
@@ -207,6 +213,7 @@ mod tests {
 
     fn modes(lora: bool) -> Modes {
         Modes {
+            identity_edit: lora,
             edit_lora: lora.then(|| ("example_edit_v2".to_string(), 1.0)),
             edit_ref_boost: lora.then_some(2.0),
             enhance: !lora,
@@ -231,6 +238,12 @@ mod tests {
         let p = run(json!({"mode": "identity_edit", "loras": []}), true, true).unwrap();
         assert_eq!((p.path, p.edit_lora.clone()), (Some(EDITS), Some(("example_edit_v2".to_string(), 1.0))));
         assert_eq!(p.set, vec![("ref_boost", json!(2.0))]);
+        // identity_edit with edit-lora-profile only (no forced edit_lora).
+        let profile_only = Modes { identity_edit: true, edit_ref_boost: Some(2.0), ..Default::default() };
+        let o: Map<String, Value> = json!({"mode": "identity_edit"}).as_object().unwrap().clone();
+        let po = plan(&|k| o.get(k).cloned(), false, "krea2", &profile_only).unwrap();
+        assert_eq!((po.path, po.identity_edit(), po.edit_lora), (Some(EDITS), true, None));
+        assert_eq!(po.set, vec![("ref_boost", json!(2.0))]);
         let e = run(json!({"mode": "identity_edit"}), true, false).unwrap_err();
         assert!(e.status == 400 && e.message.contains("edit-lora"), "{e:?}");
         assert!(run(json!({"mode": "identity_edit", "lora": "x"}), true, true).unwrap_err().message.contains("`loras`"));
