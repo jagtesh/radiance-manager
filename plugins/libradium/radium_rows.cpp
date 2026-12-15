@@ -26,6 +26,7 @@ int     radium_lokr_mix(const RadArgs*, RadStream);
 int     radium_leaky_relu(const RadArgs*, RadStream);
 int     radium_scale_add(const RadArgs*, RadStream);
 int     radium_lora_expand_mm(const RadArgs*, RadStream);
+int     radium_attn_dense_h384(const RadArgs*, RadStream);
 }
 
 #define ROW(a) (a), (int)(sizeof(a) / sizeof((a)[0]))
@@ -35,6 +36,7 @@ int     radium_lora_expand_mm(const RadArgs*, RadStream);
 #define C_LE(k, v) { (k), RAD_C_LE, (long long)(v), nullptr }
 #define C_GE(k, v) { (k), RAD_C_GE, (long long)(v), nullptr }
 #define C_DIV(k, v) { (k), RAD_C_DIV, (long long)(v), nullptr }
+#define C_EQ(k, v) { (k), RAD_C_EQ, (long long)(v), nullptr }
 #define C_IN(k, s) { (k), RAD_C_IN, 0, (s) }
 #define NOTUNE nullptr, 0, nullptr
 
@@ -91,6 +93,9 @@ const RadConstraint cBf16Row[] = { C_IN("dtype", "bf16") };
 const RadConstraint cLoraExpandMm[] = {
     C_GE("R", 1), C_LE("R", 65536), C_GE("S", 1), C_LE("S", 1048576), C_IN("dtype", "bf16"),
 };
+const RadConstraint cAttnDenseH384[] = {
+    C_EQ("head_dim", 384), C_EQ("gqa", 1), C_EQ("causal", 0), C_IN("dtype", "bf16"),
+};
 
 const RadKernelInfo kRows[] = {
     { "lora_shrink_offset_scalar", "lora_shrink_offset", "gemm",
@@ -131,6 +136,14 @@ const RadKernelInfo kRows[] = {
       "f32 t and scale; bf16 lora_b; i32 slot; bf16 y",
       RAD_DOMAIN_DEVICE, kPrioTiled, ROW(cLoraExpandMm), NOTUNE,
       nullptr, nullptr, radium_lora_expand_mm, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, 0 },
+    /* attn_dense is upstream libr4d's op (its schema); this row overrides libr4d's
+     * attn_dense_h384_bf16 (prio 50) with a 64x32 FlashAttention tile and parallel online softmax. */
+    { "attn_dense_h384_bf16_fast", "attn_dense", "attn",
+      "one 384-wide head over every row of a segment: 64-query x 32-key FlashAttention tile",
+      "head_dim 384, gqa 1, causal 0, bf16",
+      "bf16 operands, f32 accumulate, one bf16 rounding",
+      RAD_DOMAIN_DEVICE, kPrioTiled, ROW(cAttnDenseH384), NOTUNE,
+      nullptr, nullptr, radium_attn_dense_h384, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, 0 },
 };
 
 }  // namespace
