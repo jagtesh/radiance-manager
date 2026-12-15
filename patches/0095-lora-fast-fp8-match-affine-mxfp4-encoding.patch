@@ -1,0 +1,153 @@
+From 08fc85c3d5578c4501e229a596ad99984c4207dc Mon Sep 17 00:00:00 2001
+From: Jagtesh Chadha <27375+jagtesh@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 09:09:08 +0000
+Subject: [PATCH] lora: match affine OCP-MXFP4 container encodings in lora-fast
+ fp8
+
+Radman: candidate
+
+Real OCP-MXFP4 .rad containers store weights with scheme="affine", two
+planes ("codes" RAD_FP4E2M1 and "scale" RAD_E8M0 [1 x 32]) rather than
+scheme="mxfp4", causing lora_declare to reject all Krea2 sites under
+--lora-fast fp8. Match LinearQ's linear_is_mxfp4() encoding predicate so
+eligible MXFP4 weights promote into FP8-merged pools, and add a regression
+test in gen_lora_test.
+
+Neither a plugin nor the gateway can do this because generator adapter pool
+declaration runs in core/lora/declare.cpp.
+---
+ core/lora/declare.cpp   | 11 +++++-
+ tests/gen_lora_test.cpp | 83 +++++++++++++++++++++++++++++++++++++++++
+ 2 files changed, 93 insertions(+), 1 deletion(-)
+
+diff --git a/core/lora/declare.cpp b/core/lora/declare.cpp
+index 49ff67125..93eb95cff 100644
+--- a/core/lora/declare.cpp
++++ b/core/lora/declare.cpp
+@@ -63,6 +63,15 @@ int64_t activation_grid(const Program& P, const std::vector<rad_buf>& reads) {
+     return groups > 0 ? grid_block(width, groups) : 0;
+ }
+ 
++bool is_mxfp4_encoding(const RadEncoding& e) {
++    if (!rad_enc_valid(&e) || !rad_enc_is(&e, "affine") || e.n_planes != 2 || e.transform[0])
++        return false;
++    const RadEncPlane* sc = rad_enc_plane(&e, "scale");
++    return e.plane[0].dtype == RAD_FP4E2M1 && e.plane[0].block[0] == 1 &&
++           e.plane[0].block[1] == 1 && sc && sc->dtype == RAD_E8M0 &&
++           sc->block[0] == 1 && sc->block[1] == 32;
++}
++
+ rad_buf decl_persist(Builder& b, const std::string& name, uint32_t dtype, uint32_t rank,
+                      const int64_t* shape) {
+     RadBufDecl d{};
+@@ -248,7 +257,7 @@ int lora_declare(Builder& b, const LoraDeclare& d) {
+                     if (!wc || !ws || !wr || wc >= P.weights.size() || ws >= P.weights.size() ||
+                         wr >= P.weights.size()) { ok = false; break; }
+                     const WeightInfo &wic = P.weights[wc], &wis = P.weights[ws], &wir = P.weights[wr];
+-                    if (!wic.enc_known || !rad_enc_is(&wic.enc, "mxfp4") ||
++                    if (!wic.enc_known || !is_mxfp4_encoding(wic.enc) ||
+                         wic.decl.rank != 2 || wic.decl.shape[0] != x.N_r || wic.decl.shape[1] != x.K_r ||
+                         (wic.decl.access != RAD_ACCESS_PER_TOKEN &&
+                          wic.decl.access != RAD_ACCESS_PER_REQUEST) ||
+diff --git a/tests/gen_lora_test.cpp b/tests/gen_lora_test.cpp
+index f6a9ba434..94e89cc9d 100644
+--- a/tests/gen_lora_test.cpp
++++ b/tests/gen_lora_test.cpp
+@@ -13,6 +13,7 @@
+ 
+ #include "build/rad_build.h"
+ #include "lora/adapter.h"
++#include "lora/declare.h"
+ #include "lora/lora.h"
+ #include "lora/slots.h"
+ #include "plugin/registry.h"
+@@ -1303,4 +1304,86 @@ TEST(slot_table_reclaim_idle_and_reserve_specific) {
+     CHECK_EQ(s, 0);
+ }
+ 
++TEST(lora_fast_fp8_promotes_affine_mxfp4_site) {
++    Registry reg;
++    if (reg.load_dir(home() + "/kernels", { "libradium", "libr4d", "libref" }) < 0 ||
++        reg.check_complete() < 0 || !reg.schema("mxfp4_merge_fp8"))
++        SKIP("libradium/libr4d kernels unavailable");
++
++    auto run_declare = [&](LoraConfig::LoraFast mode, Program* out_prog,
++                           std::vector<lora::Site>* out_sites, rad_weight* w_c,
++                           rad_weight* w_s, rad_weight* w_r) {
++        const RadModelMeta meta = gen_meta();
++        const RadBuildCtx ctx = ctx_for(0, 1);
++        AR::Geom g{};
++        REQUIRE_EQ(AR::geom_from(g, &meta, &ctx, "bf16", RAD_BF16), RAD_OK);
++        g.mxfp4 = true;
++
++        Builder b(reg, meta, ctx);
++        b.program().generator.layout = RAD_GEN_LAYOUT_JOINT_STEP;
++        const RadEncoding mx = rad_enc_affine(RAD_FP4E2M1, RAD_E8M0, 1, 32);
++        b.set_sources([mx](const std::string& name, const Program&, WeightSource* ws) {
++            if (name != "dit.0.o.weight" &&
++                name != "transformer.transformer_blocks.0.attn.to_out.0.weight")
++                return RAD_E_NOTFOUND;
++            ws->enc = mx;
++            ws->rank = 2;
++            ws->shape[0] = 256;
++            ws->shape[1] = 256;
++            return RAD_OK;
++        });
++        REQUIRE_EQ(AR::lora_names((RadBuilder*)&b, "transformer.", AR::kLoraDiffusionSpellings,
++                                  { { "blocks.#.attn.out_proj", "transformer_blocks.#.attn.to_out.0" } }),
++                   RAD_OK);
++
++        AR::Names nm("");
++        AR::ActQ a{};
++        a.q = AR::decl_b((RadBuilder*)&b, "act.q", RAD_F8E4M3, { g.max_tok, 256 });
++        a.s = AR::decl_b((RadBuilder*)&b, "act.s", RAD_F32, { g.max_tok, 2 });
++        a.x = AR::decl_b((RadBuilder*)&b, "act.x", RAD_BF16, { g.max_tok, 256 });
++        const rad_buf y = AR::decl_b((RadBuilder*)&b, "act.y", RAD_BF16, { g.max_tok, 256 });
++        REQUIRE(a.q && a.s && a.x && y);
++
++        AR::LinearQ lin{};
++        REQUIRE_EQ(lin.declare((RadBuilder*)&b, nm, g, "dit.0.o", 256, 256, RAD_SHARD_NONE,
++                               AR::grp_layer(0),
++                               { "transformer.transformer_blocks.0.attn.to_out.0.weight" }, a, y),
++                   RAD_OK);
++        REQUIRE(lin.mx && lin.w && lin.ws && lin.wref);
++
++        LoraConfig cfg;
++        cfg.max_loras = 1;
++        cfg.max_rank = 64;
++        cfg.fast = mode;
++        LoraDeclare ld;
++        ld.cfg = &cfg;
++        ld.targets = { "*" };
++        ld.sites_out = out_sites;
++        REQUIRE_EQ(lora_declare(b, ld), RAD_OK);
++        *w_c = lin.w;
++        *w_s = lin.ws;
++        *w_r = lin.wref;
++        *out_prog = std::move(b.program());
++    };
++
++    Program fp8_prog;
++    std::vector<lora::Site> fp8_sites;
++    rad_weight wc = 0, ws = 0, wr = 0;
++    run_declare(LoraConfig::LoraFast::Fp8, &fp8_prog, &fp8_sites, &wc, &ws, &wr);
++    REQUIRE_EQ(fp8_prog.fp8_merge_pools.size(), (size_t)1);
++    REQUIRE_EQ(fp8_prog.fp8_merge_sites.size(), (size_t)1);
++    CHECK(fp8_prog.lora_pools.empty());
++    CHECK(fp8_prog.weights[wc].replaced_fp8);
++    CHECK(fp8_prog.weights[ws].replaced_fp8);
++    CHECK(fp8_prog.weights[wr].replaced_fp8);
++
++    Program on_prog;
++    std::vector<lora::Site> on_sites;
++    run_declare(LoraConfig::LoraFast::On, &on_prog, &on_sites, &wc, &ws, &wr);
++    CHECK(on_prog.fp8_merge_pools.empty());
++    CHECK(on_prog.fp8_merge_sites.empty());
++    CHECK_EQ(on_prog.lora_pools.size(), (size_t)1);
++    CHECK(!on_prog.weights[wc].replaced_fp8);
++}
++
+ RAD_TEST_MAIN()
+-- 
+2.53.0
+

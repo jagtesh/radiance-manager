@@ -88,3 +88,4 @@
 0092-lora-fast-fp8-stochastic-block-merge.patch
 0093-server-overlap-remote-image-encode-and-restore.patch
 0094-sidecar-verify-container-fingerprint.patch
+0095-lora-fast-fp8-match-affine-mxfp4-encoding.patch
