@@ -244,37 +244,61 @@ pub fn multipart_parts(body: &[u8], boundary: &str) -> Option<(Vec<Part>, usize)
     }
 }
 
-/// A form field's value (not a file).
+/// A form field's value (not a file). Uses last-wins to match the engine's multipart parser.
 pub fn multipart_field(body: &[u8], boundary: &str, name: &str) -> Option<String> {
     let (parts, _) = multipart_parts(body, boundary)?;
-    let p = parts.iter().find(|p| p.name == name && p.filename.is_none())?;
+    let p = parts.iter().rfind(|p| p.name == name && p.filename.is_none())?;
     String::from_utf8(body[p.content.clone()].to_vec()).ok()
 }
 
-/// The body with fields removed, then set: an existing field's value is replaced (unless
-/// only-if-absent), a missing one is appended before the closing delimiter. Everything else is
-/// kept byte for byte.
+/// The body with fields removed, then set: duplicate client fields for a key being set collapse to
+/// one value (matching the engine's last-wins semantics; a forced set replaces the last copy and
+/// removes earlier copies, while an only-if-absent set keeps the last copy and removes earlier
+/// copies). Missing fields are appended before the closing delimiter. Everything else is kept byte
+/// for byte.
 pub fn multipart_edit(body: &[u8], boundary: &str, sets: &[(String, String, bool)], remove: &[&str]) -> Option<Vec<u8>> {
     let (parts, close) = multipart_parts(body, boundary)?;
     let mut edits: Vec<(std::ops::Range<usize>, Vec<u8>)> = Vec::new();
     for p in parts.iter().filter(|p| p.filename.is_none() && remove.contains(&p.name.as_str())) {
         edits.push((p.begin..p.content.end + 2, Vec::new()));
     }
-    let mut append = Vec::new();
+    let mut coalesced: Vec<(&str, &str, bool)> = Vec::with_capacity(sets.len());
     for (name, value, only_absent) in sets {
-        let existing = parts.iter().find(|p| &p.name == name && p.filename.is_none() && !remove.contains(&p.name.as_str()));
-        match existing {
-            Some(p) if !only_absent => edits.push((p.content.clone(), value.as_bytes().to_vec())),
-            Some(_) => {}
-            None => append.extend_from_slice(
+        if let Some(pos) = coalesced.iter().position(|(n, _, _)| *n == name.as_str()) {
+            if !only_absent {
+                coalesced[pos] = (name.as_str(), value.as_str(), false);
+            }
+        } else {
+            coalesced.push((name.as_str(), value.as_str(), *only_absent));
+        }
+    }
+    let mut append = Vec::new();
+    for (name, value, only_absent) in coalesced {
+        let matching: Vec<_> = parts
+            .iter()
+            .filter(|p| p.name == name && p.filename.is_none() && !remove.contains(&p.name.as_str()))
+            .collect();
+        if let Some((last, earlier)) = matching.split_last() {
+            for p in earlier {
+                edits.push((p.begin..p.content.end + 2, Vec::new()));
+            }
+            if !only_absent {
+                edits.push((last.content.clone(), value.as_bytes().to_vec()));
+            }
+        } else {
+            append.extend_from_slice(
                 format!("--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n").as_bytes(),
-            ),
+            );
         }
     }
     edits.sort_by_key(|r| r.0.start);
     let mut out = Vec::with_capacity(body.len() + append.len() + 64);
     let mut at = 0;
     for (r, v) in edits {
+        debug_assert!(r.start >= at);
+        if r.start < at {
+            continue;
+        }
         out.extend_from_slice(&body[at..r.start]);
         out.extend_from_slice(&v);
         at = r.end;
@@ -554,6 +578,48 @@ mod tests {
             assert!(b.ends_with(b"--XyZ123--\r\n"));
         }
         assert!(multipart_parts(b"garbage", &bnd).is_none());
+    }
+
+    #[test]
+    fn routing_multipart_duplicate_fields_use_last_wins_and_duplicate_sets_do_not_panic() {
+        let bnd = "DupBnd";
+        let mut body = Vec::new();
+        for (k, v) in [("model", "first-model"), ("size", "512x512"), ("size", "256x256"), ("model", "krea2-mid"), ("loras", "[]")] {
+            body.extend_from_slice(format!("--{bnd}\r\nContent-Disposition: form-data; name=\"{k}\"\r\n\r\n{v}\r\n").as_bytes());
+        }
+        body.extend_from_slice(format!("--{bnd}--\r\n").as_bytes());
+
+        // multipart_field matches the engine's last-wins behavior.
+        assert_eq!(multipart_field(&body, bnd, "model").as_deref(), Some("krea2-mid"));
+        assert_eq!(multipart_field(&body, bnd, "size").as_deref(), Some("256x256"));
+
+        // Forced override removes earlier duplicates and replaces the winning copy; duplicate keys
+        // in `sets` coalesce without panicking.
+        let out = multipart_edit(
+            &body,
+            bnd,
+            &[
+                ("size".into(), "768x768".into(), false),
+                ("size".into(), "1024x1024".into(), false),
+                ("size".into(), "999x999".into(), true),
+                ("model".into(), "krea2".into(), false),
+                ("loras".into(), "[\"ignored\"]".into(), true),
+            ],
+            &[],
+        )
+        .unwrap();
+        let (parts, _) = multipart_parts(&out, bnd).unwrap();
+        let sizes: Vec<_> = parts.iter().filter(|p| p.name == "size").map(|p| std::str::from_utf8(&out[p.content.clone()]).unwrap()).collect();
+        let models: Vec<_> = parts.iter().filter(|p| p.name == "model").map(|p| std::str::from_utf8(&out[p.content.clone()]).unwrap()).collect();
+        assert_eq!(sizes, vec!["1024x1024"]);
+        assert_eq!(models, vec!["krea2"]);
+        assert_eq!(multipart_field(&out, bnd, "loras").as_deref(), Some("[]"));
+
+        // only_absent keeps the last duplicate and drops earlier duplicates.
+        let out_abs = multipart_edit(&body, bnd, &[("size".into(), "768x768".into(), true)], &[]).unwrap();
+        let (parts_abs, _) = multipart_parts(&out_abs, bnd).unwrap();
+        let sizes_abs: Vec<_> = parts_abs.iter().filter(|p| p.name == "size").map(|p| std::str::from_utf8(&out_abs[p.content.clone()]).unwrap()).collect();
+        assert_eq!(sizes_abs, vec!["256x256"]);
     }
 
     #[test]

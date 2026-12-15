@@ -621,7 +621,7 @@ fn image_plan(cfg: &crate::config::Config, target: &routing::Target, field: &dyn
         plan.remove.extend(["width", "height"]);
     } else {
         let size = &cfg.model(model).default_image_size;
-        if !size.is_empty() && ["size", "width", "height"].iter().all(|k| field(k).is_none()) {
+        if !size.is_empty() && ["size", "width", "height"].iter().all(|k| field(k).is_none_or(|v| v.is_null())) {
             plan.set.push(("size", Value::String(size.clone())));
         }
     }

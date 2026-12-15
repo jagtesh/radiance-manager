@@ -132,15 +132,24 @@ pub fn load_text(path: &Path, text: &str, lora_dir: Option<&Path>) -> Result<Cat
         }
         for (profile, stack) in entry.profiles.0 {
             let mut out = Vec::new();
+            let mut by_engine: BTreeMap<String, f64> = BTreeMap::new();
             for (key, w) in stack.0 {
                 let at = format!("{ps}: {name}.profiles.{profile}.{key}");
-                if sec.lora(&key).is_none() {
+                let Some(lora) = sec.lora(&key) else {
                     return Err(format!("{at}: not one of {name}'s LoRAs"));
-                }
+                };
                 if !w.is_finite() || w == 0.0 || w.abs() > 16.0 {
                     return Err(format!("{at}: the strength must be nonzero and within [-16, 16]"));
                 }
+                *by_engine.entry(lora.engine_name.clone()).or_insert(0.0) += w;
                 out.push((key, w));
+            }
+            for (eng, sum) in by_engine {
+                if !sum.is_finite() || sum.abs() > 16.0 {
+                    return Err(format!(
+                        "{ps}: {name}.profiles.{profile}: combined strength {sum} for '{eng}' is outside [-16, 16]"
+                    ));
+                }
             }
             if out.len() > 16 {
                 return Err(format!("{ps}: {name}.profiles.{profile} has {} LoRAs; the engine takes at most 16 in one request", out.len()));
@@ -246,6 +255,8 @@ mod tests {
         assert!(bad(&m("a: a.safetensors", "p: {b: 1}"), d).contains("m.profiles.p.b: not one of m's LoRAs"));
         assert!(bad(&m("a: a.safetensors", "p: {a: 0}"), d).contains("nonzero"));
         assert!(bad(&m("a: a.safetensors", "p: {a: 17}"), d).contains("[-16, 16]"));
+        assert!(bad(&m("a: same.safetensors, b: same.safetensors", "p: {a: 10, b: 10}"), d).contains("combined strength"));
+        assert!(bad(&m("a: same.safetensors, b: same.safetensors", "p: {a: -9, b: -9}"), d).contains("combined strength"));
         // YAML's pitfalls: a strength as text, a file name not a string, a key twice, an unknown key.
         assert!(bad(&m("a: a.safetensors", "p: {a: x}"), d).contains("invalid type"));
         assert!(bad(&m("a: a.safetensors", "p: {a: \"1\"}"), d).contains("invalid type"));
