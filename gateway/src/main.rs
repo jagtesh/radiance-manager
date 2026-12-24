@@ -4,7 +4,31 @@
 //!   radman-gateway [--config PATH] [--check] [--print-config] [--version]
 
 use radman_gateway::{config, engine::Engine, gateway::Gateway, logs::Logs, server};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+
+/// If `gateway_cfg` does not exist yet and a sibling `examples/` directory holds sample YAML
+/// files (e.g. `conf/examples/*.yaml` in a fresh clone), copy any missing sample files into place.
+fn seed_missing_configs(gateway_cfg: &Path) {
+    if gateway_cfg.exists() {
+        return;
+    }
+    let Some(dir) = gateway_cfg.parent() else { return };
+    let examples = dir.join("examples");
+    if !examples.is_dir() {
+        return;
+    }
+    let _ = std::fs::create_dir_all(dir);
+    for name in ["gateway.yaml", "radiance.yaml", "loras.yaml"] {
+        let src = examples.join(name);
+        let dst = if name == "gateway.yaml" { gateway_cfg.to_path_buf() } else { dir.join(name) };
+        if src.is_file() && !dst.exists() {
+            match std::fs::copy(&src, &dst) {
+                Ok(_) => eprintln!("[gateway] created {} from {}", dst.display(), src.display()),
+                Err(e) => eprintln!("[gateway] warning: could not copy {} to {}: {e}", src.display(), dst.display()),
+            }
+        }
+    }
+}
 
 fn usage() -> ! {
     eprintln!(
@@ -33,6 +57,7 @@ fn main() {
         }
     }
     let path = conf.unwrap_or_else(|| PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../conf/gateway.yaml")));
+    seed_missing_configs(&path);
     let path = std::fs::canonicalize(&path).unwrap_or(path);
     let cfg = match config::load(&path) {
         Ok(c) => c,
