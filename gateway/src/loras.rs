@@ -6,10 +6,10 @@
 //! ```yaml
 //! krea2:
 //!   loras:                 # the model's LoRAs, NAME: FILE. A file name alone is in lora-dir; a path
-//!     realism: realism.safetensors
-//!     aster: example-style-a.safetensors   # with a '/' is relative to this file, and must still be under lora-dir
+//!     detail: detail.safetensors
+//!     aster: example-aster.safetensors   # with a '/' is relative to this file, and must still be under lora-dir
 //!   base:                  # optional stack merged into every profile and marked `"base": true`
-//!     realism: 1.0
+//!     detail: 1.0
 //!   profiles:              # named stacks, LORA: STRENGTH, each LORA one of `loras`, strengths
 //!     aster:                # nonzero within [-16, 16], at most 16 total (`base` + profile)
 //!       aster: 0.8
@@ -276,8 +276,8 @@ pub fn expand_json(obj: &mut Map<String, Value>, cat: Option<&Catalog>, section:
 mod tests {
     use super::*;
 
-    const CONF: &str = "krea2:\n  loras:\n    realism: example_style_v1.safetensors\n    aster: example-style-a.safetensors # trigger rlyskye\n\
-                        \x20   sub: sub/deep.safetensors\n  profiles:\n    default: {realism: 0.9}\n    aster:\n      realism: 1.0\n      aster: 0.8\n    base: {}\n";
+    const CONF: &str = "krea2:\n  loras:\n    detail: example_detail_v1.0.safetensors\n    aster: example-aster.safetensors # a comment\n\
+                        \x20   sub: sub/deep.safetensors\n  profiles:\n    default: {detail: 0.9}\n    aster:\n      detail: 1.0\n      aster: 0.8\n    base: {}\n";
 
     fn cat() -> Catalog {
         load_text(Path::new("/srv/conf/loras.yaml"), CONF, Some(Path::new("/srv/conf/sub/.."))).unwrap()
@@ -287,13 +287,13 @@ mod tests {
     fn loras_file_names_become_the_engines_names_under_lora_dir() {
         let c = cat();
         let s = &c.sections["krea2"];
-        assert_eq!(s.lora("realism").unwrap().engine_name, "example_style_v1");
-        assert_eq!(s.lora("realism").unwrap().file, PathBuf::from("/srv/conf/example_style_v1.safetensors"));
-        assert_eq!(s.lora("aster").unwrap().engine_name, "example-style-a");
+        assert_eq!(s.lora("detail").unwrap().engine_name, "example_detail_v1.0");
+        assert_eq!(s.lora("detail").unwrap().file, PathBuf::from("/srv/conf/example_detail_v1.0.safetensors"));
+        assert_eq!(s.lora("aster").unwrap().engine_name, "example-aster");
         // A path with '/' is relative to loras.yaml and named by its place under lora-dir.
         assert_eq!(s.lora("sub").unwrap().engine_name, "sub/deep");
         assert_eq!(s.profiles.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(), ["default", "aster", "base"]);
-        assert_eq!(c.loras_of("krea2", "aster").unwrap(), json!([{"name": "example_style_v1", "weight": 1.0}, {"name": "example-style-a", "weight": 0.8}]));
+        assert_eq!(c.loras_of("krea2", "aster").unwrap(), json!([{"name": "example_detail_v1.0", "weight": 1.0}, {"name": "example-aster", "weight": 0.8}]));
         assert_eq!(c.loras_of("krea2", "base").unwrap(), json!([]));
         assert!(c.loras_of("krea2", "nope").unwrap_err().contains("default, aster, base"));
         assert!(c.loras_of("qwen", "x").unwrap_err().contains("no LoRA profiles"));
@@ -333,9 +333,9 @@ mod tests {
         };
         // A named profile becomes loras and leaves the body.
         let v = run(json!({"prompt": "p", "lora_profile": "aster"}), "default").unwrap();
-        assert_eq!(v, json!({"prompt": "p", "loras": [{"name": "example_style_v1", "weight": 1.0}, {"name": "example-style-a", "weight": 0.8}]}));
+        assert_eq!(v, json!({"prompt": "p", "loras": [{"name": "example_detail_v1.0", "weight": 1.0}, {"name": "example-aster", "weight": 0.8}]}));
         // None named: the model's default; an empty profile sends nothing.
-        assert_eq!(run(json!({"prompt": "p"}), "default").unwrap()["loras"], json!([{"name": "example_style_v1", "weight": 0.9}]));
+        assert_eq!(run(json!({"prompt": "p"}), "default").unwrap()["loras"], json!([{"name": "example_detail_v1.0", "weight": 0.9}]));
         assert_eq!(run(json!({"prompt": "p", "lora_profile": "base"}), "default").unwrap(), json!({"prompt": "p"}));
         assert_eq!(run(json!({"prompt": "p"}), "").unwrap(), json!({"prompt": "p"}));
         // Explicit LoRAs: no default, and never with a profile.
@@ -350,22 +350,22 @@ mod tests {
 
     #[test]
     fn loras_base_merges_into_every_profile_and_allows_overrides() {
-        let yaml = "krea2:\n  loras:\n    r: realism.safetensors\n    o: openkrea2.safetensors\n    s: aster.safetensors\n    same: realism.safetensors\n\
+        let yaml = "krea2:\n  loras:\n    r: detail.safetensors\n    o: tone.safetensors\n    s: aster.safetensors\n    same: detail.safetensors\n\
                     \x20 base:\n    r: 1.0\n    o: 0.8\n\
                     \x20 profiles:\n    default: {}\n    aster:\n      s: 0.8\n    custom:\n      o: 0.5\n      s: 0.9\n";
         let c = load_text(Path::new("/srv/conf/loras.yaml"), yaml, Some(Path::new("/srv/loras"))).unwrap();
         assert_eq!(
             c.loras_of("krea2", "default").unwrap(),
-            json!([{"name": "realism", "weight": 1.0, "base": true}, {"name": "openkrea2", "weight": 0.8, "base": true}])
+            json!([{"name": "detail", "weight": 1.0, "base": true}, {"name": "tone", "weight": 0.8, "base": true}])
         );
         assert_eq!(
             c.loras_of("krea2", "aster").unwrap(),
-            json!([{"name": "realism", "weight": 1.0, "base": true}, {"name": "openkrea2", "weight": 0.8, "base": true}, {"name": "aster", "weight": 0.8}])
+            json!([{"name": "detail", "weight": 1.0, "base": true}, {"name": "tone", "weight": 0.8, "base": true}, {"name": "aster", "weight": 0.8}])
         );
         // Overriding a base LoRA in a profile updates its strength in-place and keeps `"base": true` without duplication.
         assert_eq!(
             c.loras_of("krea2", "custom").unwrap(),
-            json!([{"name": "realism", "weight": 1.0, "base": true}, {"name": "openkrea2", "weight": 0.5, "base": true}, {"name": "aster", "weight": 0.9}])
+            json!([{"name": "detail", "weight": 1.0, "base": true}, {"name": "tone", "weight": 0.5, "base": true}, {"name": "aster", "weight": 0.9}])
         );
 
         let bad = |t: &str| load_text(Path::new("/srv/conf/loras.yaml"), t, Some(Path::new("/srv/loras"))).unwrap_err();
@@ -376,41 +376,14 @@ mod tests {
             .contains("m.profiles.p: combined strength"));
     }
 
-    /// conf/loras.yaml, as checked in, loads against the machine's LoRA directory when it is there,
-    /// and every file it names is in it.
+    /// conf/examples/loras.yaml loads, and its profiles expand over the base stack.
     #[test]
     fn loras_the_checked_in_loras_yaml_loads() {
-        let path = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../conf/loras.yaml"));
-        let dir = Path::new("/path/to/models/loras");
-        let c = load(path, Some(dir)).unwrap();
-        assert!(c.sections["krea2"].profile("aster").is_some());
-        assert_eq!(
-            c.loras_of("krea2", "default").unwrap(),
-            json!([
-                {"name": "example_style_v1", "weight": 1.0, "base": true},
-                {"name": "example_style_v2", "weight": 0.8, "base": true}
-            ])
-        );
-        assert_eq!(
-            c.loras_of("krea2", "edit").unwrap(),
-            json!([
-                {"name": "example_style_v1", "weight": 1.0, "base": true},
-                {"name": "example_style_v2", "weight": 0.8, "base": true},
-                {"name": "example_edit_v2", "weight": 1.0}
-            ])
-        );
-        assert_eq!(
-            c.loras_of("krea2", "aster").unwrap(),
-            json!([
-                {"name": "example_style_v1", "weight": 1.0, "base": true},
-                {"name": "example_style_v2", "weight": 0.8, "base": true},
-                {"name": "example-style-a", "weight": 0.8}
-            ])
-        );
-        if dir.is_dir() {
-            for l in &c.sections["krea2"].loras {
-                assert!(l.file.is_file(), "{} is not there", l.file.display());
-            }
-        }
+        let path = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../conf/examples/loras.yaml"));
+        let c = load(path, Some(Path::new("/srv/loras"))).unwrap();
+        let base = json!({"name": "example-detail", "weight": 1.0, "base": true});
+        assert_eq!(c.loras_of("example-image", "default").unwrap(), json!([base]));
+        assert_eq!(c.loras_of("example-image", "edit").unwrap(), json!([base, {"name": "example-edit", "weight": 1.0}]));
+        assert_eq!(c.loras_of("example-image", "watercolor").unwrap(), json!([base, {"name": "example-watercolor", "weight": 0.8}]));
     }
 }

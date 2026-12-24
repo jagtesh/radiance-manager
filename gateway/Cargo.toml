@@ -5,7 +5,7 @@ name = "radman-gateway"
 version = "0.1.0"
 edition = "2021"
 description = "The gateway in front of one upstream Radiance engine: keys, presets, LoRA profiles, MCP"
-license = "Apache-2.0"
+license = "BSD-3-Clause"
 publish = false
 
 [[bin]]
@@ -24,6 +24,7 @@ resolver = "2"
 [dependencies]
 radman-mcp = { path = "mcp" }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "process", "signal", "sync", "time", "fs"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 hyper = { version = "1", features = ["server", "client", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 http-body-util = "0.1"

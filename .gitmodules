@@ -1,6 +1,3 @@
 [submodule "upstream"]
 	path = upstream
 	url = https://codeberg.org/StillDeadcode/radiance.git
-[submodule "artifacts"]
-	path = docs/results
-	url = /path/to/radman-artifacts.git

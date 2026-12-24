@@ -92,9 +92,9 @@ fn auth() -> String {
 /// The deployed shape in small: two text models (one with an adapter), three image models.
 fn engine_models() -> Value {
     json!([
-        {"id": "swift", "max_model_len": 8192, "state": "resident"},
-        {"id": "swift:pi", "parent": "swift", "state": "resident"},
-        {"id": "example-moe", "max_model_len": 4096},
+        {"id": "textgen", "max_model_len": 8192, "state": "resident"},
+        {"id": "textgen:tools", "parent": "textgen", "state": "resident"},
+        {"id": "scribe", "max_model_len": 4096},
         {"id": "krea2", "state": "parked"},
         {"id": "krea2-hq"},
         {"id": "qwen-image"},
@@ -110,18 +110,18 @@ const ROUTES: &str = "  \"krea2-{profile}\":\n    model: krea2\n    for-each: lo
                       \x20 krea2-dual:\n    model: krea2\n    refuse: no dual sampler here\n\
                       \x20 kroma-mid:\n    model: kroma\n    set: {size: \"1024x1024\"}\n\
                       \x20 qwen-image-mid:\n    model: qwen-image\n    set: {size: \"1024x1024\"}\n\
-                      \x20 swift-fixed:\n    model: swift\n    set: {temperature: 0.7, chat_template_kwargs: {enable_thinking: false}}\n\
-                      \x20 text-adapter:\n    model: swift\n    set: {model: \"swift:pi\"}\n\
+                      \x20 textgen-fixed:\n    model: textgen\n    set: {temperature: 0.7, chat_template_kwargs: {enable_thinking: false}}\n\
+                      \x20 textgen-tools:\n    model: textgen\n    set: {model: \"textgen:tools\"}\n\
                       \x20 qwen-edit:\n    model: qwen-image\n\
                       \x20 ghost-alias:\n    model: ghost\n";
 
-const LORAS: &str = "krea2:\n  loras:\n    realism: example_style_v1.safetensors\n    aster: example-style-a.safetensors\n\
+const LORAS: &str = "krea2:\n  loras:\n    detail: example_detail_v1.0.safetensors\n    aster: example-aster.safetensors\n\
                      \x20   edit: example_edit_v2.safetensors\n\
-                     \x20 profiles:\n    default: {realism: 0.9}\n    aster: {realism: 1.0, aster: 0.8}\n    base: {}\n    edit: {realism: 0.8, edit: 1}\n";
+                     \x20 profiles:\n    default: {detail: 0.9}\n    aster: {detail: 1.0, aster: 0.8}\n    base: {}\n    edit: {detail: 0.8, edit: 1}\n";
 
 const MODELS: &str = "models:\n\
-                      \x20 example-moe:\n    reasoning-efforts: [xhigh]\n\
-                      \x20 swift:\n    display-name: Swift\n    capabilities-in: [text, image]\n    capabilities-out: [text]\n    supports-function-calling: true\n\
+                      \x20 scribe:\n    reasoning-efforts: [xhigh]\n\
+                      \x20 textgen:\n    display-name: Textgen\n    capabilities-in: [text, image]\n    capabilities-out: [text]\n    supports-function-calling: true\n\
                       \x20 krea2:\n    default-image-size: 768x768\n    capabilities-in: [text, image]\n    capabilities-out: [image]\n    high-quality: krea2-hq\n    lora-profile: default\n\
                       \x20   edit-lora: edit\n    edit-lora-profile: edit\n    edit-ref-boost: 2\n\
                       \x20 krea2-hq:\n    listed: false\n    lora-section: krea2\n    lora-profile: default\n    edit-lora: \"edit:1\"\n    edit-lora-profile: edit\n\
@@ -145,6 +145,8 @@ struct Setup {
     routes: String,
     loras: String,
     models: String,
+    mcp_default_image: String,
+    mcp_default_edit: String,
 }
 
 impl Setup {
@@ -153,7 +155,7 @@ impl Setup {
         let dir = std::env::temp_dir().join(format!("gw-e2e-{tag}-{}-{port}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("loras")).unwrap();
-        for f in ["example_style_v1", "example_style_v2", "example-style-a", "example_edit_v2"] {
+        for f in ["example_detail_v1.0", "example_tone_e10", "example-aster", "example_edit_v2"] {
             std::fs::write(dir.join("loras").join(format!("{f}.safetensors")), "x").unwrap();
         }
         std::fs::write(dir.join("keys"), format!("{KEY}\n")).unwrap();
@@ -167,6 +169,8 @@ impl Setup {
             routes: ROUTES.into(),
             loras: LORAS.into(),
             models: MODELS.into(),
+            mcp_default_image: "krea2".into(),
+            mcp_default_edit: "krea2".into(),
         }
     }
 
@@ -180,10 +184,12 @@ impl Setup {
             "listen: \"127.0.0.1:{port}\"\nkeys-file: keys\nlora-profiles: loras.yaml\n\
              lora-dir: loras\n{extra}\nengine:\n  binary: {fake}\n  config: engine.json\n  url: \"http://127.0.0.1:{ep}\"\n\
              \x20 health-poll-ms: 50\n  stop-timeout-s: 5\n  restart-backoff-s: 1\n{es}mcp:\n  store: mcp\n  public-url: \"http://localhost:8000\"\n\
-             \x20 default-image: krea2\n  default-edit: krea2\n{models}routes:\n{routes}",
+             \x20 default-image: {def_img}\n  default-edit: {def_edit}\n{models}routes:\n{routes}",
             port = self.port,
             ep = self.engine_port,
             extra = self.extra,
+            def_img = self.mcp_default_image,
+            def_edit = self.mcp_default_edit,
             models = self.models,
             routes = self.routes,
             fake = env!("CARGO_BIN_EXE_radman-fake-engine"),
@@ -307,23 +313,23 @@ fn auth_models_aliases_presets_and_health() {
     g.ready();
     let ids: Vec<String> = g.cards().iter().map(|c| c["id"].as_str().unwrap().to_string()).collect();
     // The engine's models in its order (krea2-hq unlisted), then the routes whose model it serves.
-    // swift:pi is what the text-adapter route sends: listed as the route only. krea2-dual is refused,
+    // textgen:tools is what the textgen-tools route sends: listed as the route only. krea2-dual is refused,
     // kroma-mid's model is not served: neither is listed.
-    assert_eq!(ids, ["swift", "example-moe", "krea2", "qwen-image", "moss", "kroma-031", "krea2-aster", "krea2-edit", "qwen-image-mid", "swift-fixed", "text-adapter",
+    assert_eq!(ids, ["textgen", "scribe", "krea2", "qwen-image", "moss", "kroma-031", "krea2-aster", "krea2-edit", "qwen-image-mid", "textgen-fixed", "textgen-tools",
                      "qwen-edit"]);
     let card = g.get("/v1/models/qwen-edit").json();
     assert_eq!(card["parent"], "qwen-image");
     assert_eq!(card["capabilities"], json!({"in": ["text", "image"], "out": ["image"]}));
     assert_eq!(card["architecture"], json!({ "input_modalities": ["text", "image"], "output_modalities": ["image"] }));
-    let swift = g.card("swift").unwrap();
-    assert_eq!((swift["name"].as_str(), swift["state"].as_str(), swift["context_length"].as_i64()), (Some("Swift"), Some("resident"), Some(8192)));
-    assert!(swift.get("root").is_none(), "the engine's local path is not shown: {swift}");
-    assert!(g.card("swift:pi").is_none());
-    assert_eq!(g.get("/v1/models/swift:pi").status, 404);
-    assert_eq!(g.card("text-adapter").unwrap()["parent"], "swift");
+    let textgen = g.card("textgen").unwrap();
+    assert_eq!((textgen["name"].as_str(), textgen["state"].as_str(), textgen["context_length"].as_i64()), (Some("Textgen"), Some("resident"), Some(8192)));
+    assert!(textgen.get("root").is_none(), "the engine's local path is not shown: {textgen}");
+    assert!(g.card("textgen:tools").is_none());
+    assert_eq!(g.get("/v1/models/textgen:tools").status, 404);
+    assert_eq!(g.card("textgen-tools").unwrap()["parent"], "textgen");
     // The raw id still passes when a client names it.
-    let r = g.post("/v1/chat/completions", json!({"model": "swift:pi"}));
-    assert_eq!((r.status, r.json()["received"]["model"].as_str()), (200, Some("swift:pi")));
+    let r = g.post("/v1/chat/completions", json!({"model": "textgen:tools"}));
+    assert_eq!((r.status, r.json()["received"]["model"].as_str()), (200, Some("textgen:tools")));
     assert_eq!(g.card("krea2-aster").unwrap()["name"], "Krea 2 · aster");
     assert_eq!(g.get("/v1/models/nope").status, 404);
     assert_eq!(g.get("/v1/models/krea2-hq").status, 404);
@@ -342,31 +348,31 @@ fn context_length_is_the_engines_and_survives_a_restart() {
     {
         let g = s.start();
         g.ready();
-        let c = g.card("swift-fixed").unwrap();
+        let c = g.card("textgen-fixed").unwrap();
         assert_eq!(c["context_length"], 8192);
-        assert_eq!(g.card("example-moe").unwrap()["context_length"], 4096);
+        assert_eq!(g.card("scribe").unwrap()["context_length"], 4096);
         assert!(g.card("krea2").unwrap().get("context_length").is_none());
     }
     // The engine now reports no lengths (nothing loaded) and is slow to start.
-    s.engine = json!({"models": [{"id": "swift"}, {"id": "example-moe"}, {"id": "krea2"}], "start_ms": 3000});
+    s.engine = json!({"models": [{"id": "textgen"}, {"id": "scribe"}, {"id": "krea2"}], "start_ms": 3000});
     let g = s.start();
     let ids: Vec<String> = g.cards().iter().map(|c| c["id"].as_str().unwrap().to_string()).collect();
-    assert!(ids.contains(&"swift".to_string()) && ids.contains(&"krea2".to_string()) && !ids.contains(&"hidden".to_string()), "{ids:?}");
-    assert_eq!(g.card("swift").unwrap()["context_length"], 8192, "{}", g.logs());
+    assert!(ids.contains(&"textgen".to_string()) && ids.contains(&"krea2".to_string()) && !ids.contains(&"hidden".to_string()), "{ids:?}");
+    assert_eq!(g.card("textgen").unwrap()["context_length"], 8192, "{}", g.logs());
     g.ready();
-    assert_eq!(g.card("swift").unwrap()["context_length"], 8192);
-    assert_eq!(g.card("example-moe").unwrap()["context_length"], 4096);
+    assert_eq!(g.card("textgen").unwrap()["context_length"], 8192);
+    assert_eq!(g.card("scribe").unwrap()["context_length"], 4096);
 }
 
 #[test]
 fn reasoning_discovery_is_model_specific_and_inherited_by_routes() {
     let mut s = Setup::new("effort");
-    s.routes.push_str("  example-moe-alias:\n    model: example-moe\n");
+    s.routes.push_str("  scribe-alias:\n    model: scribe\n");
     let g = s.start();
     g.ready();
     let info = g.get("/model/info").json();
     let entries = info["data"].as_array().unwrap();
-    for id in ["example-moe", "example-moe-alias"] {
+    for id in ["scribe", "scribe-alias"] {
         let card = g.card(id).unwrap();
         assert_eq!(card["reasoning_efforts"], json!(["xhigh"]));
         assert_eq!(card["default_reasoning_effort"], "xhigh");
@@ -375,7 +381,7 @@ fn reasoning_discovery_is_model_specific_and_inherited_by_routes() {
         assert_eq!(model["supported_reasoning_efforts"], json!(["xhigh"]));
         assert_eq!(model["default_reasoning_effort"], "xhigh");
     }
-    assert!(g.card("swift").unwrap().get("reasoning_efforts").is_none());
+    assert!(g.card("textgen").unwrap().get("reasoning_efforts").is_none());
 }
 
 #[test]
@@ -388,7 +394,7 @@ fn model_info_advertises_vision_and_dedicated_image_generation() {
     assert_eq!(list, g.get("/model/info").json());
     let entries = list["data"].as_array().unwrap();
     let info = |name: &str| entries.iter().find(|e| e["model_name"] == name).unwrap_or_else(|| panic!("{name}: {list}"))["model_info"].clone();
-    assert_eq!(info("swift-fixed"), json!({"mode": "chat", "supports_vision": true, "supported_output_modalities": ["text"], "supports_function_calling": true}));
+    assert_eq!(info("textgen-fixed"), json!({"mode": "chat", "supports_vision": true, "supported_output_modalities": ["text"], "supports_function_calling": true}));
     for name in ["krea2", "krea2-aster", "qwen-image", "qwen-edit"] {
         assert_eq!(info(name), json!({"mode": "image_generation", "supports_vision": true, "supported_output_modalities": ["image"]}));
     }
@@ -402,20 +408,20 @@ fn model_info_advertises_vision_and_dedicated_image_generation() {
 fn presets_and_aliases_rewrite_the_body_and_the_engine_sees_the_client() {
     let s = Setup::new("presets");
     let g = s.start();
-    let r = g.post("/v1/chat/completions", json!({"model": "swift-fixed", "temperature": 1.5, "chat_template_kwargs": {"x": 1}, "seed": 3}));
+    let r = g.post("/v1/chat/completions", json!({"model": "textgen-fixed", "temperature": 1.5, "chat_template_kwargs": {"x": 1}, "seed": 3}));
     assert_eq!(r.status, 200, "{}", r.text());
     let v = r.json();
-    assert_eq!(v["received"], json!({"model": "swift", "temperature": 0.7, "chat_template_kwargs": {"enable_thinking": false}, "seed": 3}));
-    assert_eq!(r.headers["x-radiance-model"], "swift");
+    assert_eq!(v["received"], json!({"model": "textgen", "temperature": 0.7, "chat_template_kwargs": {"enable_thinking": false}, "seed": 3}));
+    assert_eq!(r.headers["x-radiance-model"], "textgen");
     assert_eq!(v["xff"], "127.0.0.1");
     // The client's Host, never a loopback one (the engine's local-operator test), and never the
     // client's key.
     assert_eq!(v["host"], "x");
-    let r = g.req("POST", "/v1/chat/completions", &[("Authorization", &auth()), ("Host", "localhost:8000")], br#"{"model":"swift"}"#);
+    let r = g.req("POST", "/v1/chat/completions", &[("Authorization", &auth()), ("Host", "localhost:8000")], br#"{"model":"textgen"}"#);
     assert_eq!(r.json()["host"], "radman-gateway");
     assert_eq!(r.json()["keyed"], false);
     // A text adapter through set.model.
-    assert_eq!(g.post("/v1/chat/completions", json!({"model": "text-adapter"})).json()["received"]["model"], "swift:pi");
+    assert_eq!(g.post("/v1/chat/completions", json!({"model": "textgen-tools"})).json()["received"]["model"], "textgen:tools");
     // An alias: the body unchanged but the name.
     let body = json!({"model": "qwen-edit", "prompt": "a cup", "size": "512x512", "n": 1, "seed": 9, "extra": {"nested": [1, 2, {"k": "v"}]}});
     let mut want = body.clone();
@@ -440,11 +446,11 @@ fn lora_profiles_become_the_engines_loras() {
         let r = g.post("/v1/images/generations", v);
         (r.status, if r.status == 200 { r.json()["received"].clone() } else { r.json() })
     };
-    let aster = json!([{"name": "example_style_v1", "weight": 1.0}, {"name": "example-style-a", "weight": 0.8}]);
+    let aster = json!([{"name": "example_detail_v1.0", "weight": 1.0}, {"name": "example-aster", "weight": 0.8}]);
     assert_eq!(gen(json!({"model": "krea2-aster", "prompt": "p"})), (200, json!({"model": "krea2", "size": "768x768", "prompt": "p", "loras": aster})));
     assert_eq!(gen(json!({"model": "krea2", "prompt": "p", "lora_profile": "aster"})).1["loras"], aster);
     // The model's default; an empty profile sends none; explicit LoRAs win over a route default.
-    assert_eq!(gen(json!({"model": "krea2", "prompt": "p"})).1["loras"], json!([{"name": "example_style_v1", "weight": 0.9}]));
+    assert_eq!(gen(json!({"model": "krea2", "prompt": "p"})).1["loras"], json!([{"name": "example_detail_v1.0", "weight": 0.9}]));
     assert_eq!(gen(json!({"model": "krea2", "prompt": "p", "lora_profile": "base"})).1, json!({"model": "krea2", "size": "768x768", "prompt": "p"}));
     assert_eq!(gen(json!({"model": "krea2-aster", "prompt": "p", "loras": ["mine:0.5"]})).1, json!({"model": "krea2", "size": "768x768", "prompt": "p", "loras": ["mine:0.5"]}));
     assert_eq!(gen(json!({"model": "krea2", "prompt": "a <lora:mine>"})).1, json!({"model": "krea2", "size": "768x768", "prompt": "a <lora:mine>"}));
@@ -459,10 +465,10 @@ fn lora_profiles_become_the_engines_loras() {
     let r = g.post("/v1/images/generations", json!({"model": "krea2-edit", "prompt": "p", "steps": 6})).json();
     assert_eq!(r["path"], "/v1/images/edits");
     let r = &r["received"];
-    assert_eq!(r["loras"], json!([{"name": "example_edit_v2", "weight": 1.0}, {"name": "example_style_v1", "weight": 0.8}]));
+    assert_eq!(r["loras"], json!([{"name": "example_edit_v2", "weight": 1.0}, {"name": "example_detail_v1.0", "weight": 0.8}]));
     assert_eq!((r["num_inference_steps"].as_i64(), r.get("steps"), r.get("mode")), (Some(6), None, None));
     // A text request is left alone: no default profile, `steps` untouched.
-    assert_eq!(g.post("/v1/chat/completions", json!({"model": "swift", "steps": 2})).json()["received"], json!({"model": "swift", "steps": 2}));
+    assert_eq!(g.post("/v1/chat/completions", json!({"model": "textgen", "steps": 2})).json()["received"], json!({"model": "textgen", "steps": 2}));
 
     // A form: the same, `loras` as JSON text, the picture byte for byte.
     let bnd = "----radloras";
@@ -522,7 +528,7 @@ fn multipart_edit_passes_the_image_through_byte_for_byte_and_the_body_cap_holds(
 fn sse_streams_through_and_a_client_disconnect_cancels_the_engine_request() {
     let s = Setup::new("sse");
     let g = s.start();
-    let r = g.post("/v1/chat/completions", json!({"model": "swift", "stream": true, "fake_chunks": 4}));
+    let r = g.post("/v1/chat/completions", json!({"model": "textgen", "stream": true, "fake_chunks": 4}));
     assert_eq!(r.status, 200);
     assert_eq!(r.headers["content-type"], "text/event-stream");
     let text = r.text();
@@ -531,7 +537,7 @@ fn sse_streams_through_and_a_client_disconnect_cancels_the_engine_request() {
 
     // Chunks arrive as they are made, not at the end.
     let mut c = TcpStream::connect(("127.0.0.1", g.port)).unwrap();
-    let body = json!({"model": "swift", "stream": true, "fake_chunks": 1000, "fake_delay_ms": 100}).to_string();
+    let body = json!({"model": "textgen", "stream": true, "fake_chunks": 1000, "fake_delay_ms": 100}).to_string();
     write!(c, "POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nAuthorization: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", auth(), body.len()).unwrap();
     let mut rd = BufReader::new(c.try_clone().unwrap());
     let t0 = Instant::now();
@@ -552,7 +558,7 @@ fn sse_streams_through_and_a_client_disconnect_cancels_the_engine_request() {
 
     // A non-streaming request whose client leaves before the reply.
     let mut c = TcpStream::connect(("127.0.0.1", g.port)).unwrap();
-    let body = json!({"model": "swift", "fake_delay_ms": 10000}).to_string();
+    let body = json!({"model": "textgen", "fake_delay_ms": 10000}).to_string();
     write!(c, "POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nAuthorization: {}\r\nContent-Length: {}\r\n\r\n{body}", auth(), body.len()).unwrap();
     g.wait_for("the request to reach the engine", |g| g.fake()["in_flight"] == 1);
     drop(c);
@@ -569,7 +575,7 @@ fn requests_hold_while_the_engine_starts_and_time_out_with_503() {
         .map(|i| {
             let port = g.port;
             std::thread::spawn(move || {
-                request(port, "POST", "/v1/chat/completions", &[("Authorization", &auth())], json!({"model": "swift", "n": i}).to_string().as_bytes()).status
+                request(port, "POST", "/v1/chat/completions", &[("Authorization", &auth())], json!({"model": "textgen", "n": i}).to_string().as_bytes()).status
             })
         })
         .collect();
@@ -588,7 +594,7 @@ fn requests_hold_while_the_engine_starts_and_time_out_with_503() {
     s.extra = "hold-timeout-s: 2\nretry-after-s: 7\n".into();
     let g = s.start();
     let t0 = Instant::now();
-    let r = g.post("/v1/chat/completions", json!({"model": "swift"}));
+    let r = g.post("/v1/chat/completions", json!({"model": "textgen"}));
     assert_eq!(r.status, 503);
     assert_eq!(r.headers["retry-after"], "7");
     assert!(r.text().contains("the engine is starting"), "{}", r.text());
@@ -607,14 +613,14 @@ fn a_crashed_engine_is_restarted_and_a_failing_one_is_reported() {
     assert_eq!(st["last_exit"]["code"], 3);
     assert_ne!(st["pid"].as_i64().unwrap(), pid1);
     assert!(!alive(pid1));
-    assert_eq!(g.post("/v1/chat/completions", json!({"model": "swift"})).status, 200);
+    assert_eq!(g.post("/v1/chat/completions", json!({"model": "textgen"})).status, 200);
     drop(g);
 
     s.engine["fail_start"] = json!("startup failed on purpose");
     s.extra = "hold-timeout-s: 1\n".into();
     let g = s.start();
     g.wait_for("a failed start", |g| !g.engine()["last_failure"].is_null());
-    let r = g.post("/v1/chat/completions", json!({"model": "swift"}));
+    let r = g.post("/v1/chat/completions", json!({"model": "textgen"}));
     assert_eq!(r.status, 503);
     assert!(r.text().contains("startup failed on purpose"), "{}", r.text());
 }
@@ -640,10 +646,10 @@ fn the_engine_is_the_named_binary_and_follows_the_gateways_control() {
     assert!(!alive(pid));
     assert_eq!(g.control("/manager/stop").status, 200);
     assert_eq!(g.engine()["state"], "stopped");
-    let r = g.post("/v1/chat/completions", json!({"model": "swift"}));
+    let r = g.post("/v1/chat/completions", json!({"model": "textgen"}));
     assert!(r.status == 503 && r.text().contains("POST /manager/start"), "{}", r.text());
     assert_eq!(g.control("/manager/start").status, 200);
-    assert_eq!(g.post("/v1/chat/completions", json!({"model": "swift"})).status, 200);
+    assert_eq!(g.post("/v1/chat/completions", json!({"model": "textgen"})).status, 200);
     let pid = g.engine()["pid"].as_i64().unwrap();
     g.stop();
     assert!(!alive(pid), "the engine outlived the gateway");
@@ -659,12 +665,12 @@ fn operator_paths_are_refused_in_every_spelling_and_never_reach_the_engine() {
     g.ready();
     let a = [("Authorization", auth()), ("Content-Type", "application/json".to_string())];
     let a: Vec<(&str, &str)> = a.iter().map(|(k, v)| (*k, v.as_str())).collect();
-    let body = br#"{"model":"swift","messages":[]}"#;
+    let body = br#"{"model":"textgen","messages":[]}"#;
     let variants = [
-        "/admin/fleet", "/admin/reload", "/admin/models/swift/unload", "//admin/fleet", "/%61dmin/fleet", "/%2561dmin/fleet",
+        "/admin/fleet", "/admin/reload", "/admin/models/textgen/unload", "//admin/fleet", "/%61dmin/fleet", "/%2561dmin/fleet",
         "/admin%2Ffleet", "/./admin/fleet", "/v1/../admin/reload", "/v1/%2e%2e/admin/reload", "/v1//../admin/fleet", "/Admin/fleet",
         "/admin%5Cfleet", "/admin?x=1", "/diagnostics", "/reset_prefix_cache", "/sessions", "/sessions/x", "/v1/load_lora_adapter",
-        "/load_lora_adapter", "/v1/unload_lora_adapter", "/v1/%73essions", "/upstream/engine/admin/fleet", "/upstream/swift//admin/reload",
+        "/load_lora_adapter", "/v1/unload_lora_adapter", "/v1/%73essions", "/upstream/engine/admin/fleet", "/upstream/textgen//admin/reload",
         "/upstream/engine/%61dmin/fleet", "/upstream/engine/x/../admin/fleet", "/upstream/engine/diagnostics",
         "/upstream/engine/v1/load_lora_adapter",
     ];
@@ -686,7 +692,7 @@ fn operator_paths_are_refused_in_every_spelling_and_never_reach_the_engine() {
     // /running is the gateway's view of /admin/fleet (it reaches it as the engine's operator).
     let run = g.get("/running").json();
     let models: Vec<(&str, &str)> = run["running"].as_array().unwrap().iter().map(|r| (r["model"].as_str().unwrap(), r["state"].as_str().unwrap())).collect();
-    assert_eq!(models, [("swift", "ready"), ("swift:pi", "ready"), ("krea2", "parked")]);
+    assert_eq!(models, [("textgen", "ready"), ("textgen:tools", "ready"), ("krea2", "parked")]);
     // Gateway control is loopback only; from loopback no key is needed.
     assert_eq!(g.control("/manager/nope").status, 404);
 }
@@ -725,7 +731,7 @@ fn only_the_mcp_tools_reach_the_unlisted_high_quality_variant() {
     let last = g.fake()["last"].clone();
     assert_eq!(last["model"], "krea2-hq", "{}", g.logs());
     assert!(last.get("quality").is_none() && last.get("_high_quality").is_none(), "{last}");
-    assert_eq!(last["loras"][1]["name"], "example-style-a");
+    assert_eq!(last["loras"][1]["name"], "example-aster");
     call(4, "qwen-image", "high");
     assert_eq!(g.fake()["last"]["model"], "qwen-image");
 }
@@ -793,7 +799,7 @@ fn chat_attachments_reach_mcp_without_a_put() {
     let edit = listing["result"]["tools"].as_array().unwrap().iter().find(|t| t["name"] == "edit_image").unwrap();
     let a = "data:image/png;base64,iVBORw0KGgpmaXh0dXJl";
     let b = "data:image/png;base64,iVBORw0KGgpzZWNvbmQ=";
-    let mut chat = json!({"model":"swift","messages":[{"role":"user","content":[
+    let mut chat = json!({"model":"textgen","messages":[{"role":"user","content":[
         {"type":"image_url","image_url":{"url":a}},{"type":"image_url","image_url":{"url":b}},
         {"type":"text","text":"Combine them"}]}]});
     let send = |body: &Value| g.post("/v1/chat/completions", body.clone()).json()["received"]["messages"][0]["content"].clone();
@@ -829,7 +835,7 @@ fn mcp_upload_generation_edit_and_presets_use_the_normal_dispatch() {
     assert_eq!(result["status"], "completed", "{generated}");
     let req = &result["result"]["request"];
     assert_eq!((req["model"].as_str(), req["num_inference_steps"].as_i64(), req["seed"].as_i64()), (Some("krea2"), Some(7), Some(0)), "{req}");
-    assert_eq!(req["loras"][0]["name"], "example_style_v1");
+    assert_eq!(req["loras"][0]["name"], "example_detail_v1.0");
     let image = result["result"]["images"][0]["image"].as_str().unwrap();
     let download = g.req("GET", &format!("/mcp/media/{image}"), &[], b"");
     assert_eq!(download.status, 200);
@@ -916,7 +922,7 @@ fn an_engine_run_by_someone_else_is_followed_and_keyed() {
     g.wait_for("listening", |g| g.logs().contains("listening on"));
     assert_eq!(g.engine()["state"], "starting");
     let port = g.port;
-    let held = std::thread::spawn(move || request(port, "POST", "/v1/chat/completions", &[("Authorization", &auth())], br#"{"model":"swift"}"#));
+    let held = std::thread::spawn(move || request(port, "POST", "/v1/chat/completions", &[("Authorization", &auth())], br#"{"model":"textgen"}"#));
     std::thread::sleep(Duration::from_millis(300));
     let mut engine = Command::new(env!("CARGO_BIN_EXE_radman-fake-engine")).arg("--config").arg(s.dir.join("engine.json")).stdout(Stdio::null()).spawn().unwrap();
     let r = held.join().unwrap();
@@ -987,8 +993,8 @@ fn image_modes_are_translated_and_radium_only_fields_refused() {
     // identity_edit by field: the edit LoRA ahead of the request's own stack (or profile).
     let (_, v) = post("/v1/images/generations?trace=1", json!({"model": "krea2", "prompt": "p", "mode": "identity_edit", "lora_profile": "aster"}));
     assert_eq!((v["path"].as_str(), v["received"]["ref_boost"].as_f64()), (Some("/v1/images/edits"), Some(2.0)));
-    assert_eq!(v["received"]["loras"], json!([{"name": "example_edit_v2", "weight": 1.0}, {"name": "example_style_v1", "weight": 1.0},
-                                              {"name": "example-style-a", "weight": 0.8}]));
+    assert_eq!(v["received"]["loras"], json!([{"name": "example_edit_v2", "weight": 1.0}, {"name": "example_detail_v1.0", "weight": 1.0},
+                                              {"name": "example-aster", "weight": 0.8}]));
     let (_, v) = post("/v1/images/edits", json!({"model": "krea2-edit", "prompt": "p", "loras": [{"name": "mine", "weight": 0.5}], "ref_boost": 1.5}));
     assert_eq!(v["received"]["ref_boost"], 1.5);
     assert_eq!(v["received"]["loras"], json!([{"name": "example_edit_v2", "weight": 1.0}, {"name": "mine", "weight": 0.5}]));
@@ -1060,7 +1066,7 @@ fn image_modes_are_translated_and_radium_only_fields_refused() {
     assert!(f.get("mode").is_none() && f.get("variations").is_none() && f.get("steps").is_none(), "{f}");
     assert_eq!((f["num_inference_steps"].as_str(), f["reference_position"].as_str(), f["ref_boost"].as_str()), (Some("4"), Some("aligned"), Some("2.0")));
     assert_eq!(serde_json::from_str::<Value>(f["loras"].as_str().unwrap()).unwrap(),
-               json!([{"name": "example_edit_v2", "weight": 1.0}, {"name": "example_style_v1", "weight": 0.8}]));
+               json!([{"name": "example_edit_v2", "weight": 1.0}, {"name": "example_detail_v1.0", "weight": 0.8}]));
     assert_eq!(v["files"][0]["bytes"], 24);
     let r = edit("/v1/images/edits", &[("model", "krea2"), ("prompt", "x"), ("mode", "identity_edit"), ("loras", "[\"mine:0.5\"]")]);
     assert_eq!(serde_json::from_str::<Value>(r.json()["fields"]["loras"].as_str().unwrap()).unwrap(),
@@ -1104,13 +1110,13 @@ fn unload_and_park_map_to_the_fleets_admin_routes() {
     let admin = || g.fake()["admin"].clone();
     let r = g.control("/api/models/unload/krea2-aster");
     assert_eq!((r.status, &r.json()["stopped"]), (200, &json!(["krea2"])), "{}", r.text());
-    let r = g.control("/manager/park/text-adapter");
-    assert_eq!((r.status, &r.json()["parked"]), (200, &json!(["swift"])), "{}", r.text());
+    let r = g.control("/manager/park/textgen-tools");
+    assert_eq!((r.status, &r.json()["parked"]), (200, &json!(["textgen"])), "{}", r.text());
     assert_eq!(g.control("/manager/unload/qwen-image").json()["results"][0]["state"], "cold");
-    assert_eq!(admin(), json!(["unload krea2", "park swift", "unload qwen-image"]));
-    // Every model the fleet has loaded or parked (the fake's fleet: swift, swift:pi, krea2).
+    assert_eq!(admin(), json!(["unload krea2", "park textgen", "unload qwen-image"]));
+    // Every model the fleet has loaded or parked (the fake's fleet: textgen, textgen:tools, krea2).
     let r = g.req("GET", "/unload", &[], b"");
-    assert_eq!((r.status, &r.json()["stopped"]), (200, &json!(["swift", "swift:pi", "krea2"])), "{}", r.text());
+    assert_eq!((r.status, &r.json()["stopped"]), (200, &json!(["textgen", "textgen:tools", "krea2"])), "{}", r.text());
     assert_eq!(g.control("/api/models/unload").json()["stopped"].as_array().unwrap().len(), 3);
     // The engine's refusals, with its message.
     let r = g.control("/manager/unload/ghost");
@@ -1177,13 +1183,13 @@ fn loras_base_stack_and_edit_profile_without_edit_lora() {
     let mut s = Setup::new("lorabase");
     s.loras = r#"krea2:
   loras:
-    realism: example_style_v1.safetensors
-    openkrea2: example_style_v2.safetensors
+    detail: example_detail_v1.0.safetensors
+    tone: example_tone_e10.safetensors
     edit: example_edit_v2.safetensors
-    aster: example-style-a.safetensors
+    aster: example-aster.safetensors
   base:
-    realism: 1.0
-    openkrea2: 0.8
+    detail: 1.0
+    tone: 0.8
   profiles:
     default: {}
     edit:
@@ -1191,7 +1197,7 @@ fn loras_base_stack_and_edit_profile_without_edit_lora() {
     aster:
       aster: 0.8
     custom:
-      openkrea2: 0.5
+      tone: 0.5
       aster: 0.9
 "#
     .into();
@@ -1225,35 +1231,35 @@ fn loras_base_stack_and_edit_profile_without_edit_lora() {
     g.ready();
 
     let default_base = json!([
-        {"name": "example_style_v1", "weight": 1.0, "base": true},
-        {"name": "example_style_v2", "weight": 0.8, "base": true}
+        {"name": "example_detail_v1.0", "weight": 1.0, "base": true},
+        {"name": "example_tone_e10", "weight": 0.8, "base": true}
     ]);
-    let skye_stack = json!([
-        {"name": "example_style_v1", "weight": 1.0, "base": true},
-        {"name": "example_style_v2", "weight": 0.8, "base": true},
-        {"name": "example-style-a", "weight": 0.8}
+    let aster_stack = json!([
+        {"name": "example_detail_v1.0", "weight": 1.0, "base": true},
+        {"name": "example_tone_e10", "weight": 0.8, "base": true},
+        {"name": "example-aster", "weight": 0.8}
     ]);
     let edit_stack = json!([
-        {"name": "example_style_v1", "weight": 1.0, "base": true},
-        {"name": "example_style_v2", "weight": 0.8, "base": true},
+        {"name": "example_detail_v1.0", "weight": 1.0, "base": true},
+        {"name": "example_tone_e10", "weight": 0.8, "base": true},
         {"name": "example_edit_v2", "weight": 1.0}
     ]);
     let custom_stack = json!([
-        {"name": "example_style_v1", "weight": 1.0, "base": true},
-        {"name": "example_style_v2", "weight": 0.5, "base": true},
-        {"name": "example-style-a", "weight": 0.9}
+        {"name": "example_detail_v1.0", "weight": 1.0, "base": true},
+        {"name": "example_tone_e10", "weight": 0.5, "base": true},
+        {"name": "example-aster", "weight": 0.9}
     ]);
 
     assert_eq!(g.post("/v1/images/generations", json!({"model": "krea2", "prompt": "p"})).json()["received"]["loras"], default_base);
-    assert_eq!(g.post("/v1/images/generations", json!({"model": "krea2-aster", "prompt": "p"})).json()["received"]["loras"], skye_stack);
+    assert_eq!(g.post("/v1/images/generations", json!({"model": "krea2-aster", "prompt": "p"})).json()["received"]["loras"], aster_stack);
     assert_eq!(g.post("/v1/images/generations", json!({"model": "krea2", "prompt": "p", "lora_profile": "custom"})).json()["received"]["loras"], custom_stack);
     let r = g.post("/v1/images/generations", json!({"model": "krea2-edit", "prompt": "p"})).json();
     assert_eq!(r["path"], "/v1/images/edits");
     assert_eq!(r["received"]["loras"], edit_stack);
     assert_eq!(r["received"]["ref_boost"], 2.0);
     // Standalone edit-lora-profile allows switching profile on krea2-edit explicitly.
-    let r_skye_edit = g.post("/v1/images/generations", json!({"model": "krea2-edit", "prompt": "p", "lora_profile": "aster"})).json();
-    assert_eq!(r_skye_edit["received"]["loras"], skye_stack);
+    let r_aster_edit = g.post("/v1/images/generations", json!({"model": "krea2-edit", "prompt": "p", "lora_profile": "aster"})).json();
+    assert_eq!(r_aster_edit["received"]["loras"], aster_stack);
     // Sibling model with lora-section: krea2 and no default lora-profile sends no LoRAs.
     let k = g.post("/v1/images/generations", json!({"model": "kroma-031", "prompt": "p"})).json()["received"].clone();
     assert!(k.get("loras").is_none(), "{k}");
@@ -1273,4 +1279,257 @@ fn loras_base_stack_and_edit_profile_without_edit_lora() {
     let mv = mp.json();
     assert_eq!(serde_json::from_str::<Value>(mv["fields"]["loras"].as_str().unwrap()).unwrap(), edit_stack);
     assert_eq!(mv["fields"]["ref_boost"], "2.0");
+}
+
+#[test]
+fn mcp_krea2_editing_requires_krea2_edit_and_rejects_text_only_presets() {
+    let mut s = Setup::new("krea-mcp-edit");
+    s.mcp_default_image = "krea2-default".into();
+    s.mcp_default_edit = "qwen-image".into();
+    s.engine = json!({"models": [
+        {"id": "krea2", "state": "resident"},
+        {"id": "krea2-hq"},
+        {"id": "qwen-image"},
+        {"id": "esrgan-4x"},
+    ]});
+    s.models = "\
+models:
+  krea2:
+    default-image-size: 768x768
+    image-reference-layout: true
+    capabilities-in: [text, image]
+    capabilities-out: [image]
+    high-quality: krea2-hq
+    lora-profile: default
+    edit-lora-profile: edit
+    edit-ref-boost: 2
+  krea2-hq:
+    listed: false
+    lora-section: krea2
+    lora-profile: default
+    edit-lora-profile: edit
+    edit-ref-boost: 2
+  qwen-image:
+    capabilities-in: [text, image]
+    capabilities-out: [image]
+  esrgan-4x:
+    capabilities-in: [image]
+    capabilities-out: [image]
+".into();
+    s.loras = "\
+krea2:
+  loras:
+    detail: example_detail_v1.0.safetensors
+    tone: example_tone_e10.safetensors
+    edit: example_edit_v2.safetensors
+    aster: example-aster.safetensors
+  base:
+    detail: 1.0
+    tone: 0.8
+  profiles:
+    default: {}
+    edit:
+      edit: 1.0
+    aster:
+      aster: 0.8
+".into();
+    s.routes = "  krea2-default:
+    model: krea2
+    set: {model: krea2}
+  \"krea2-{profile}\":
+    model: krea2
+    for-each: lora-profile
+    skip: [default, edit]
+    defaults: {lora_profile: \"{profile}\"}
+  krea2-edit:
+    model: krea2
+    set: {fake_mcp_image: true, mode: identity_edit}
+  qwen-edit:
+    model: qwen-image
+  qwen-image-mid:
+    model: qwen-image
+    set: {size: \"1024x1024\"}
+  upscale-1.25x:
+    model: esrgan-4x
+    set: {fake_mcp_image: true, size: \"1.25x\"}
+".into();
+    let g = s.start();
+    g.ready();
+
+    let init = g.mcp(json!({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                            "params": {"protocolVersion": "2025-11-25", "clientInfo": {"name": "test", "version": "1"}, "capabilities": {}}})).json();
+    let instr = init["result"]["instructions"].as_str().unwrap();
+    assert!(instr.contains("krea2-edit") && instr.contains("krea2-default"), "{instr}");
+
+    let tools = g.mcp(json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})).json();
+    let arr = tools["result"]["tools"].as_array().unwrap();
+    let gen = &arr[0];
+    let edit = &arr[1];
+    assert_eq!(gen["name"], "generate_image");
+    assert_eq!(edit["name"], "edit_image");
+
+    let edit_ids: Vec<&str> = edit["inputSchema"]["properties"]["model"]["enum"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert_eq!(
+        edit_ids,
+        ["qwen-image", "esrgan-4x", "krea2-edit", "qwen-edit", "qwen-image-mid", "upscale-1.25x"]
+    );
+    for forbidden in ["krea2", "krea2-default", "krea2-aster"] {
+        assert!(!edit_ids.contains(&forbidden), "{forbidden} in {edit_ids:?}");
+    }
+
+    let gen_ids: Vec<&str> = gen["inputSchema"]["properties"]["model"]["enum"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert!(gen_ids.contains(&"krea2-default") && gen_ids.contains(&"krea2-edit"));
+
+    let pic = "data:image/png;base64,iVBORw0KGgpmaXh0dXJl";
+    let before = g.fake()["requests"].as_i64().unwrap();
+    for (tool, model) in [
+        ("edit_image", "krea2-default"),
+        ("edit_image", "krea2"),
+        ("edit_image", "krea2-aster"),
+        ("generate_image", "krea2-default"),
+        ("generate_image", "krea2"),
+    ] {
+        let r = g.mcp(json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {"name": tool, "arguments": {"model": model, "prompt": "edit this", "image": pic}}
+        })).json();
+        assert_eq!(r["result"]["isError"], true, "{tool} {model}: {r}");
+        let err = r["result"]["structuredContent"]["error"].as_str().unwrap();
+        assert!(err.contains("krea2-edit"), "{tool} {model}: {err}");
+    }
+    for upscale_id in ["esrgan-4x", "upscale-1.25x"] {
+        let r = g.mcp(json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {"name": "generate_image", "arguments": {"model": upscale_id, "prompt": "upscale"}}
+        })).json();
+        assert_eq!(r["result"]["isError"], true, "{upscale_id}: {r}");
+        let err = r["result"]["structuredContent"]["error"].as_str().unwrap();
+        assert!(err.contains("requires image input"), "{upscale_id}: {err}");
+    }
+    assert_eq!(g.fake()["requests"].as_i64().unwrap(), before, "rejected calls reached engine");
+
+    let edit_stack = json!([
+        {"name": "example_detail_v1.0", "weight": 1.0, "base": true},
+        {"name": "example_tone_e10", "weight": 0.8, "base": true},
+        {"name": "example_edit_v2", "weight": 1.0}
+    ]);
+
+    let gen_ref = g.mcp(json!({
+        "jsonrpc": "2.0",
+        "id": 5,
+        "method": "tools/call",
+        "params": {"name": "generate_image", "arguments": {"model": "krea2-edit", "prompt": "put her in Paris", "image": pic}}
+    })).json();
+    let req_beside = &gen_ref["result"]["structuredContent"]["result"]["request"];
+    assert_eq!(gen_ref["result"]["structuredContent"]["status"], "completed", "{gen_ref}");
+    assert_eq!(req_beside["reference_position"], "beside");
+    assert_eq!(req_beside["ref_boost"], 2.0);
+    assert_eq!(req_beside["loras"], edit_stack);
+
+    let edit_ref = g.mcp(json!({
+        "jsonrpc": "2.0",
+        "id": 6,
+        "method": "tools/call",
+        "params": {"name": "edit_image", "arguments": {"model": "krea2-edit", "prompt": "change jacket to blue", "image": pic}}
+    })).json();
+    let req_aligned = &edit_ref["result"]["structuredContent"]["result"]["request"];
+    assert_eq!(edit_ref["result"]["structuredContent"]["status"], "completed", "{edit_ref}");
+    assert_eq!(req_aligned["reference_position"], "aligned");
+    assert_eq!(req_aligned["ref_boost"], 2.0);
+    assert_eq!(req_aligned["loras"], edit_stack);
+
+    let up = g.mcp(json!({
+        "jsonrpc": "2.0",
+        "id": 7,
+        "method": "tools/call",
+        "params": {"name": "edit_image", "arguments": {"model": "upscale-1.25x", "prompt": "upscale", "image": pic}}
+    })).json();
+    assert_eq!(up["result"]["structuredContent"]["status"], "completed", "{up}");
+    assert_eq!(up["result"]["structuredContent"]["result"]["request"]["model"], "esrgan-4x");
+    assert_eq!(up["result"]["structuredContent"]["result"]["request"]["size"], "1.25x");
+}
+
+#[test]
+fn https_shares_auth_and_reloads_certificates_atomically() {
+    let mut setup = Setup::new("https");
+    let (port, _) = ports();
+    setup.extra = format!("tls:\n  listen: 127.0.0.1:{port}\n  cert: cert.pem\n  key: key.pem");
+    let generate = || {
+        let out = Command::new("openssl").current_dir(&setup.dir)
+            .args(["req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes",
+                   "-subj", "/CN=localhost", "-addext", "subjectAltName=IP:127.0.0.1",
+                   "-days", "1", "-keyout", "key.pem", "-out", "cert.pem"])
+            .output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    };
+    let https = |ca: &str, authenticated: bool| {
+        let mut cmd = Command::new("curl");
+        cmd.current_dir(&setup.dir)
+            .args(["-q", "--noproxy", "*", "-sS", "--max-time", "5", "--cacert", ca, "-o", "/dev/null", "-w", "%{http_code}"]);
+        if authenticated {
+            cmd.arg("-H").arg(format!("Authorization: {}", auth()));
+        }
+        let out = cmd.arg(format!("https://127.0.0.1:{port}/v1/models")).output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).unwrap()
+    };
+    generate();
+    let g = setup.start();
+    g.ready();
+    assert_eq!(g.get("/v1/models").status, 200);
+    assert_eq!(https("cert.pem", false), "401");
+    assert_eq!(https("cert.pem", true), "200");
+    std::fs::rename(setup.dir.join("cert.pem"), setup.dir.join("old.pem")).unwrap();
+    generate();
+    std::fs::rename(setup.dir.join("cert.pem"), setup.dir.join("new.pem")).unwrap();
+    std::fs::copy(setup.dir.join("old.pem"), setup.dir.join("cert.pem")).unwrap();
+    assert_eq!(g.control("/manager/reload").status, 422);
+    assert_eq!(https("old.pem", true), "200");
+    std::fs::rename(setup.dir.join("new.pem"), setup.dir.join("cert.pem")).unwrap();
+    assert_eq!(g.control("/manager/reload").status, 200);
+    assert_eq!(https("cert.pem", true), "200");
+}
+
+#[test]
+fn decision_alias_shares_fleet_target_without_inheriting_chat() {
+    let mut s = Setup::new("decision");
+    s.models = s.models.replace("scribe:\n", "scribe:\n    capabilities-in: [text, image]\n");
+    s.routes.push_str("  judge:\n    model: scribe\n    decision-only: true\n    set: {decision_weights: true}\n");
+    let g = s.start();
+    g.ready();
+    let card = g.card("judge").unwrap();
+    assert_eq!(card["parent"], "scribe");
+    assert_eq!(card["supported_endpoints"], json!(["/v1/decide"]));
+    assert!(card.get("reasoning_efforts").is_none());
+    let list = g.get("/model/info").json();
+    let info = &list["data"].as_array().unwrap().iter().find(|e| e["model_name"] == "judge").unwrap()["model_info"];
+    assert_eq!(info["mode"], "decision");
+    assert_eq!(info["supports_vision"], true);
+    assert_eq!(info["supported_endpoints"], card["supported_endpoints"]);
+    let body = json!({"model":"judge", "decision_weights":false, "prompt":"literal <lora:example:1>"});
+    assert_eq!(g.post("/v1/chat/completions", body.clone()).status, 400);
+    for path in ["/v1/decide", "/decide", "/v1/decisions", "/v1/systemone"] {
+        for wrong in [json!({}), json!({"model":"scribe"}), json!({"model":"unknown"})] {
+            assert_eq!(g.post(path, wrong).status, 400);
+        }
+        let reply = g.post(path, body.clone()).json();
+        assert_eq!(reply["path"], "/v1/decisions");
+        assert_eq!(reply["received"],
+            json!({"model":"scribe", "decision_weights":true, "prompt":"literal <lora:example:1>"}));
+    }
+    assert_eq!(g.post("/upstream/scribe/v1/decisions", body).status, 400);
 }

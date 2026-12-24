@@ -1,5 +1,5 @@
 From dbb2478aa63b7e0b3df71644a4e391fd7a9cfb04 Mon Sep 17 00:00:00 2001
-From: radman <radman@localhost>
+From: Jagtesh Chadha <27375+jagtesh@users.noreply.github.com>
 Date: Mon, 14 Dec 2026 18:22:21 +0000
 Subject: [PATCH] images: deliver a 1.25x Lanczos reduction from a 4x upscaler
 

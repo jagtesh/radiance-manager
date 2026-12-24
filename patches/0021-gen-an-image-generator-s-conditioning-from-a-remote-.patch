@@ -1,5 +1,5 @@
 From 4c2263ceb6c9907ee7787e69be9e34fcd7d3d0ae Mon Sep 17 00:00:00 2001
-From: Jagtesh Chadha <radman@localhost>
+From: Jagtesh Chadha <27375+jagtesh@users.noreply.github.com>
 Date: Fri, 4 Dec 2026 02:10:34 +0000
 Subject: [PATCH] gen: an image generator's conditioning from a remote text
  encoder (--image-encoder-url)
@@ -373,7 +373,7 @@ index 00000000..6c0095d4
 @@ -0,0 +1,34 @@
 +/* remote.h -- an image generator's conditioning made by a remote text encoder.
 + *
-+ * A container may carry the generator without its conditioning network (radium's Mac-side
++ * A container may carry the generator without its conditioning network (held by remote
 + * encoders: Krea 2's Qwen3-VL taps, MOSS-Image's and Qwen-Image's language models). With
 + * --image-encoder-url the server sends each prompt there and the rows that come back ride in the
 + * request (Branch::ext) to the plugin's `ext_cond` buffer, written before the branch's COND pass;

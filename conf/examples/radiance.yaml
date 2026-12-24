@@ -1,0 +1,29 @@
+# radiance.yaml -- the engine's settings (upstream/docs/MULTIMODEL.md, upstream/docs/GUIDE.md).
+# Copy to conf/radiance.yaml. Every model name and path here is an example; the memory and context
+# limits are placeholders to set for your card.
+
+server:
+  host: 127.0.0.1                       # loopback only: clients talk to the gateway
+  port: 8001
+  # Radman's kernel libraries go before the engine's own.
+  kernels: libradium,libradzaya,libradnanbeige,libr4d,libgeneric,libavx,libref
+
+cards: all
+
+models:
+  example-chat:
+    model: /path/to/models/example-chat.rad
+    max-model-len: 32768
+    max-num-seqs: 4
+    kv-cache-dtype: i8
+
+  example-image:
+    model: /path/to/models/example-image.rad
+    max-num-seqs: 1
+    lora-dir: /path/to/models/loras
+    max-loras: 2
+    max-lora-rank: 128
+    # A container without its text encoder or VAE encoder reads them from another machine:
+    # image-encoder-url: http://encoder.example:8199/encode
+    # image-vae-url: http://encoder.example:8199/vae
+    # image-vae-sha256: <SHA-256 of the VAE weights>

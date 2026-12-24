@@ -1,5 +1,5 @@
 From 88fbb8ec95d3e4df480803bc3126e85e89340fd4 Mon Sep 17 00:00:00 2001
-From: radman <radman@localhost>
+From: Jagtesh Chadha <27375+jagtesh@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 23:06:39 +0000
 Subject: [PATCH] gen: reset Ideogram work buffers and newly assigned lanes per
  request

@@ -1,5 +1,5 @@
 From 4cc31829edead67f0bf0950e99a1d055d2e73a28 Mon Sep 17 00:00:00 2001
-From: radman <radman@localhost>
+From: Jagtesh Chadha <27375+jagtesh@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 21:13:49 +0000
 Subject: [PATCH] images: keep valid Qwen Image canvases stable on auto edits
 

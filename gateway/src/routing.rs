@@ -18,6 +18,7 @@ pub struct Target {
     pub name: String,
     pub description: String,
     pub listed: bool,
+    pub decision_only: bool,
     /// The model an MCP call asking quality "high" goes to instead (gateway.yaml `high-quality`).
     pub high_quality: Option<String>,
     /// gateway.yaml routes: `refuse`: nonempty, every request to the ID is refused with it.
@@ -35,6 +36,7 @@ impl Target {
             description: String::new(),
             listed: true,
             high_quality: cfg.high_quality(id).map(String::from),
+            decision_only: false,
             refuse: String::new(),
         }
     }
@@ -83,7 +85,7 @@ pub struct Routes {
 impl Routes {
     pub fn new(cfg: &Config) -> Routes {
         let mut r = Routes::default();
-        for (id, Route { model, params, name, description, listed, refuse }) in &cfg.routes {
+        for (id, Route { model, params, name, description, listed, decision_only, refuse }) in &cfg.routes {
             let (params, kind) = if params.is_empty() { (None, IdKind::Alias) } else { (Some(params.clone()), IdKind::Preset) };
             let t = Target {
                 model: model.clone(),
@@ -93,6 +95,7 @@ impl Routes {
                 description: description.clone(),
                 listed: *listed,
                 high_quality: cfg.high_quality(model).map(String::from),
+                decision_only: *decision_only,
                 refuse: refuse.clone(),
             };
             r.ids.insert(id.clone(), t);
@@ -475,9 +478,9 @@ mod tests {
              \x20 krea2-aster:\n    model: krea2\n    defaults: {lora_profile: aster}\n\
              \x20 krea2-mid:\n    model: krea2\n    set: {size: \"1024x1024\"}\n\
              \x20 krea2-best:\n    model: krea2\n    set: {quality: high}\n\
-             \x20 swift-nothink:\n    model: swift\n\
+             \x20 textgen-nothink:\n    model: textgen\n\
              \x20   set: {temperature: 0.7, chat_template_kwargs: {enable_thinking: false}, reasoning_effort: none}\n\
-             \x20 text-adapter:\n    model: swift\n    defaults: {temperature: 0.8}\n    set: {model: \"swift:pi\"}\n\
+             \x20 textgen-tools:\n    model: textgen\n    defaults: {temperature: 0.8}\n    set: {model: \"textgen:tools\"}\n\
              \x20 qwen-edit:\n    model: qwen-image\n",
         )
         .unwrap();
@@ -497,17 +500,17 @@ mod tests {
         let r = Routes::new(&c);
         assert_eq!(r.resolve("qwen-edit").unwrap().kind, IdKind::Alias);
         assert_eq!(r.resolve("krea2-aster").unwrap().kind, IdKind::Preset);
-        assert_eq!(r.target(&c, "swift").kind, IdKind::Model);
-        let (t, v) = route(&c, json!({"model": "swift-nothink", "temperature": 1.3, "chat_template_kwargs": {"x": 1}, "seed": 4}), false);
-        assert_eq!(t.model, "swift");
-        assert_eq!(v, json!({"model": "swift", "temperature": 0.7, "chat_template_kwargs": {"enable_thinking": false}, "seed": 4, "reasoning_effort": "none"}));
+        assert_eq!(r.target(&c, "textgen").kind, IdKind::Model);
+        let (t, v) = route(&c, json!({"model": "textgen-nothink", "temperature": 1.3, "chat_template_kwargs": {"x": 1}, "seed": 4}), false);
+        assert_eq!(t.model, "textgen");
+        assert_eq!(v, json!({"model": "textgen", "temperature": 0.7, "chat_template_kwargs": {"enable_thinking": false}, "seed": 4, "reasoning_effort": "none"}));
         // `key?`: set only when absent; a default profile never joins explicit LoRAs.
         assert_eq!(route(&c, json!({"model": "krea2-aster"}), false).1, json!({"model": "krea2", "lora_profile": "aster"}));
         assert_eq!(route(&c, json!({"model": "krea2-aster", "lora_profile": "x"}), false).1["lora_profile"], "x");
         assert_eq!(route(&c, json!({"model": "krea2-aster", "loras": ["a"]}), false).1, json!({"model": "krea2", "loras": ["a"]}));
         // An adapter of the same engine through set.model, the target still its base model.
-        let (t, v) = route(&c, json!({"model": "text-adapter"}), false);
-        assert_eq!((t.model.as_str(), v["model"].as_str(), v["temperature"].as_f64()), ("swift", Some("swift:pi"), Some(0.8)));
+        let (t, v) = route(&c, json!({"model": "textgen-tools"}), false);
+        assert_eq!((t.model.as_str(), v["model"].as_str(), v["temperature"].as_f64()), ("textgen", Some("textgen:tools"), Some(0.8)));
         // An alias: the name only; an unknown id goes to the engine as it is.
         assert_eq!(route(&c, json!({"model": "qwen-edit", "n": 1}), false).1, json!({"model": "qwen-image", "n": 1}));
         assert_eq!(route(&c, json!({"model": "nope"}), false).1, json!({"model": "nope"}));
@@ -652,7 +655,7 @@ mod tests {
     #[test]
     fn routing_upstream_paths_and_refused_paths_in_every_spelling() {
         assert_eq!(split_upstream("/upstream/qwen-edit/v1/images/edits"), Some(("qwen-edit".into(), "/v1/images/edits".into())));
-        assert_eq!(split_upstream("/upstream/swift"), Some(("swift".into(), "/".into())));
+        assert_eq!(split_upstream("/upstream/textgen"), Some(("textgen".into(), "/".into())));
         assert_eq!(split_upstream("/upstream/a%2Fb/health"), Some(("a/b".into(), "/health".into())));
         assert_eq!(split_upstream("/upstream//x"), None);
         assert_eq!(split_upstream("/v1/models"), None);

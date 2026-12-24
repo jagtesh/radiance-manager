@@ -4,8 +4,7 @@ Date: Fri, 4 Dec 2026 03:00:11 +0000
 Subject: [PATCH] lora: krea2_lokr_mx, a full-factor LoKr through its site's
  MXFP4 GEMM (--lora-fast)
 
-The exact LoKr path runs B shrinks a module on the LoRA rows: krea2's default stack denoises in
-15.5 s at 768x768 against 2.9 s without it. With --lora-fast on (off by default), a module whose
+The exact LoKr path runs B shrinks a module on the LoRA rows: slow for a generator. With --lora-fast on (off by default), a module whose
 site is gemm_nt_q at mxfp4a8 over an e4m3 activation scaled per (row, group), with E whole groups,
 E % 64 == 0 and C % 16 == 0, instead runs:
 
@@ -15,12 +14,6 @@ E % 64 == 0 and C % 16 == 0, instead runs:
 - W2 encoded to OCP-MXFP4 when the stack loads (lora/mxfp4.cpp, from radium) and laid out by that
   GEMM's relayout hook, one module a worker;
 - the same lokr_mix, reading U as bf16.
-
-Any other site keeps the exact path (krea2: 36 of 288 sites, the bf16 refiner blocks and the
-1728-wide text-fusion down projections). W2 loses MXFP4's rounding, so this is not exact: the
-default stack lands 34.7 dB from the exact picture (radium's own fast path, which also runs its
-LoRAs through fp8, lands 33.6 dB). Default stack 768x768 8 steps: denoise 5.50 s against the
-exact 15.5 s and radium's fast 5.13 s.
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 Radman: carry
@@ -528,7 +521,7 @@ index 00000000..fab9233c
 +constexpr float kMag[8] = { 0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f };
 +
 +/* Compiled for AVX2 + FMA as well and picked at load: the encode runs over every LoKr factor a
-+ * stack switch loads (hundreds of millions of elements for Krea2's base LoRA), and the core's
++ * stack switch loads (hundreds of millions of elements for a large Krea2 adapter), and the core's
 + * baseline is SSE2. */
 +#if defined(__x86_64__) && defined(__GNUC__) && !defined(__clang__)
 +#define RAD_MX_CLONES __attribute__((target_clones("arch=haswell", "default"), optimize("O3")))

@@ -1,5 +1,5 @@
 From b2ca3679cd35c0430dbf47507aca456fdde374c0 Mon Sep 17 00:00:00 2001
-From: radman <radman@localhost>
+From: Jagtesh Chadha <27375+jagtesh@users.noreply.github.com>
 Date: Mon, 14 Dec 2026 13:49:13 +0000
 Subject: [PATCH] paging: cache Krea and Qwen Image weights in spare host RAM
 

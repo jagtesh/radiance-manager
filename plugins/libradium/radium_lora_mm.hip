@@ -7,10 +7,8 @@
  * at a time), so the bytes are libr4d's. What differs is the read-modify-write of y, which is most
  * of the op's cost: libr4d's lanes update y straight from the WMMA's fragments, eight columns of
  * sixteen rows a wave (32-byte pieces of 16 rows). Here the accumulators go through LDS 32 rows at
- * a time and each wave updates whole 512-byte runs of a row: Krea 2's gate|up expand (about 2400
- * rows x 32768 columns at R 80) 1.86 -> 1.28 ms, a rank-32 LoRA's whole expand 90 -> 64 ms a step
- * at 768x768, the pictures bit for bit libr4d's. Still about half the card's bandwidth on y; the
- * staging of B[s] and t between the updates is the rest. bf16 y only; the other dtypes stay
+ * a time and each wave updates whole 512-byte runs of a row, the result bit for bit libr4d's.
+ * bf16 y only; the other dtypes stay
  * libr4d's.
  * Every multiply-add rounds twice (-ffp-contract=off, rad_add_plugin).
  */

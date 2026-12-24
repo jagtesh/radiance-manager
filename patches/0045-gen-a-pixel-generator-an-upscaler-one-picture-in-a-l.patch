@@ -27,7 +27,6 @@ image_upscale (the factor).
 Tests: gen_test (a nearest-neighbour stand-in comes back as the whole picture's upscale whatever
 the cut; alpha kept; oversize, wrong tile output and cancel refused), build_test (layout 3
 declares, and is refused with a short or u8 output, an overlap of half the tile, 4 channels).
-Live: plugins/esrgan's three models, bit-identical to radium (docs/results/upscalers.md).
 
 Radman: candidate
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>

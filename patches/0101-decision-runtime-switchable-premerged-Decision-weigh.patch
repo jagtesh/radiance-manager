@@ -1,0 +1,740 @@
+From 40bf2c373f98141e9becfc35589d6ddc65fc51a8 Mon Sep 17 00:00:00 2001
+From: Jagtesh Chadha <27375+jagtesh@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 12:32:24 +0000
+Subject: [PATCH 101/103] decision: runtime-switchable premerged Decision
+ weight sidecar (--decision-sidecar)
+
+One resident model serves base and Decision requests. --decision-sidecar FILE names a container
+of premerged Decision weights in the model's own names, encodings and shapes; each rank copies
+only those entries onto its card beside the model's (Engine::decision_bind, bytes held out of the
+VRAM plan) and hands the addresses to its Ctx (Ctx::set_alt_weights). Ctx::resolve_weight answers
+the alternate address while the Decision set is selected; the selection is keyed into recorded
+passes (pass_key) so a graph recorded on one set never plays on the other. Weights read through a
+weight table, relaid/converted/aliased weights, host-kernel weights, fp8 merge-pool weights,
+routed experts and --tp > 1 are refused at startup rather than served silently on base values.
+
+Request::decision_weights (default false) selects the set per request. The scheduler builds each
+step from one set (StepPlan::decision_weights), alternating per step when both have work; a
+Decision step is never issued ahead and its rows are never drafted. The rank thread selects the
+set only for the released trunk pass (drafter and encoder passes read base weights). Decision
+KV and linear-state snapshots key under a span salted with the sidecar's content fingerprint
+(media_keys/PCBinding::decision_salt), and are never handed over by disaggregated prefill.
+A Decision request is refused without a sidecar, for embeddings and for parcel hand-offs.
+
+--decision-model ALIAS (Config::decision_model) is a label for the server to serve Decision
+requests under; the engine reads nothing by it.
+
+Radman: candidate
+---
+ core/config.cpp          |   8 ++
+ core/engine.cpp          |  10 +++
+ core/engine.h            |  15 ++++
+ core/engine_bringup.cpp  | 175 ++++++++++++++++++++++++++++++++++++++-
+ core/engine_disagg.cpp   |   2 +-
+ core/rad_core.h          |  16 ++++
+ core/runtime/ctx.cpp     |   2 +
+ core/runtime/ctx.h       |  15 ++++
+ core/runtime/issue.cpp   |  19 +++++
+ core/sched/batch.h       |   4 +
+ core/sched/mem_iface.h   |  31 +++++--
+ core/sched/scheduler.cpp |  43 +++++++++-
+ core/sched/scheduler.h   |   3 +
+ tests/config_test.cpp    |   1 +
+ 14 files changed, 331 insertions(+), 13 deletions(-)
+
+diff --git a/core/config.cpp b/core/config.cpp
+index 21551631a..c84f0ad11 100644
+--- a/core/config.cpp
++++ b/core/config.cpp
+@@ -1851,6 +1851,14 @@ const std::vector<ConfigOpt>& config_opts() {
+                 "a second container whose entries replace the model container's\n"
+                 "of the same name and logical shape, in another encoding\n"
+                 "(rad-sidecar writes one). Empty (default): none", &Config::weight_sidecar, "none"),
++        opt_str("--decision-sidecar", "FILE",
++                "a container of premerged Decision weights (same names, encodings\n"
++                "and shapes as the model's entries it replaces), held on the card\n"
++                "beside the model's and run for requests that ask for them, one\n"
++                "weight set a step. Empty (default): none", &Config::decision_sidecar, "none"),
++        opt_str("--decision-model", "ALIAS",
++                "the model name decision requests are served under (a label; with\n"
++                "--decision-sidecar). Empty (default): none", &Config::decision_model, "none"),
+         opt_str("--expert-profile", "FILE",
+                 "rank the expert plane by this radiance-expert-stats JSON's `decode`\n"
+                 "                                    counts instead of the container's activation profile, which is\n"
+diff --git a/core/engine.cpp b/core/engine.cpp
+index 1838ac720..189e32e3f 100644
+--- a/core/engine.cpp
++++ b/core/engine.cpp
+@@ -1249,6 +1249,7 @@ Engine::~Engine() {
+               cfg_.served_model_name.c_str());
+     export_ev_pool_.clear();
+     depth_log_stats("final");
++    decision_free();   /* --decision-sidecar's copies; streams drained above */
+     /* The control vector's per-rank direction copies. Uploaded at declare, outside any arena, so
+      * nothing else frees them; each rank's copy is freed with that rank's device bound, since the
+      * allocator is per device. */
+@@ -1690,7 +1691,12 @@ void Engine::rank_loop(int index) {
+              * more later. An encoder pass is not a step of the token stream. */
+             if (xstats_ && what != kIssueSampler && b->enc == 0)
+                 if (XsTally* xs = xstats_->tally(index)) xs->issued(*b);
++            /* The weight set (--decision-sidecar): a released trunk pass of a Decision step
++             * reads the Decision weights; every other pass (drafter, encoder) the model's. */
++            r.ctx.select_alt_weights(what != kIssueSampler && b->draft_pass == 0 && b->enc == 0 &&
++                                     step_alt_.load(std::memory_order_acquire));
+             int s = what == kIssueSampler ? RAD_OK : r.ctx.run_step(b);
++            r.ctx.select_alt_weights(false);
+             if (s < 0) {
+                 RAD_ERR("rank %d step %d: %s", index, b->step, r.ctx.step_error());
+                 step_status_.store(s, std::memory_order_release);
+@@ -2209,6 +2215,7 @@ int Engine::step_loop() {
+             if (const int ps = prepare_release(b); ps < 0) return fail_loop(ps);
+             /* An embedding program has no sampler to issue behind its pass. */
+             issue_what_.store(embedding_ ? kIssueModel : kIssueAll, std::memory_order_release);
++            step_alt_.store(plan.decision_weights, std::memory_order_release);
+             step_batch_.store(b, std::memory_order_release);
+             barrier_->arrive_and_wait();      /* release the ranks */
+             {
+@@ -2222,6 +2229,7 @@ int Engine::step_loop() {
+                 build_cv_.notify_all();
+             }
+             barrier_->arrive_and_wait();      /* wait for them */
++            step_alt_.store(false, std::memory_order_release);
+         } else {
+             /* The forward pass was issued ahead and the previous step has now committed, so the
+              * sampler is staged from the correct state and its chain queued behind the running
+@@ -4337,6 +4345,8 @@ int Engine::serve(std::unique_ptr<StallWatch> watch) {
+      * without it, or the other way round. Zero with no vector loaded, and then every chain hashes
+      * exactly as it did before the feature existed. */
+     static_cast<PCBinding<PrefixCache>*>(pc_iface_.get())->salt_id = cvec_salt_;
++    /* Likewise the Decision sidecar's (Request::decision_weights); zero without one. */
++    static_cast<PCBinding<PrefixCache>*>(pc_iface_.get())->decision_salt = decision_salt_;
+     /* The restore path, installed only when the tiers are on. The scheduler calls it before the
+      * admission lookup without knowing about tiers, so it is a callable rather than an include in
+      * core/sched.
+diff --git a/core/engine.h b/core/engine.h
+index 6a920799c..2b64f97f9 100644
+--- a/core/engine.h
++++ b/core/engine.h
+@@ -478,6 +478,18 @@ private:
+      * planes. Null when none is given (open_weight_sidecar). */
+     std::unique_ptr<RadFile> side_;
+     int open_weight_sidecar();
++    /* --decision-sidecar FILE: premerged Decision weights, a container whose entries stand for
++     * the model's of the same name, encoding and shape (open_decision_sidecar). Each rank copies
++     * them onto its card beside the model's own (decision_bind) and its Ctx reads them for a step
++     * of Decision requests (Ctx::select_alt_weights, StepPlan::decision_weights). Only those
++     * weights are held twice: one model stays resident. Null without the flag. */
++    std::unique_ptr<RadFile> decision_;
++    int64_t decision_bytes_ = 0;                    /* the entries' bytes, held out of the plan */
++    uint64_t decision_salt_ = 0;                    /* its identity in the prefix cache's keys */
++    std::vector<std::vector<void*>> decision_mem_;  /* per rank, the allocations decision_bind made */
++    int open_decision_sidecar();
++    int decision_bind(Rank& r);
++    void decision_free();
+     /* The source rad_weight_encoding answers from: container entries (or a sidecar's in their
+      * place) or checkpoint tensors. */
+     WeightSourceFn sources() const;
+@@ -732,6 +744,9 @@ private:
+     /* The release point. Width is tp + 1: the scheduler thread also takes part. */
+     std::unique_ptr<RankBarrier>  barrier_;
+     std::atomic<const RadBatch*>  step_batch_{nullptr};
++    /* The released trunk pass runs on the Decision weights (StepPlan::decision_weights): read by
++     * each rank before it issues the pass (rank_loop), false for every other release. */
++    std::atomic<bool>             step_alt_{false};
+     /* What a release asks the ranks to issue: the forward pass and its sampler (kIssueAll), the
+      * forward pass alone (kIssueModel: the next step's, issued before this one is read back), or
+      * that pass's sampler alone (kIssueSampler, once the host has committed its inputs). Every
+diff --git a/core/engine_bringup.cpp b/core/engine_bringup.cpp
+index 6d4ea8417..64d70ad0a 100644
+--- a/core/engine_bringup.cpp
++++ b/core/engine_bringup.cpp
+@@ -982,10 +982,175 @@ int Engine::open_weight_sidecar() {
+     return RAD_OK;
+ }
+ 
++/* --decision-sidecar: premerged Decision weights for the one resident model. Unlike
++ * --weight-sidecar, which replaces entries at load, these are held beside the model's and chosen
++ * per step (Request::decision_weights). Each entry must be one the model holds (by name, after
++ * --weight-sidecar) in the same encoding and shape, so the bytes drop into the place the
++ * model's own weight's kernel reads: the sidecar changes values, never layouts. Checked here
++ * against the container, and per declared weight in decision_bind. Refused for a checkpoint,
++ * for a routed expert's entry, and under tensor parallelism (a rank's share would need the
++ * load's shard walk). */
++int Engine::open_decision_sidecar() {
++    decision_.reset();
++    decision_bytes_ = 0;
++    decision_salt_ = 0;
++    if (cfg_.decision_sidecar.empty()) return RAD_OK;
++    const char* path = cfg_.decision_sidecar.c_str();
++    if (!file_) {
++        RAD_ERR("--decision-sidecar %s: it stands for entries of a .rad container, and %s is a "
++                "checkpoint", path, cfg_.model.c_str());
++        return RAD_E_INVAL;
++    }
++    if (cfg_.tp > 1) {
++        RAD_ERR("--decision-sidecar %s: served on one card only (--tp %d)", path, cfg_.tp);
++        return RAD_E_INVAL;
++    }
++    auto side = std::make_unique<RadFile>();
++    RAD_TRY(side->open(path));
++    const std::string a_side = side->str(side->header().arch_id), a_main = file_->str(file_->header().arch_id);
++    if (a_side != a_main) {
++        RAD_ERR("--decision-sidecar %s: its architecture is '%s', the container's '%s'", path,
++                a_side.c_str(), a_main.c_str());
++        return RAD_E_FORMAT;
++    }
++    if (side->entry_count() <= 0) {
++        RAD_ERR("--decision-sidecar %s holds no entries", path);
++        return RAD_E_FORMAT;
++    }
++    int64_t bytes = 0;
++    for (int64_t i = 0; i < side->entry_count(); ++i) {
++        const RadFileEntry& d = side->entry(i);
++        const std::string name = side->str(d.name);
++        const RadFile* of = side_ && side_->find(name) ? side_.get() : file_.get();
++        const RadFileEntry* m = of->find(name);
++        if (!m) {
++            RAD_ERR("--decision-sidecar %s: '%s' is not an entry of %s", path, name.c_str(), cfg_.model.c_str());
++            return RAD_E_NOTFOUND;
++        }
++        if (d.expert >= 0 || m->expert >= 0) {
++            RAD_ERR("--decision-sidecar %s: '%s' is a routed expert's weight; a Decision sidecar "
++                    "replaces only weights an op names directly", path, name.c_str());
++            return RAD_E_INVAL;
++        }
++        bool same = d.rank == m->rank && rad_enc_equal(&side->encoding(d), &of->encoding(*m));
++        for (uint32_t k = 0; same && k < d.rank && k < RAD_MAX_RANK; ++k) same = d.shape[k] == m->shape[k];
++        if (!same) {
++            char e1[160], e2[160];
++            rad_enc_format(&side->encoding(d), e1, sizeof e1);
++            rad_enc_format(&of->encoding(*m), e2, sizeof e2);
++            RAD_ERR("--decision-sidecar %s: '%s' is a rank-%u %s weight there and a rank-%u %s one in "
++                    "the model; Decision weights are premerged in the model's own encoding and shape",
++                    path, name.c_str(), (unsigned)d.rank, e1, (unsigned)m->rank, e2);
++            return RAD_E_FORMAT;
++        }
++        bytes += (int64_t)d.bytes;
++    }
++    RAD_INFO("decision sidecar: %lld entries, %s, held on the card beside the model's and run for "
++             "Decision requests%s%s (--decision-sidecar %s)", (long long)side->entry_count(),
++             humanb(bytes).c_str(), cfg_.decision_model.empty() ? "" : " as ",
++             cfg_.decision_model.c_str(), path);
++    /* The identity its KV keys under (PCBinding::decision_salt): the file's content
++     * fingerprint, FNV-1a, stable across restarts and builds. Never 0, which means none. */
++    {
++        const std::string fp = rad_container_fingerprint(*side);
++        uint64_t h = 0xcbf29ce484222325ull;
++        for (unsigned char c : fp) { h ^= c; h *= 0x100000001b3ull; }
++        decision_salt_ = h ? h : 1;
++    }
++    decision_bytes_ = bytes;
++    decision_ = std::move(side);
++    return RAD_OK;
++}
++
++/* Rank `r`'s copy of the Decision weights, after its Ctx is prepared: each declared weight whose
++ * source the sidecar holds gets a card allocation of its stored bytes, filled from the sidecar's
++ * plane, and the Ctx is handed the addresses (Ctx::set_alt_weights), which win over wherever the
++ * planner put the model's own copy. Only a weight stored as the plane is (no relayout, widening,
++ * row order or alias), read by a card's kernel, and not served by --lora-fast fp8's merge pool can
++ * take another address: anything else is refused rather than served silently on the base's
++ * values. Every sidecar entry must be bound by some weight. */
++int Engine::decision_bind(Rank& r) {
++    if (!decision_) return RAD_OK;
++    if (decision_mem_.size() < ranks_.size()) decision_mem_.resize(ranks_.size());
++    std::vector<void*>& mem = decision_mem_[(size_t)r.index];
++    const Program& P = r.program;
++    std::vector<void*> alt(P.weights.size(), nullptr);
++    std::vector<char> used((size_t)decision_->entry_count(), 0);
++    const char* path = cfg_.decision_sidecar.c_str();
++    RadStream s = nullptr;
++    RAD_TRY(rad_stream_create(&s, 0));
++    int rc = RAD_OK;
++    int64_t n_bound = 0, bound_bytes = 0;
++    for (size_t i = 1; i < P.weights.size() && rc == RAD_OK; ++i) {
++        const WeightInfo& w = P.weights[i];
++        const RadFileEntry* d = w.source.empty() ? nullptr : decision_->find(w.source);
++        if (!d) continue;
++        used[(size_t)(d - &decision_->entry(0))] = 1;
++        if (!w.identity || w.widen || w.narrow || !w.row_order.empty() || w.alias_of != 0 ||
++            w.n_sel != 1 || w.replaced_fp8 || w.site == Site::Host) {
++            RAD_ERR("--decision-sidecar %s: '%s' (from '%s') is %s; a Decision weight takes the "
++                    "place of a weight a card's kernel reads as its plane", path, w.name.c_str(),
++                    w.source.c_str(),
++                    w.replaced_fp8 ? "served by --lora-fast fp8's merge pool"
++                    : w.site == Site::Host ? "read by a host kernel"
++                                           : "relaid, converted or sliced at load");
++            rc = RAD_E_INVAL;
++            break;
++        }
++        if (!rad_enc_equal(&decision_->encoding(*d), &w.enc)) {
++            RAD_ERR("--decision-sidecar %s: '%s' is in another encoding than the model serves '%s' in",
++                    path, w.source.c_str(), w.name.c_str());
++            rc = RAD_E_FORMAT;
++            break;
++        }
++        const RadFilePlane& p = decision_->plane(*d, w.sel[0]);
++        if ((int64_t)p.bytes != w.stored_bytes) {
++            RAD_ERR("--decision-sidecar %s: '%s' has %lld bytes in its plane, the model's '%s' %lld",
++                    path, w.source.c_str(), (long long)p.bytes, w.name.c_str(), (long long)w.stored_bytes);
++            rc = RAD_E_FORMAT;
++            break;
++        }
++        void* dst = rad_dev_alloc(w.stored_bytes, RAD_MEM_DEVICE);
++        if (!dst) {
++            RAD_ERR("--decision-sidecar %s: rank %d could not allocate %s for '%s'", path, r.index,
++                    humanb(w.stored_bytes).c_str(), w.name.c_str());
++            rc = RAD_E_NOMEM;
++            break;
++        }
++        mem.push_back(dst);
++        rc = rad_memcpy_async(dst, decision_->data(p), w.stored_bytes, s);
++        if (rc == RAD_OK) rc = rad_stream_sync(s);   /* the mapping's pages, one weight at a time */
++        alt[i] = dst;
++        ++n_bound;
++        bound_bytes += w.stored_bytes;
++    }
++    rad_stream_destroy(s);
++    RAD_TRY(rc);
++    for (int64_t i = 0; i < decision_->entry_count(); ++i)
++        if (!used[(size_t)i]) {
++            RAD_ERR("--decision-sidecar %s: no declared weight reads '%s'; the model would serve it "
++                    "unchanged", path, decision_->str(decision_->entry(i).name));
++            return RAD_E_INVAL;
++        }
++    RAD_TRY(r.ctx.set_alt_weights(std::move(alt)));
++    RAD_INFO("decision sidecar: rank %d holds %lld weights, %s, beside the model's", r.index,
++             (long long)n_bound, humanb(bound_bytes).c_str());
++    return RAD_OK;
++}
++
++void Engine::decision_free() {
++    for (size_t i = 0; i < decision_mem_.size() && i < ranks_.size(); ++i) {
++        if (decision_mem_[i].empty() || !ranks_[i] || rad_dev_set(ranks_[i]->device) < 0) continue;
++        for (void* p : decision_mem_[i]) rad_dev_free(p, RAD_MEM_DEVICE);
++        decision_mem_[i].clear();
++    }
++}
++
+ int Engine::read_metadata() {
+     if (!is_container(cfg_.model)) {
+         RAD_TRY(read_checkpoint_metadata());
+-        return open_weight_sidecar();   /* --weight-sidecar: refused for a checkpoint; nothing when empty */
++        RAD_TRY(open_weight_sidecar());   /* --weight-sidecar: refused for a checkpoint; nothing when empty */
++        return open_decision_sidecar();   /* likewise --decision-sidecar */
+     }
+     file_ = std::make_unique<RadFile>();
+     RAD_TRY(file_->open(cfg_.model.c_str()));
+@@ -1053,7 +1218,8 @@ int Engine::read_metadata() {
+              meta_.name && *meta_.name ? meta_.name : "(unnamed)",
+              meta_.arch_id, meta_.quant && *meta_.quant ? meta_.quant : "bf16",
+              (long long)meta_.n_layers, (long long)meta_.n_ctx_train);
+-    return open_weight_sidecar();   /* --weight-sidecar; empty = RAD_OK, nothing opened */
++    RAD_TRY(open_weight_sidecar());   /* --weight-sidecar; empty = RAD_OK, nothing opened */
++    return open_decision_sidecar();   /* --decision-sidecar; likewise */
+ }
+ 
+ /* A checkpoint served directly (spec §4.3): config.json or the GGUF header is the metadata, read
+@@ -2583,7 +2749,9 @@ int Engine::plan() {
+          * claiming its bytes back keeps a deployment that offers a vector planning against the
+          * same card as one that does not (VramFacts::held_out). */
+         const int64_t cvec_bytes = control_vector_device_bytes(cvec_);
+-        for (VramFacts& f : facts) f.held_out = cvec_bytes;
++        /* The Decision sidecar's copies too (decision_bind), allocated after load beside the
++         * model's weights: only the weights it replaces, never a second model. */
++        for (VramFacts& f : facts) f.held_out = cvec_bytes + decision_bytes_;
+         /* In a fleet of several models the fleet grants this engine its part of each card
+          * (fleet/broker.h); everything after splits the grant as it would the card. The free
+          * reading is taken again after the grant, since making room changed it. */
+@@ -3562,6 +3730,7 @@ int Engine::start() {
+                 (void)dev_vmem_trim(r->device);
+             RAD_TRY(r->ctx.init(d));
+         }
++        RAD_TRY(decision_bind(*r));   /* --decision-sidecar; nothing without it */
+ 
+         /* The mover orders every transfer against the kernels reading its slot via an event on the
+          * compute stream (Mover::record_gate), which exists only after Ctx::init. Bound even for a
+diff --git a/core/engine_disagg.cpp b/core/engine_disagg.cpp
+index 3581a0d5f..de1682398 100644
+--- a/core/engine_disagg.cpp
++++ b/core/engine_disagg.cpp
+@@ -934,7 +934,7 @@ void Engine::handoff_import(const Request& req) {
+     }
+     /* The chain is keyed by the tokens and by whatever else changes what a block holds (an
+      * adapter, a control vector, a picture). The prefill end computed plain text. */
+-    if (req.lora_uid != 0 || req.media || req.sp.use_control_vector) return;
++    if (req.lora_uid != 0 || req.media || req.sp.use_control_vector || req.decision_weights) return;
+     const int64_t n = p.end_entry(), e0 = p.first_entry();
+     const int64_t tail_e0 = p.p2p_streaming ? p.tail_first_entry : e0;
+     if (n <= 0 || p.n_tokens != n * pc.block_size() || p.n_tokens >= (int64_t)req.prompt.size())
+diff --git a/core/rad_core.h b/core/rad_core.h
+index 27fbc27f1..c820c9871 100644
+--- a/core/rad_core.h
++++ b/core/rad_core.h
+@@ -1033,6 +1033,14 @@ struct Request {
+      * The request still samples the one token max_tokens allows; the caller discards it. */
+     std::shared_ptr<TokenScores> token_scores;
+ 
++    /* Run this request on the Decision sidecar's premerged weights (--decision-sidecar,
++     * Engine::decision_bind) instead of the base model's. One resident model serves both: the
++     * sidecar holds only the weights it replaces, and a step runs on one weight set, so the
++     * scheduler never puts a request of each set in the same step (StepPlan::decision_weights).
++     * Its KV is keyed apart from the base's in the prefix cache (media_keys). Refused at
++     * submission by an engine without a sidecar. False: the base model, as before. */
++    bool                 decision_weights = false;
++
+     /* Words the plugin reads on the step that samples the prompt's first token
+      * (RadBatch::plugin_words): word 0 is the engine's, the rest the caller's. At most
+      * Program::plugin_words of them, which the server checks before submission; clef's are laid
+@@ -1773,6 +1781,14 @@ struct Config {
+     /* --weight-sidecar FILE: a container whose entries replace the model container's of the same
+      * name and logical shape in another encoding (Engine::open_weight_sidecar); empty is none. */
+     std::string weight_sidecar;
++    /* --decision-sidecar FILE: a container of premerged Decision weights (same names, encodings
++     * and shapes as the model's entries it replaces), kept on the card beside the model's and
++     * selected per step for a request with Request::decision_weights (Engine::decision_bind).
++     * Empty is none: such a request is refused. */
++    std::string decision_sidecar;
++    /* --decision-model ALIAS: the model name the server answers decision requests under; ""
++     * when not given. Only a label: the engine reads nothing by it. */
++    std::string decision_model;
+     /* --expert-pin-top F: pin the hottest F of the routed experts (0 < F <= 1) by the profile's
+      * share, keeping them resident: heat never demotes them. 0 is off. */
+     float   expert_pin_top = 0.0f;
+diff --git a/core/runtime/ctx.cpp b/core/runtime/ctx.cpp
+index 2aa1d677d..e2941653f 100644
+--- a/core/runtime/ctx.cpp
++++ b/core/runtime/ctx.cpp
+@@ -1090,6 +1090,8 @@ uint64_t Ctx::pass_key(const RadBatch* b) const {
+     /* Null on a step with no adapter row, which then issues no adapter op (Ctx::issue_lora): the
+      * two are different passes. The slots themselves are read on the card. */
+     ptr(b->lora_slot);
++    /* The weight set (select_alt_weights): a recording holds the weights' addresses. */
++    mix((uint64_t)alt_on_);
+     /* Zero issues no projection op (RadBatch::control_vector). */
+     mix((uint64_t)b->control_vector);
+     for (int g = 0; g < b->n_kv_groups; ++g) {
+diff --git a/core/runtime/ctx.h b/core/runtime/ctx.h
+index 6667f0a0f..b60d6f86c 100644
+--- a/core/runtime/ctx.h
++++ b/core/runtime/ctx.h
+@@ -302,6 +302,18 @@ public:
+     int             lane_join(int from, int to);
+ 
+     void* weight_ptr(rad_weight w);
++    /* --decision-sidecar (Engine::decision_bind): a second address for some weights, the
++     * premerged Decision weights the engine keeps on the card beside the model's. `alt` has one
++     * entry per declared weight, null where the sidecar replaces nothing. Refused for a weight a
++     * table (RAD_OPK_WTAB) holds, whose device array would keep the other set's address. Call
++     * after prepare, between steps. */
++    int   set_alt_weights(std::vector<void*> alt);
++    /* Which set the passes issued from now on read: resolve_weight answers the alternate
++     * address while on. Keyed into recorded passes (pass_key), so a pass recorded on one set is
++     * never played on the other. Host state only: a pass already enqueued keeps the addresses it
++     * was issued with, and both sets stay resident, so switching between steps is safe. */
++    void  select_alt_weights(bool on) { alt_on_ = on && !alt_.empty(); }
++    bool  alt_weights_on() const { return alt_on_; }
+     void* buf_ptr(rad_buf b);
+     /* The group-local position of model layer `layer` in the binding's layer_slot, or -1: the
+      * index of its host mirror row (rad_kv_layer_index). */
+@@ -960,6 +972,9 @@ private:
+     std::vector<std::vector<RadTensor>> level_tmpl_;
+     int                    level_ = 0;
+     std::vector<RadTensor> w_tmpl_;
++    /* set_alt_weights: per weight, the Decision sidecar's address or null; empty without one. */
++    std::vector<void*>     alt_;
++    bool                   alt_on_ = false;
+     std::vector<int32_t>   w_bits_;
+     /* The generation each lane's stream was last made to wait on, a weight. Per lane: the wait
+      * orders only the stream it is put on, so a weight resolved on lane 1 (the Gemma 4 26B-A4B's
+diff --git a/core/runtime/issue.cpp b/core/runtime/issue.cpp
+index 69cd59d18..5c3507006 100644
+--- a/core/runtime/issue.cpp
++++ b/core/runtime/issue.cpp
+@@ -155,6 +155,9 @@ static inline bool byte_delta(int bits, int64_t elems, int64_t* out) {
+ }
+ 
+ void* Ctx::resolve_weight(rad_weight w) {
++    /* The Decision set (set_alt_weights): its own allocation, never moved, so it needs no
++     * residency wait. */
++    if (alt_on_ && (size_t)w < alt_.size() && alt_[w]) return alt_[w];
+     /* The template carries WeightInfo::ptr, refreshed between steps after a move. In the
+      * all-in-VRAM case that is the answer. */
+     void* p = w_tmpl_[w].data;
+@@ -1724,6 +1727,22 @@ void Ctx::fatal_issue(rad_op h, int64_t n, const char* why) const {
+ 
+ /* ================================================================== pointer queries */
+ 
++int Ctx::set_alt_weights(std::vector<void*> alt) {
++    if (!program_ || alt.size() != program_->weights.size()) return RAD_E_INVAL;
++    for (size_t w = 1; w < alt.size(); ++w) {
++        if (!alt[w]) continue;
++        if (w < wmemb_head_.size() && wmemb_head_[w] >= 0) {
++            RAD_ERR("decision sidecar: '%s' is read through a weight table, whose device array "
++                    "holds one address; a sidecar replaces only weights an op names directly",
++                    program_->weights[w].name.c_str());
++            return RAD_E_INVAL;
++        }
++    }
++    alt_on_ = false;
++    alt_ = std::move(alt);
++    return RAD_OK;
++}
++
+ void* Ctx::weight_ptr(rad_weight w) {
+     if (w == RAD_NULL_HANDLE || (size_t)w >= w_tmpl_.size()) {
+         RAD_WARN("rad_weight_ptr: handle %u was never declared", (unsigned)w);
+diff --git a/core/sched/batch.h b/core/sched/batch.h
+index 7d5196dd7..1d6112ede 100644
+--- a/core/sched/batch.h
++++ b/core/sched/batch.h
+@@ -98,9 +98,13 @@ struct StepPlan {
+     int64_t n_tok_decode = 0;
+     int32_t max_q_len = 0;
+     int32_t max_ctx_len = 0;
++    /* The weight set every entry runs on (Request::decision_weights): a step is one set, since
++     * the engine binds its weights per step (Engine::decision_bind). */
++    bool    decision_weights = false;
+ 
+     void reset() {
+         e.clear();
++        decision_weights = false;
+         n_tok = 0; phase = RAD_PHASE_DECODE; draft_pass = 0; tok_shift = 0; n_spec = 0;
+         spec_is_tree = false; max_q_len = 0; max_ctx_len = 0; n_seq_decode = 0; n_tok_decode = 0;
+     }
+diff --git a/core/sched/mem_iface.h b/core/sched/mem_iface.h
+index 750a2fbe0..a7fb06e8e 100644
+--- a/core/sched/mem_iface.h
++++ b/core/sched/mem_iface.h
+@@ -527,7 +527,7 @@ struct KVBinding final : IKVManager {
+  * the prefix cache also hashes each run's item content key (core/mm, over the processed patches)
+  * and segment: the same picture at the same place hits, two pictures never alias. */
+ inline void media_keys(const Request& r, std::vector<MMContentKey>* out,
+-                       uint64_t control_vector_salt = 0) {
++                       uint64_t control_vector_salt = 0, uint64_t decision_salt = 0) {
+     out->clear();
+     /* The runtime LoRA adapter is part of every block's key: KV written under an adapter is not
+      * the base's. It enters the chain as one span over the whole sequence, keyed by the adapter's
+@@ -547,6 +547,18 @@ inline void media_keys(const Request& r, std::vector<MMContentKey>* out,
+      * exactly as it did. An adapter and a vector are independent spans and compose. */
+     /* With slots each request carries its own vector's salt (Request::cvec_salt), which stands in
+      * place of the deployment's. */
++    /* The Decision weights (Request::decision_weights) are another model's: their KV and linear
++     * state are never the base's, so a Decision request's blocks key under a span of their own
++     * over the whole sequence, and a base request hashes exactly as it did. `decision_salt` is
++     * the sidecar's identity (PCBinding::decision_salt), so a cache kept across a restart never
++     * hands one sidecar's KV to another. */
++    if (r.decision_weights) {
++        MMContentKey k;
++        k.tok_begin = 0;
++        k.tok_end = INT32_MAX;
++        k.hash = (decision_salt * 0x9e3779b97f4a7c15ull) ^ 0x4465634973696f6eull;   /* "DecIsion" */
++        out->push_back(k);
++    }
+     if (r.cvec_salt != 0) control_vector_salt = r.cvec_salt;
+     if (control_vector_salt != 0 && r.sp.use_control_vector) {
+         MMContentKey k;
+@@ -577,13 +589,16 @@ struct PCBinding final : IPrefixCache {
+      * the cache stores hidden states' consequences. Per request, not per cache: two sequences of one
+      * step may differ. */
+     uint64_t salt_id = 0;
++    /* The Decision sidecar's identity (Engine::open_decision_sidecar), keying the blocks of a
++     * request run on its weights (Request::decision_weights); 0 without one. */
++    uint64_t decision_salt = 0;
+     /* Scratch for a request's media keys, reused so a text request's lookup allocates nothing. */
+     mutable std::vector<MMContentKey> mm_;
+     explicit PCBinding(PC* p) : m(p) {}
+ 
+     CacheHit lookup(const Request& r, std::vector<std::vector<int32_t>>* out,
+                     const HitCap* cap) const override {
+-        media_keys(r, &mm_, salt_id);
++        media_keys(r, &mm_, salt_id, decision_salt);
+         /* Without an output block table this is a read-only gate check (Scheduler::recompute_room);
+          * do not pin checkpoints in handed_, mutate stats/LRU, or take over another session's
+          * snapshots for a request that may not be admitted. */
+@@ -593,7 +608,7 @@ struct PCBinding final : IPrefixCache {
+     }
+ 
+     CacheHit probe(const Request& r, int64_t* off_device) const override {
+-        media_keys(r, &mm_, salt_id);
++        media_keys(r, &mm_, salt_id, decision_salt);
+         /* Read-only: waiting-queue scoring must not pin checkpoints in handed_, mutate stats,
+          * or advance LRU/resumed clocks. */
+         const CacheHit h = m->probe_hit(r.prompt, mm_);
+@@ -617,7 +632,7 @@ struct PCBinding final : IPrefixCache {
+     std::vector<BlockHash> restore_plan(const Request& r, uint64_t salt, bool whole_only = false,
+                                         RestoreResult* res = nullptr) {
+         if (res) *res = RestoreResult::Whole;
+-        media_keys(r, &mm_, salt);
++        media_keys(r, &mm_, salt, decision_salt);
+         std::vector<BlockHash> want = m->restorable_from(r.prompt, mm_);
+         const int64_t need = (int64_t)want.size() - m->restore_room();
+         if (need <= 0) return want;
+@@ -638,7 +653,7 @@ struct PCBinding final : IPrefixCache {
+     void begin_step() override { m->begin_step(); }
+     void retire_ckpt_slot(int32_t slot) override { m->retire_ckpt_slot(slot); }
+     void hold(const Request& r) override {
+-        media_keys(r, &mm_, salt_id);
++        media_keys(r, &mm_, salt_id, decision_salt);
+         m->hold(r.id, r.prompt, mm_);
+     }
+     void release(const Request& r) override { m->release(r.id); }
+@@ -656,7 +671,7 @@ struct PCBinding final : IPrefixCache {
+         if (n_tokens > (int64_t)toks.size()) n_tokens = (int64_t)toks.size();
+         /* r.id is the session, the same id reserve_checkpoint keys its snapshots by.
+          * The slot rides along so the session row knows which adapter answered last. */
+-        media_keys(r, &mm_, salt_id);
++        media_keys(r, &mm_, salt_id, decision_salt);
+         return m->insert(r.id, toks, mm_, blocks, n_tokens, r.session_label, r.lora_slot);
+     }
+     /* Installed by the engine when the idle tiers are on: lands every pending host copy now and
+@@ -697,7 +712,7 @@ struct PCBinding final : IPrefixCache {
+             const size_t from_out = want - from_prompt;
+             toks.insert(toks.end(), r.output.begin(), r.output.begin() + (ptrdiff_t)from_out);
+         }
+-        media_keys(r, &mm_, salt_id);
++        media_keys(r, &mm_, salt_id, decision_salt);
+         return m->trim_sparing(toks, mm_, (int64_t)want, n);
+     }
+     int64_t reset() override {
+@@ -753,7 +768,7 @@ private:
+     /* The chain reserve_checkpoint and commit_checkpoint both key on; shared so they cannot
+      * drift apart. */
+     BlockHash prefix_hash(const Request& r, int64_t pos) const {
+-        media_keys(r, &mm_, salt_id);
++        media_keys(r, &mm_, salt_id, decision_salt);
+         const int64_t bs = m->block_size();
+         BlockHash h{};
+         if (bs <= 0) return h;
+diff --git a/core/sched/scheduler.cpp b/core/sched/scheduler.cpp
+index c51ba8130..f1bd5ced7 100644
+--- a/core/sched/scheduler.cpp
++++ b/core/sched/scheduler.cpp
+@@ -631,6 +631,16 @@ int Scheduler::add_locked(std::unique_ptr<Request> r) {
+     /* An embedding input runs in one step or not at all (Request::embed); one longer than a step
+      * could never be admitted. */
+     if (r->embed && (int64_t)r->prompt.size() > cfg_.max_tok) return RAD_E_INVAL;
++    /* Decision weights exist only with a sidecar (--decision-sidecar). An embedding, or a prompt
++     * handed over between engines, runs on the base weights only: the parcel's KV is the base's. */
++    if (r->decision_weights &&
++        (cfg_.decision_sidecar.empty() || r->embed || r->parcel_in || r->parcel_out)) {
++        RAD_WARN("request %llu refused: it asks for the Decision weights, which %s",
++                 (unsigned long long)r->id,
++                 cfg_.decision_sidecar.empty() ? "this engine does not hold (no --decision-sidecar)"
++                                               : "serve neither embeddings nor handed-over prompts");
++        return RAD_E_INVAL;
++    }
+     /* The words a request hands the plugin are bounded by the plugin's declaration. The batch
+      * stage refuses a sequence past it, and a refused build restages the step forever -- an
+      * over-cap request admitted here would stall every queue behind it. The server-side route
+@@ -2819,6 +2829,26 @@ const RadBatch* Scheduler::step(int* status) {
+      * follow-up turn its client sends at once arrives while that step runs, and waits for it
+      * rather than for a span several times as long. Both kinds of chunk end on the same interval
+      * grid, so a prompt may switch between them at any step. */
++    /* The weight set this step runs on (Request::decision_weights): the engine binds weights per
++     * step, so a step holds requests of one set only, and those of the other sit it out like the
++     * requests a span leaves out. With work for both, the sets alternate step by step: a Decision
++     * request is a prompt and one token, and the base's decodes wait at most one step for it. */
++    {
++        bool work[2] = { false, false };
++        for (int32_t slot : running_) {
++            const SchedReq& sr = *reqs_[(size_t)slot];
++            if (sr.req && !sr.exporting) work[sr.req->decision_weights ? 1 : 0] = true;
++        }
++        for (int32_t slot : waiting_) {
++            const SchedReq& sr = *reqs_[(size_t)slot];
++            if (sr.req) work[sr.req->decision_weights ? 1 : 0] = true;
++        }
++        if (work[0] && work[1]) wset_ = !wset_;
++        else if (work[0] || work[1]) wset_ = work[1];
++        plan_.decision_weights = wset_;
++    }
++    const bool wset = wset_;
++
+     span_now_ = true;
+     struct SpanReset { bool& f; ~SpanReset() { f = true; } } span_reset{span_now_};
+     /* The running request a spanned step holds, or -1: every other running request sits it out. */
+@@ -2838,6 +2868,8 @@ const RadBatch* Scheduler::step(int* status) {
+             for (int32_t slot : running_) {
+                 const SchedReq& sr = *reqs_[(size_t)slot];
+                 const Request& rr = *sr.req;
++                /* The other weight set sits this step out. */
++                if (rr.decision_weights != wset) continue;
+                 const int64_t tg = sr.seq_len();
+                 /* A decode row: a shared step. And a prefill-only request whose prompt is
+                  * computed and being copied out (SchedReq::exporting) reads as one here: it takes
+@@ -2928,6 +2960,8 @@ const RadBatch* Scheduler::step(int* status) {
+         int32_t slot = running_[i];
+         SchedReq& s = *reqs_[(size_t)slot];
+         Request& r = *s.req;
++        /* Another weight set's request: its turn is the next step (wset above). */
++        if (r.decision_weights != wset) { ++i; continue; }
+         /* Its prompt is computed and the engine is copying it out: no row until that ends. */
+         if (s.exporting) { ++i; continue; }
+ 
+@@ -3213,6 +3247,8 @@ const RadBatch* Scheduler::step(int* status) {
+             /* Media first: a request whose items are not encoded keeps its place and the next is
+              * asked; the engine encodes before the next step (encodes_pending). */
+             if (s.req->media && !media_ready(s)) { ++at; continue; }
++            /* Another weight set's request keeps its place for a step of its own set. */
++            if (s.req->decision_weights != wset) { ++at; continue; }
+             /* Leave one share for the next queued request when there is one and a slot for it
+              * (busy_cap). Embed inputs are whole-or-nothing, so a share could only turn their
+              * admission into a refusal. */
+@@ -3751,6 +3787,9 @@ const RadBatch* Scheduler::step_next_locked() {
+     if (held_prefill_ > 0 && interleave_left_ == 0) return nullptr;
+     /* Before the loop below, which reserves the next step's KV. */
+     if (ends_every_request()) return nullptr;
++    /* A Decision step (StepPlan::decision_weights) is a prompt and one token a request: nothing
++     * to issue ahead of, and the engine binds the weights of a step it releases from step(). */
++    if (plan_.decision_weights) return nullptr;
+     /* The hybrid (scheduler.h): a sequence whose lookup matches long on the text committed so far
+      * verifies the lookup's proposal next, which only step() can plan, after the commit. Off, this
+      * is never entered and no step is held back from issuing ahead. */
+@@ -3771,6 +3810,7 @@ const RadBatch* Scheduler::step_next_locked() {
+ 
+     plan_next_.reset();
+     plan_next_.spec_is_tree = tree_;
++    plan_next_.decision_weights = plan_.decision_weights;
+     for (const StepEntry& e : plan_.e) {
+         if (e.slot < 0 || (size_t)e.slot >= reqs_.size()) return nullptr;
+         SchedReq& s = *reqs_[(size_t)e.slot];
+@@ -4433,7 +4473,8 @@ SchedReq* Scheduler::draft_slot_locked(int32_t slot, uint64_t seq, bool need_run
+ }
+ 
+ bool Scheduler::draft_spec_eligible(const Request& r) const {
+-    return r.may_speculate && !kv_->has_runtime_window(r.id);
++    /* A Decision request runs on weights the drafter's passes never bind (Engine::rank_loop). */
++    return r.may_speculate && !r.decision_weights && !kv_->has_runtime_window(r.id);
+ }
+ 
+ void Scheduler::init_draft_plan(StepPlan& p, int draft_pass, int tok_shift, int n_spec,
+diff --git a/core/sched/scheduler.h b/core/sched/scheduler.h
+index 8b61a609d..3ecf5c9ac 100644
+--- a/core/sched/scheduler.h
++++ b/core/sched/scheduler.h
+@@ -723,6 +723,9 @@ private:
+      * not a span (step()), so that the finished conversation's next turn, which a client sends at
+      * once, waits for a shared step rather than a spanned one. Consumed by that step. */
+     bool          finished_beside_ = false;
++    /* The weight set the last step ran on (StepPlan::decision_weights). A step holds requests of
++     * one set; with work waiting on both, step() alternates them, so neither starves. */
++    bool          wset_ = false;
+     IKVManager*   kv_ = nullptr;
+     IPrefixCache* pc_ = nullptr;
+ 
+diff --git a/tests/config_test.cpp b/tests/config_test.cpp
+index a08807722..96f1e04ab 100644
+--- a/tests/config_test.cpp
++++ b/tests/config_test.cpp
+@@ -826,6 +826,7 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
+         { "--expert-stats", { "/s/experts.json" } },
+         { "--expert-profile", { "/p.json" } }, { "--expert-pin-top", { "0.2" } },
+         { "--expert-split", { "104,88,104,88" } }, { "--weight-sidecar", { "/s.rad" } },
++        { "--decision-sidecar", { "/d.rad" } }, { "--decision-model", { "judge" } },
+         { "--draft-expert-placement", { "host" } },
+         { "--kld-record", { "/r", "--kld-corpus", "/c.jsonl" } }, { "--kld-ref", { "/r" } },
+         { "--kld-corpus", { "/c.jsonl", "--kld-record", "/r" } },
+-- 
+2.53.0
+

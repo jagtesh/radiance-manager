@@ -86,11 +86,18 @@ pub fn watch_hangup(raw: std::os::fd::RawFd, gone: Arc<Gone>) -> Option<HangupWa
     })))
 }
 
-pub async fn serve(gw: Arc<Gateway>, listener: tokio::net::TcpListener) {
+pub async fn serve(gw: Arc<Gateway>, listener: tokio::net::TcpListener, https: Option<tokio::net::TcpListener>) {
     let sem = Arc::new(tokio::sync::Semaphore::new(gw.cfg().max_connections as usize));
     loop {
         let Ok(permit) = sem.clone().acquire_owned().await else { return };
-        let (stream, peer) = match listener.accept().await {
+        let (accepted, encrypted) = match &https {
+            Some(tls) => tokio::select! {
+                conn = listener.accept() => (conn, false),
+                conn = tls.accept() => (conn, true),
+            },
+            None => (listener.accept().await, false),
+        };
+        let (stream, peer) = match accepted {
             Ok(x) => x,
             Err(e) => {
                 gw.log(&format!("accept: {e}"));
@@ -105,21 +112,41 @@ pub async fn serve(gw: Arc<Gateway>, listener: tokio::net::TcpListener) {
         let header_timeout = Duration::from_secs(g.cfg().client_header_timeout_s);
         tokio::spawn(async move {
             let _watch = watch; // Also aborted if this connection task is cancelled or panics.
-            let log = g.clone();
-            let svc = hyper::service::service_fn(move |req| {
-                let (g, gone) = (g.clone(), gone.clone());
-                async move { Ok::<_, Infallible>(handle(g, req, peer, gone).await) }
-            });
-            let conn = hyper::server::conn::http1::Builder::new()
-                .timer(hyper_util::rt::TokioTimer::new())
-                .header_read_timeout(header_timeout)
-                .keep_alive(true)
-                .serve_connection(hyper_util::rt::TokioIo::new(stream), svc);
-            if let Err(e) = conn.await {
-                log.log(&format!("HTTP connection {peer} ended: {e}"));
+            if encrypted {
+                let acceptor = {
+                    let cfg = g.cfg();
+                    let Some(tls) = &cfg.tls else { return };
+                    tokio_rustls::TlsAcceptor::from(tls.server.clone())
+                };
+                match tokio::time::timeout(header_timeout, acceptor.accept(stream)).await {
+                    Ok(Ok(s)) => serve_http(s, g, peer, gone, header_timeout).await,
+                    Ok(Err(e)) => g.log(&format!("TLS handshake {peer}: {e}")),
+                    Err(_) => return,
+                }
+            } else {
+                serve_http(stream, g, peer, gone, header_timeout).await;
             }
             drop(permit);
         });
+    }
+}
+
+async fn serve_http(
+    stream: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    g: Arc<Gateway>, peer: SocketAddr, gone: Arc<Gone>, header_timeout: Duration,
+) {
+    let log = g.clone();
+    let svc = hyper::service::service_fn(move |req| {
+        let (g, gone) = (g.clone(), gone.clone());
+        async move { Ok::<_, Infallible>(handle(g, req, peer, gone).await) }
+    });
+    let conn = hyper::server::conn::http1::Builder::new()
+        .timer(hyper_util::rt::TokioTimer::new())
+        .header_read_timeout(header_timeout)
+        .keep_alive(true)
+        .serve_connection(hyper_util::rt::TokioIo::new(stream), svc);
+    if let Err(e) = conn.await {
+        log.log(&format!("HTTP connection {peer} ended: {e}"));
     }
 }
 
@@ -204,6 +231,9 @@ async fn handle(gw: Arc<Gateway>, req: Request<Incoming>, peer: SocketAddr, gone
         _ => {}
     }
     if let Some((_, epath)) = routing::split_upstream(&path) {
+        if decision_path(&epath) {
+            return bad("send decision requests through /v1/decide");
+        }
         if routing::is_refused(&epath) {
             return error(StatusCode::FORBIDDEN, "permission_error", "the engine's operator routes are not proxied");
         }
@@ -458,6 +488,10 @@ fn bad(msg: &str) -> Resp {
     error(StatusCode::BAD_REQUEST, "invalid_request_error", msg)
 }
 
+fn decision_path(path: &str) -> bool {
+    matches!(path, "/v1/decide" | "/decide" | "/v1/decisions" | "/v1/systemone")
+}
+
 /// A POST: the route preset, radium's image fields (crate::images) and the LoRA profile applied
 /// to its JSON body or multipart form, then the proxy. A body that is neither, or names no model,
 /// goes as it is. `high`: the MCP tools' quality "high", a parameter of this in-process call,
@@ -468,9 +502,11 @@ pub(crate) async fn inference_body(
     let cfg = gw.cfg();
     let routes = gw.routes();
     let mut pq = parts.uri.path_and_query().map(|x| x.as_str().to_string()).unwrap_or_else(|| "/".into());
+    let decision = decision_path(parts.uri.path());
     let image = routing::is_image_path(parts.uri.path());
     let ct = header(&parts.headers, "content-type").unwrap_or("").to_string();
     if let Some(bnd) = routing::multipart_boundary(&ct) {
+        if decision { return bad("decision requests require JSON"); }
         let Some(id) = routing::multipart_field(&body, &bnd, "model") else {
             if routing::multipart_parts(&body, &bnd).is_none() {
                 return bad("a malformed multipart body");
@@ -480,6 +516,9 @@ pub(crate) async fn inference_body(
         let t = routes.target(&cfg, &id);
         if let Some(r) = refused_route(&id, &t) {
             return r;
+        }
+        if t.decision_only {
+            return bad("decision models require JSON on /v1/decide");
         }
         let field = |b: &[u8], k: &str| routing::multipart_field(b, &bnd, k);
         let explicit = |b: &[u8]| {
@@ -556,9 +595,21 @@ pub(crate) async fn inference_body(
             if let Some(r) = refused_route(&id, &target) {
                 return r;
             }
+            if decision && !target.decision_only {
+                return bad("the requested model does not support /v1/decide");
+            }
+            if target.decision_only && !decision {
+                return bad("decision models require /v1/decide");
+            }
             let sent = obj.get("model").and_then(Value::as_str).unwrap_or(&target.model).to_string();
             if let Some(r) = not_served(&gw, &id, &target, &sent).await {
                 return r;
+            }
+            if target.decision_only {
+                // Decision prompts are data, including any literal LoRA tags.
+                pq = with_path(&pq, "/v1/decisions");
+                let b = Bytes::from(serde_json::to_vec(&obj).unwrap());
+                return proxy(gw, Some(&target.model), parts, pq, b, peer, gone).await;
             }
             let mut plan = images::Plan::default();
             if image {
@@ -605,6 +656,7 @@ pub(crate) async fn inference_body(
             let b = Bytes::from(serde_json::to_vec(&Value::Object(obj)).unwrap());
             proxy(gw, Some(&target.model), parts, pq, b, peer, gone).await
         }
+        JsonRoute::NoModel | JsonRoute::NotJson if decision => bad("expected a JSON object naming a decision model"),
         JsonRoute::NoModel | JsonRoute::NotJson => proxy(gw, None, parts, pq, body, peer, gone).await,
     }
 }
@@ -650,7 +702,14 @@ async fn not_served(gw: &Arc<Gateway>, id: &str, t: &routing::Target, sent: &str
     if t.kind == routing::IdKind::Model && !cfg.models.iter().any(|(n, _)| n == sent || *n == t.model) {
         return None;
     }
-    let listed = |ids: Option<Vec<String>>| ids.map(|v| v.iter().any(|m| m == sent));
+    // The engine only advertises an adapter after loading its base, but can cold-load
+    // a configured base from a base:adapter request. Let the engine validate the adapter.
+    let adapter_base = sent.split_once(':').and_then(|(base, adapter)| {
+        (!adapter.is_empty() && base == t.model).then_some(base)
+    });
+    let listed = |ids: Option<Vec<String>>| {
+        ids.map(|v| v.iter().any(|m| m == sent || adapter_base == Some(m.as_str())))
+    };
     if listed(crate::listing::served_ids(gw)) != Some(false) {
         return None;
     }
@@ -828,7 +887,7 @@ mod tests {
                   Some("::1"), Some("0.0.0.0:8000"), Some("x.localhost"), Some("LOCALHOST")] {
             assert_eq!(forward_host(h), "radman-gateway", "{h:?}");
         }
-        for h in ["127.0.0.1:8000", "gpu.example", "[fe80::1]:8000"] {
+        for h in ["192.0.2.10:8000", "gpu.example", "[fe80::1]:8000"] {
             assert_eq!(forward_host(Some(h)), h);
         }
     }

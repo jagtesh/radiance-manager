@@ -20,12 +20,6 @@ escape, and end_thinking outside a reasoning block, samples the next
 breakers. Greedy output and every request without a signal are
 unchanged; with the option off nothing is computed.
 
-In a fork serving Qwen3.5 with a lenient speculative rule, the model fell into long
-repetitive reasoning in agentic sessions (7000-token turns that were
-70-90% repeated text); penalties and DRY did not stop it. With the
-guard on, the longest reasoning turn in the same 22-turn sessions fell
-to about 2300 tokens.
-
 Radman: candidate
 ---
  core/config.cpp          |  18 +++++

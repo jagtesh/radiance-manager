@@ -16,13 +16,6 @@ So the site gate admits gemm_nt_q at i8a8h over any fwht128 weight; the asymmetr
 path stays as it was (generators only). With no adapter configured nothing changes (the gate is
 not consulted).
 
-Measured on one R9700 with text-model IQ4R-L (qwen35_w8a8, trellis trunk) and the rank-32 adapter
-adapter (q/k/v/o, gate/up/down): 192 weights carry it, as on radium; temperature-0 answers match
-radium's adapted answer word for word, and on the prefixes the adapter moves, the adapted
-distribution is ten times closer to radium's adapted one than to radium's base (docs/results/
-lora-text.md in radman). Decode at 15 draft nodes: 106.6 / 93.6 tok/s with the adapter, 120.2 /
-107.8 without; the base's greedy text is unchanged.
-
 Radman: candidate
 ---
  core/lora/lora.cpp  | 13 +++++++------

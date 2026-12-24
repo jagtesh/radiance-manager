@@ -1,5 +1,5 @@
 From a3982901dec12b8b5cf312598025445948da5e18 Mon Sep 17 00:00:00 2001
-From: radman <radman@localhost>
+From: Jagtesh Chadha <27375+jagtesh@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 23:10:51 +0000
 Subject: [PATCH] images: mirror Qwen and Ideogram references and trim at
  output resolution

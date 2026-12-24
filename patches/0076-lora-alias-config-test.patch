@@ -1,5 +1,5 @@
 From 4559bbff8e6c7ae2a41f2199f89977d39b59c18a Mon Sep 17 00:00:00 2001
-From: radman <radman@localhost>
+From: Jagtesh Chadha <27375+jagtesh@users.noreply.github.com>
 Date: Mon, 14 Dec 2026 13:24:05 +0000
 Subject: [PATCH] tests: supply a valid argument for --lora-alias in option
  coverage

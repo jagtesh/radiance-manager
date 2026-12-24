@@ -1,5 +1,5 @@
 From 66257d239f880748580738184e402d5ebfd510b7 Mon Sep 17 00:00:00 2001
-From: Jagtesh Chadha <radman@localhost>
+From: Jagtesh Chadha <27375+jagtesh@users.noreply.github.com>
 Date: Fri, 4 Dec 2026 02:10:34 +0000
 Subject: [PATCH] arch/common: LinearQ issues the MXFP4 GEMM's reference
  operand

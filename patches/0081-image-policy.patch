@@ -1,5 +1,5 @@
 From 30d02d6e4fc24839beb404e3a95a682f5ff5d119 Mon Sep 17 00:00:00 2001
-From: radman <radman@localhost>
+From: Jagtesh Chadha <27375+jagtesh@users.noreply.github.com>
 Date: Mon, 14 Dec 2026 17:20:24 +0000
 Subject: [PATCH] gen: one image policy table, and reset only joint-step
  generators

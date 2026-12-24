@@ -51,10 +51,23 @@ impl Catalog {
             .collect()
     }
     pub fn tools(&self) -> Value {
+        let edit_ids = self.ids(true);
+        let ref_edit_ids: Vec<&str> = self
+            .models
+            .iter()
+            .filter(|m| m.edit && m.reference_layout)
+            .map(|m| m.id.as_str())
+            .collect();
+        let ref_edit_list = ref_edit_ids.join(", ");
+        let edit_list = if edit_ids.is_empty() {
+            "none".to_string()
+        } else {
+            edit_ids.join(", ")
+        };
         let mut tools = vec![];
         for edit in [false, true] {
             let ids = if edit {
-                self.ids(true)
+                edit_ids.clone()
             } else {
                 self.models
                     .iter()
@@ -70,21 +83,72 @@ impl Catalog {
             } else {
                 &self.default_image
             };
-            let mut model = json!({"type":"string", "enum":ids,
-                "description":"Choose one of these exact served IDs. Aliases and parameter presets resolve in the gateway."});
+            let has_default = ids.contains(&default.as_str());
+            let model_desc = if edit {
+                if !ref_edit_ids.is_empty() {
+                    let default_note = if has_default {
+                        format!(" (default: {default})")
+                    } else {
+                        String::new()
+                    };
+                    let omit_note = if has_default {
+                        format!("; omit model for the general edit default ({default})")
+                    } else {
+                        String::new()
+                    };
+                    format!(
+                        "Choose one of these exact served edit-capable IDs{default_note}. For Krea 2 edits use {ref_edit_list} (never text-only krea2/krea2-default) and omit lora_profile{omit_note}. Aliases and parameter presets resolve in the gateway."
+                    )
+                } else if has_default {
+                    format!(
+                        "Choose one of these exact served IDs (default: {default}). Aliases and parameter presets resolve in the gateway."
+                    )
+                } else {
+                    "Choose one of these exact served IDs. Aliases and parameter presets resolve in the gateway.".to_string()
+                }
+            } else {
+                let text_only_warning =
+                    if !self.default_image.is_empty() && !edit_ids.contains(&self.default_image.as_str()) {
+                        format!(
+                            " Do not pass text-only models such as {} when image is supplied.",
+                            self.default_image
+                        )
+                    } else {
+                        String::new()
+                    };
+                let ref_edit_hint = if !ref_edit_ids.is_empty() {
+                    format!(" For Krea 2 with reference images use {ref_edit_list} and omit lora_profile.")
+                } else {
+                    String::new()
+                };
+                format!(
+                    "Exact served ID. If image is omitted, default is {}; if image is supplied, default is {} and model must be an edit-capable ID ({edit_list}).{text_only_warning}{ref_edit_hint}",
+                    self.default_image, self.default_edit
+                )
+            };
+            let mut model = json!({"type":"string", "enum":ids, "description":model_desc});
             let mut required = vec!["prompt"];
-            if ids.contains(&default.as_str()) {
-                model["default"] = json!(default);
+            if has_default {
+                if edit {
+                    model["default"] = json!(default);
+                }
             } else {
                 required.push("model");
             }
+            let lora_profile_desc = if !ref_edit_ids.is_empty() {
+                format!(
+                    "Optional named LoRA stack supported by the selected model; omit for its configured default. On {ref_edit_list}, omit lora_profile so its identity-edit LoRA stays active."
+                )
+            } else {
+                "Optional named LoRA stack supported by the selected model; omit for its configured default.".to_string()
+            };
             let mut properties = json!({
                 "prompt":{"type":"string","minLength":1,"description":if edit {"Describe the changes and what should be preserved."} else {"Describe the new image. If image references are supplied, explain their intended roles (for example subject identity, style or composition) and what may change."}},
                 "model":model,
                 "seed":{"type":"integer","minimum":0,"maximum":9007199254740991u64,"description":"Omit for a random seed; the result reports the seed."},
                 "steps":{"type":"integer","minimum":1,"description":"Omit to use the selected model's configured sampler count."},
                 "resolution":{"type":"string","pattern":"^[1-9][0-9]*x[1-9][0-9]*$","description":"WIDTHxHEIGHT. Omit to use the model default; the engine validates supported sizes."},
-                "lora_profile":{"type":"string","minLength":1,"description":"Optional named LoRA stack supported by the selected model; omit for its configured default."},
+                "lora_profile":{"type":"string","minLength":1,"description":lora_profile_desc},
                 "request_id":{"type":"string","minLength":1,"maxLength":128,"description":"Optional retry key. Reuse only with exactly the same arguments; an existing job is recovered, never resubmitted."}
             });
             {
@@ -114,21 +178,39 @@ impl Catalog {
                 properties["quality"] = json!({"type":"string","enum":["standard","high"],"default":"standard",
                     "description":format!("high: serve the request from the model's high-quality container (8-bit weights, closer to the unquantised model), with the same model ID, LoRA profile and preset settings. Slower to start (a separate, larger worker loads on first use) and needs more GPU memory, so it may displace other models. Applies to {which}; ignored by other models.")});
             }
-            if !edit {
-                properties["model"]["description"] = json!(format!("Exact served ID. If image is omitted, default is {}; if image is supplied, default is {} and model must support image input.", self.default_image, self.default_edit));
-                properties["model"]
-                    .as_object_mut()
-                    .unwrap()
-                    .remove("default");
-            }
             let descriptions: Vec<_> = self
                 .models
                 .iter()
                 .filter(|m| ids.contains(&m.id.as_str()))
                 .map(|m| format!("{}: {}", m.id, m.description))
                 .collect();
+            let krea_guidance = if !ref_edit_ids.is_empty() {
+                format!(
+                    "Krea 2 with image input: always use {ref_edit_list} (never krea2-default, plain krea2, or krea2-* generation presets) and omit lora_profile so the identity-edit LoRA stays active; with generate_image references allow freer composition, while with edit_image edits retain the reference layout. In two-image Krea calls put scene first and person second."
+                )
+            } else {
+                "Krea V2: generation references allow freer composition; edits retain the reference layout. In two-image Krea calls put scene first and person second.".to_string()
+            };
+            let image_model_guidance = if edit {
+                if edit_ids.contains(&self.default_edit.as_str()) {
+                    format!("Omit model for the configured edit default ({}).", self.default_edit)
+                } else {
+                    "Choose one of the edit-capable model IDs advertised here.".to_string()
+                }
+            } else {
+                let text_only_note =
+                    if !self.default_image.is_empty() && !edit_ids.contains(&self.default_image.as_str()) {
+                        format!(" such as {}", self.default_image)
+                    } else {
+                        String::new()
+                    };
+                format!(
+                    "With image supplied, use an edit-capable model ({edit_list}) or omit model for {}; text-only models{text_only_note} are rejected when image is supplied.",
+                    self.default_edit
+                )
+            };
             tools.push(json!({"name":if edit {"edit_image"} else {"generate_image"},
-                "description":format!("{}. Call directly; no information/discovery call is needed. {}. Returns images and seeds, or a generation_id to recover with get_generation. Omit optional settings to keep model defaults. Supply image directly as a URL, data URL, {{base64,mime_type}}, returned reference, or mixed ordered list; see image examples. For generate_image omit image for text-only generation; supply it for reference-guided generation. For edit_image image is required. Krea V2: generation references allow freer composition; edits retain the reference layout. In two-image Krea calls put scene first and person second. With image supplied, choose an image-capable model/preset (use the model choices advertised here), or omit model for the configured image-input default.",
+                "description":format!("{}. Call directly; no information/discovery call is needed. {}. Returns images and seeds, or a generation_id to recover with get_generation. Omit optional settings to keep model defaults. Supply image directly as a URL, data URL, {{base64,mime_type}}, returned reference, or mixed ordered list; see image examples. For generate_image omit image for text-only generation; supply it for reference-guided generation. For edit_image image is required. {krea_guidance} {image_model_guidance}",
                     if edit {EDIT_DESCRIPTION} else {GENERATE_DESCRIPTION}, descriptions.join("; ")),
                 "inputSchema":{"type":"object","properties":properties,"required":required,"additionalProperties":false},
                 "annotations":{"readOnlyHint":false,"destructiveHint":false,"openWorldHint":true}}));
@@ -181,6 +263,38 @@ impl Catalog {
         };
         let choices = self.ids(edit);
         if !choices.contains(&model) {
+            if edit && self.models.iter().any(|m| m.id == model && m.generate && !m.edit) {
+                let family = model.split('-').next().unwrap_or(model);
+                let hint = (!family.is_empty())
+                    .then(|| {
+                        self.models
+                            .iter()
+                            .find(|m| {
+                                m.edit
+                                    && m.reference_layout
+                                    && m.id.split('-').next() == Some(family)
+                            })
+                            .map(|m| m.id.as_str())
+                    })
+                    .flatten();
+                return Err(if let Some(hint) = hint {
+                    format!(
+                        "Model '{model}' is text-to-image only and cannot be used with image input. Use '{hint}' (omit lora_profile) for edits/reference-guided generation in that family, or omit model for the default edit model '{default}'. Valid image-input models: {}",
+                        choices.join(", ")
+                    )
+                } else {
+                    format!(
+                        "Model '{model}' is text-to-image only and cannot be used with image input. Omit model for the default edit model '{default}', or choose one of: {}",
+                        choices.join(", ")
+                    )
+                });
+            }
+            if !edit && self.models.iter().any(|m| m.id == model && m.edit && !m.generate) {
+                return Err(format!(
+                    "Model '{model}' requires image input (supply image, or omit model for '{default}'). Valid text-to-image models: {}",
+                    choices.join(", ")
+                ));
+            }
             return Err(format!(
                 "Unavailable model '{model}'. Valid model values: {}",
                 choices.join(", ")
@@ -283,7 +397,7 @@ pub fn initialize(params: &Value) -> Value {
     };
     json!({"protocolVersion":version,"capabilities":{"tools":{"listChanged":false}},
         "serverInfo":{"name":"radiance","version":env!("CARGO_PKG_VERSION")},
-        "instructions":"Call generate_image or edit_image directly using the model choices in their schemas. No information call is required. Omit optional settings for configured defaults. Pass HTTP(S) URLs, base64 data URLs, {base64,mime_type} objects or returned references directly to generate_image (optional image) or edit_image (required image), including mixed ordered lists. Use upload_image and binary PUT for files on the caller machine; no filesystem paths. A pending or interrupted call is recovered with get_generation, never by starting another job. Report returned seeds and show returned image links."})
+        "instructions":"Call generate_image or edit_image directly using the model choices in their schemas. No information call is required. Omit optional settings for configured defaults. Whenever image is supplied (edit_image, or generate_image with reference images), use an edit-capable model from edit_image's schema—for Krea 2 always use krea2-edit (never krea2-default, plain krea2, or krea2-* generation presets) and omit lora_profile—or omit model to use the default edit model. Pass HTTP(S) URLs, base64 data URLs, {base64,mime_type} objects or returned references directly to generate_image (optional image) or edit_image (required image), including mixed ordered lists. Use upload_image and binary PUT for files on the caller machine; no filesystem paths. A pending or interrupted call is recovered with get_generation, never by starting another job. Report returned seeds and show returned image links."})
 }
 
 #[derive(Clone)]
@@ -1440,5 +1554,99 @@ mod tests {
         assert_eq!(r["isError"], true);
         assert_eq!(state(&r)["result"]["http_status"], 429);
         assert_eq!(state(&r)["result"]["retry_after"], "5");
+    }
+    #[test]
+    fn krea2_edit_is_advertised_for_image_input_while_krea2_default_is_rejected() {
+        let catalog = Catalog {
+            models: vec![
+                Model {
+                    id: "krea2-default".into(),
+                    description: "Krea 2 Turbo default (text-to-image only)".into(),
+                    generate: true,
+                    edit: false,
+                    reference_layout: false,
+                    high_quality: true,
+                },
+                Model {
+                    id: "krea2-edit".into(),
+                    description: "Krea 2 Identity Edit V2".into(),
+                    generate: false,
+                    edit: true,
+                    reference_layout: true,
+                    high_quality: true,
+                },
+                Model {
+                    id: "qwen-image".into(),
+                    description: "Qwen Image 2.1".into(),
+                    generate: true,
+                    edit: true,
+                    reference_layout: false,
+                    high_quality: false,
+                },
+            ],
+            default_image: "krea2-default".into(),
+            default_edit: "qwen-image".into(),
+        };
+        let tools = catalog.tools();
+        let arr = tools["tools"].as_array().unwrap();
+        let gen = &arr[0];
+        let edit = &arr[1];
+        assert_eq!(gen["name"], "generate_image");
+        assert_eq!(edit["name"], "edit_image");
+
+        let edit_enum = edit["inputSchema"]["properties"]["model"]["enum"]
+            .as_array()
+            .unwrap();
+        assert_eq!(edit_enum, &vec![json!("krea2-edit"), json!("qwen-image")]);
+
+        let gen_model_desc = gen["inputSchema"]["properties"]["model"]["description"]
+            .as_str()
+            .unwrap();
+        assert!(gen_model_desc.contains("krea2-edit"), "{gen_model_desc}");
+        assert!(gen_model_desc.contains("krea2-default"), "{gen_model_desc}");
+
+        let gen_desc = gen["description"].as_str().unwrap();
+        assert!(gen_desc.contains("krea2-edit"), "{gen_desc}");
+        assert!(gen_desc.contains("krea2-default"), "{gen_desc}");
+        for forbidden in ["variations", "branch_at_percent", "stages"] {
+            assert!(!gen_desc.contains(forbidden), "{forbidden} in {gen_desc}");
+            assert!(
+                !edit["description"].as_str().unwrap().contains(forbidden),
+                "{forbidden} in {}",
+                edit["description"]
+            );
+        }
+
+        let img = "https://example.org/person.png";
+        let err_edit = catalog
+            .prepare(true, &json!({"prompt": "p", "model": "krea2-default", "image": img}))
+            .unwrap_err();
+        assert!(
+            err_edit.contains("text-to-image only") && err_edit.contains("krea2-edit"),
+            "{err_edit}"
+        );
+
+        let err_gen_img = catalog
+            .prepare(false, &json!({"prompt": "p", "model": "krea2-default", "image": img}))
+            .unwrap_err();
+        assert!(
+            err_gen_img.contains("text-to-image only") && err_gen_img.contains("krea2-edit"),
+            "{err_gen_img}"
+        );
+
+        let err_no_img = catalog
+            .prepare(false, &json!({"prompt": "p", "model": "krea2-edit"}))
+            .unwrap_err();
+        assert!(err_no_img.contains("requires image input"), "{err_no_img}");
+
+        let gen_ref = catalog
+            .prepare(false, &json!({"prompt": "p", "model": "krea2-edit", "image": img}))
+            .unwrap();
+        assert_eq!(gen_ref["reference_position"], "beside");
+
+        let edit_ref = catalog
+            .prepare(true, &json!({"prompt": "p", "model": "krea2-edit", "image": img}))
+            .unwrap();
+        assert_eq!(edit_ref["reference_position"], "aligned");
     }
 }

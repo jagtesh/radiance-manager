@@ -44,12 +44,17 @@ pub(crate) fn catalog(m: &Gateway) -> Catalog {
         } else {
             model.description.clone()
         };
+        let requires_edit_preset = !model.edit_lora.is_empty() || !model.edit_lora_profile.is_empty();
+        let can_generate = !target.is_image_edit_preset()
+            && (model.capabilities_in.is_empty() || model.capabilities_in.iter().any(|s| s == "text"));
+        let can_edit = model.capabilities_in.iter().any(|s| s == "image")
+            && (!requires_edit_preset || target.is_image_edit_preset());
         models.push(Model {
             id,
             description,
-            generate: !target.is_image_edit_preset(),
-            edit: model.capabilities_in.iter().any(|s| s == "image"),
-            reference_layout: model.image_reference_layout,
+            generate: can_generate,
+            edit: can_edit,
+            reference_layout: model.image_reference_layout && can_edit,
             high_quality: target.high_quality.as_ref().is_some_and(|hq| served.as_ref().is_none_or(|s| s.contains(hq))),
         });
     }

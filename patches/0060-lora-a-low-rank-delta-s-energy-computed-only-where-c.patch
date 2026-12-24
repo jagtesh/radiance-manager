@@ -1,13 +1,12 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
-From: radman <radman@localhost>
+From: Jagtesh Chadha <27375+jagtesh@users.noreply.github.com>
 Date: Fri, 4 Dec 2026 19:30:55 +0000
 Subject: [PATCH] lora: a low-rank delta's energy computed only where compose
  truncates
 
 module_delta computed ||B A||_F^2 = trace((B^T B)(A A^T)) for every LoRA and LoHa module when a
 generator's stack was loaded into a slot, serially and in double precision: O((N + K) r^2) a
-module, about 0.35 s for a rank-256 module of Krea 2 (6144 wide), so example_edit_v2
-(256 modules of rank 256) took 90 s to load and a rank-112 LoRA 18 s. Only truncate() reads the
+module, which made high-rank adapters slow to load. Only truncate() reads the
 energy (the kept fraction it reports), and compose() works the exact kept fraction out again for
 a low-rank sum. module_delta now leaves it unknown for the low-rank forms and compose computes it
 for the single whole delta it truncates.

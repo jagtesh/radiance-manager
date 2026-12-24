@@ -1,5 +1,5 @@
 From 930a0a775db69f800014f7bcc4bc49cac3f22139 Mon Sep 17 00:00:00 2001
-From: radman <radman@localhost>
+From: Jagtesh Chadha <27375+jagtesh@users.noreply.github.com>
 Date: Mon, 14 Dec 2026 17:20:32 +0000
 Subject: [PATCH] images: refuse remote VAE latents that are not each
  picture's, whole

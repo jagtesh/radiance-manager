@@ -1,5 +1,5 @@
 From 898ecc8d3a8bd1be8cd9c0cb1a5b81969d8eeec8 Mon Sep 17 00:00:00 2001
-From: radman <radman@localhost>
+From: Jagtesh Chadha <27375+jagtesh@users.noreply.github.com>
 Date: Tue, 15 Dec 2026 06:57:23 +0000
 Subject: [PATCH] gen: skip dummy step-0 img2img preview, fix NI overflow, and
  align drop_prefix_edit

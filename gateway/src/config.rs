@@ -18,6 +18,7 @@ fn yes() -> bool {
 struct File {
     #[serde(default = "d_listen", deserialize_with = "crate::yaml::string")]
     listen: String,
+    tls: Option<TlsFiles>,
     #[serde(default, deserialize_with = "crate::yaml::string")]
     keys_file: String,
     #[serde(default, deserialize_with = "crate::yaml::string")]
@@ -48,6 +49,45 @@ struct File {
     models: crate::yaml::Map<ModelSpec>,
     #[serde(default)]
     routes: crate::yaml::Map<crate::routes::Spec>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TlsFiles {
+    #[serde(default = "d_tls_listen", deserialize_with = "crate::yaml::string")]
+    listen: String,
+    #[serde(deserialize_with = "crate::yaml::string")]
+    cert: String,
+    #[serde(deserialize_with = "crate::yaml::string")]
+    key: String,
+}
+
+fn d_tls_listen() -> String {
+    "0.0.0.0:8443".into()
+}
+
+#[derive(Debug, Clone)]
+pub struct Tls {
+    pub listen: SocketAddr,
+    cert: PathBuf,
+    key: PathBuf,
+    pub server: std::sync::Arc<tokio_rustls::rustls::ServerConfig>,
+}
+
+impl TlsFiles {
+    fn load(self, path: &Path) -> Result<Tls, String> {
+        use tokio_rustls::rustls::{pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer}, ServerConfig};
+        let listen = self.listen.parse().map_err(|_| format!("tls.listen = {:?}: expected address:port", self.listen))?;
+        let cert = resolve_path(path, &self.cert);
+        let key = resolve_path(path, &self.key);
+        let chain = CertificateDer::pem_file_iter(&cert)
+            .and_then(|it| it.collect::<Result<Vec<_>, _>>())
+            .map_err(|e| format!("tls.cert {}: {e}", cert.display()))?;
+        let private = PrivateKeyDer::from_pem_file(&key).map_err(|e| format!("tls.key {}: {e}", key.display()))?;
+        let server = ServerConfig::builder().with_no_client_auth().with_single_cert(chain, private)
+            .map_err(|e| format!("tls.cert and tls.key: {e}"))?;
+        Ok(Tls { listen, cert, key, server: server.into() })
+    }
 }
 
 fn d_listen() -> String {
@@ -244,6 +284,8 @@ pub struct Route {
     pub name: String,
     pub description: String,
     pub listed: bool,
+    /// This alias accepts only JSON decision requests on the shared model.
+    pub decision_only: bool,
     /// Nonempty: every request to this ID is refused with this message (501), and it is never
     /// listed. For an old ID whose feature the engine does not have.
     pub refuse: String,
@@ -253,6 +295,7 @@ pub struct Route {
 pub struct Config {
     pub path: PathBuf,
     pub listen: SocketAddr,
+    pub tls: Option<Tls>,
     pub api_keys: Vec<String>,
     pub keys_file: Option<PathBuf>,
     pub model_meta_file: Option<PathBuf>,
@@ -437,9 +480,14 @@ pub fn load_text(path: &Path, text: &str) -> Result<Config, String> {
     if f.mcp.enabled && f.mcp.store.is_empty() {
         return Err(format!("{ps}: mcp.store must not be empty when MCP is enabled"));
     }
+    let tls = f.tls.map(|files| files.load(path)).transpose()?;
+    if tls.as_ref().is_some_and(|t| t.listen == listen) {
+        return Err(format!("{ps}: tls.listen must differ from listen"));
+    }
     let mut cfg = Config {
         path: path.to_path_buf(),
         listen,
+        tls,
         api_keys: Vec::new(),
         keys_file: opt_path(path, &f.keys_file),
         model_meta_file: opt_path(path, &f.model_meta_file),
@@ -512,6 +560,11 @@ pub fn print_config(cfg: &Config) -> String {
     let mut line = |k: &str, v: String| s += &format!("{k:<30} {v}\n");
     line("config", cfg.path.display().to_string());
     line("listen", cfg.listen.to_string());
+    if let Some(tls) = &cfg.tls {
+        line("tls.listen", tls.listen.to_string());
+        line("tls.cert", tls.cert.display().to_string());
+        line("tls.key", tls.key.display().to_string());
+    }
     line(
         "keys-file",
         cfg.keys_file.as_ref().map(|p| format!("{} ({} keys)", p.display(), cfg.api_keys.len())).unwrap_or_else(|| "(none: open)".into()),
@@ -639,11 +692,11 @@ mod tests {
         std::fs::remove_dir_all(&d).unwrap();
     }
 
-    /// The checked-in conf/gateway.yaml loads (the keys file is not in the tree; only its absence
+    /// The checked-in conf/examples/gateway.yaml loads (the keys file is not in the tree; only its absence
     /// may fail).
     #[test]
     fn config_the_checked_in_gateway_yaml_loads() {
-        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../conf/gateway.yaml");
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../conf/examples/gateway.yaml");
         if let Err(e) = load(Path::new(path)) {
             assert!(e.contains("keys-file"), "{e}");
         }

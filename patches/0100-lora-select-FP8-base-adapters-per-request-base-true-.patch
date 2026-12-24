@@ -605,7 +605,7 @@ index 836933fb2..a08807722 100644
          { "--lora-fast", { "on" } },
          { "--lora-fast", { "off" } },
          { "--lora-fast", { "fp8" } },
--        { "--lora-fp8-base", { "style_a,style_b", "--lora-fast", "fp8", "--max-loras", "2" } },
+-        { "--lora-fp8-base", { "detail,tone", "--lora-fast", "fp8", "--max-loras", "2" } },
          { "--lora", { "a=/adapters/a" } },
          { "--lora-dir", { "/" } },
          { "--lora-alias", { "self_attn.q_proj.linear=attn.wq_du" } },
@@ -616,21 +616,21 @@ index 836933fb2..a08807722 100644
 -TEST(lora_fp8_base_flag_validation_and_dedup) {
 -    Config c;
 -    CHECK_EQ(parse({ "--lora-fast", "fp8", "--max-loras", "2",
--                     "--lora-fp8-base", " example_style_v1 , example_style_v2 , example_style_v1 " },
+-                     "--lora-fp8-base", " example_detail_v1.0 , example_tone_e10 , example_detail_v1.0 " },
 -                   &c),
 -             RAD_OK);
 -    CHECK(c.lora.fp8_split());
 -    REQUIRE_EQ(c.lora.fp8_base.size(), (size_t)2);
--    CHECK_EQ(c.lora.fp8_base[0], "example_style_v1");
--    CHECK_EQ(c.lora.fp8_base[1], "example_style_v2");
--    CHECK(c.lora.is_fp8_base("example_style_v1"));
--    CHECK(c.lora.is_fp8_base("example_style_v2"));
+-    CHECK_EQ(c.lora.fp8_base[0], "example_detail_v1.0");
+-    CHECK_EQ(c.lora.fp8_base[1], "example_tone_e10");
+-    CHECK(c.lora.is_fp8_base("example_detail_v1.0"));
+-    CHECK(c.lora.is_fp8_base("example_tone_e10"));
 -    CHECK(!c.lora.is_fp8_base("aster"));
 -
--    CHECK_EQ(parse_fresh({ "--max-loras", "2", "--lora-fp8-base", "realism" }), RAD_E_INVAL);
--    CHECK_EQ(parse_fresh({ "--lora-fast", "on", "--max-loras", "2", "--lora-fp8-base", "realism" }),
+-    CHECK_EQ(parse_fresh({ "--max-loras", "2", "--lora-fp8-base", "detail" }), RAD_E_INVAL);
+-    CHECK_EQ(parse_fresh({ "--lora-fast", "on", "--max-loras", "2", "--lora-fp8-base", "detail" }),
 -             RAD_E_INVAL);
--    CHECK_EQ(parse_fresh({ "--lora-fast", "fp8", "--lora-fp8-base", "realism" }), RAD_E_INVAL);
+-    CHECK_EQ(parse_fresh({ "--lora-fast", "fp8", "--lora-fp8-base", "detail" }), RAD_E_INVAL);
 -    CHECK_EQ(parse_fresh({ "--lora-fast", "fp8", "--max-loras", "2", "--lora-fp8-base", "" }), RAD_E_INVAL);
 -    CHECK_EQ(parse_fresh({ "--lora-fast", "fp8", "--max-loras", "2", "--lora-fp8-base", "bad/name" }),
 -             RAD_E_INVAL);
@@ -718,7 +718,7 @@ index 8627c44b3..38bf02dc6 100644
      cfg.max_loras = 2;
      cfg.max_rank = 64;
      cfg.fast = LoraConfig::LoraFast::Fp8;
--    cfg.fp8_base = { "realism", "openkrea2" };
+-    cfg.fp8_base = { "detail", "tone" };
 -    REQUIRE(cfg.fp8_split());
 +    REQUIRE(cfg.fp8_merge());
      LoraDeclare ld;
@@ -742,10 +742,10 @@ index db62c4eed..8e06077d8 100644
      CHECK(cfg.fast_lokr());
      CHECK(cfg.fp8_merge());
 -    CHECK(!cfg.fp8_split());
--    cfg.fp8_base = { "realism", "openkrea2" };
+-    cfg.fp8_base = { "detail", "tone" };
 -    CHECK(cfg.fp8_split());
--    CHECK(cfg.is_fp8_base("realism"));
--    CHECK(cfg.is_fp8_base("openkrea2"));
+-    CHECK(cfg.is_fp8_base("detail"));
+-    CHECK(cfg.is_fp8_base("tone"));
 -    CHECK(!cfg.is_fp8_base("aster"));
  }
  

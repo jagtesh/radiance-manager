@@ -1,5 +1,5 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
-From: radman <radman@localhost>
+From: Jagtesh Chadha <27375+jagtesh@users.noreply.github.com>
 Date: Fri, 4 Dec 2026 20:21:42 +0000
 Subject: [PATCH] lora: a generator's narrower rank pairs down to a sixteenth
  of the slot
@@ -7,8 +7,7 @@ Subject: [PATCH] lora: a generator's narrower rank pairs down to a sixteenth
 A generator's slot packs its ranks from 0 and the pass takes the narrowest declared pair that
 holds them (Program::lora_rused). Two narrower pairs (R/2, R/4) left a rank-32 adapter in Krea 2's
 slot of 320 -- sized for the identity edit's rank 256 beside two rank-32 LoRAs -- running at R 80.
-Four (down to R/16, multiples of 16) run it at 32: example_style_v2 alone 4209 -> 3828 ms of denoise at
-768x768, 8 steps (2903 ms without an adapter).
+Four (down to R/16, multiples of 16) run it at 32: less work a step.
 
 Radman: candidate
 

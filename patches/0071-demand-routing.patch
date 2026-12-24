@@ -1,5 +1,5 @@
 From dc73ceb4749ab007e734706a2c3cfaa3efab6a5a Mon Sep 17 00:00:00 2001
-From: radman <radman@localhost>
+From: Jagtesh Chadha <27375+jagtesh@users.noreply.github.com>
 Date: Mon, 14 Dec 2026 01:35:31 +0000
 Subject: [PATCH] Prefer warm staging copies and yield background fills to
  demand

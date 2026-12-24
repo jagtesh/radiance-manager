@@ -1,0 +1,68 @@
+# gateway.yaml -- radman-gateway's settings (gateway/README.md). Copy to conf/gateway.yaml.
+# Relative paths are from this file's directory. Every model name here is an example.
+
+listen: "127.0.0.1:8000"                # "0.0.0.0:8000" to serve other machines
+# tls:                                  # an optional HTTPS listener
+#   listen: "0.0.0.0:8443"
+#   cert: ../runtime/tls/fullchain.pem
+#   key: ../runtime/tls/privkey.pem
+keys-file: ../runtime/api-keys          # one key per line, mode 0600, never in git
+lora-profiles: loras.yaml
+lora-dir: ../models/loras               # the same directory as radiance.yaml's lora-dir
+model-meta-file: ../runtime/model-meta.json
+
+engine:
+  supervise: true                       # the gateway starts and restarts the engine
+  binary: ../build/engine/bin/radiance
+  config: radiance.yaml
+  url: "http://127.0.0.1:8001"          # radiance.yaml's server.host and server.port
+
+mcp:
+  enabled: true
+  store: ../runtime/mcp
+  public-url: "http://127.0.0.1:8000"   # the address clients use
+  default-image: example-image
+  default-edit: example-image-edit
+
+# What /v1/models says of each engine model (the keys of radiance.yaml's models:).
+models:
+  example-chat:
+    display-name: "Example chat model"
+    description: "A text model with tools and reasoning."
+    capabilities-in: [text]
+    capabilities-out: [text]
+    supports-function-calling: true
+    reasoning-efforts: [high, "off", low]
+
+  example-image:
+    display-name: "Example image model"
+    description: "Text to image and image editing."
+    default-image-size: "768x768"
+    capabilities-in: [text, image]
+    capabilities-out: [image]
+    lora-profile: default
+    edit-lora-profile: edit
+
+# Extra public IDs: `set` replaces request fields, `defaults` fills the ones the client left out.
+routes:
+  example-chat-fast:
+    model: example-chat
+    name: "Example chat, no reasoning"
+    set: {reasoning_effort: none}
+
+  example-image-mid:
+    model: example-image
+    name: "Example image, 1024x1024"
+    set: {size: "1024x1024"}
+
+  example-image-edit:
+    model: example-image
+    name: "Example image edit"
+    set: {mode: identity_edit}
+
+  "example-image-{profile}":            # one ID for each LoRA profile
+    model: example-image
+    for-each: lora-profile
+    skip: [default, edit]
+    name: "Example image, {profile}"
+    defaults: {lora_profile: "{profile}"}

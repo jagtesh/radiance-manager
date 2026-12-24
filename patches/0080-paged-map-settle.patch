@@ -1,12 +1,12 @@
 From 334919a35e8dcd89c8537e1be8465568841201f3 Mon Sep 17 00:00:00 2001
-From: radman <radman@localhost>
+From: Jagtesh Chadha <27375+jagtesh@users.noreply.github.com>
 Date: Mon, 14 Dec 2026 17:20:16 +0000
 Subject: [PATCH] paging: settle a paged allocation's fresh mappings before its
  first write
 
 Radman: candidate
 
-The old stack (/path/to/radiance 7f7831c55, kernel 7.0.14, gfx1201)
+The previous stack (gfx1201)
 showed that an unmapped VMem range can still reach its old pages through
 the card's translations until a full flush. Upstream 2.9 keeps unmapped
 device handles as spares and flushes after maps instead (dev_settle_maps).
@@ -107,7 +107,7 @@ index 989964463..b16a11c21 100644
      }
  }
  
-+/* The stale-translation case of the old stack (/path/to/radiance 7f7831c55: gfx1201 on Linux 7.0.14
++/* The stale-translation case of the previous stack (gfx1201 there
 + * kept a decommitted range's translations): range A is written and decommitted, B is committed
 + * and takes A's pages (a spare handle on a card), then A is committed again and written. Every
 + * commit settles its maps (dev_settle_maps) before it returns, so neither write may reach the

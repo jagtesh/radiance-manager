@@ -1,0 +1,84 @@
+From 5a9e37ac174f8b776e0558e1c7b9b05fe943dc86 Mon Sep 17 00:00:00 2001
+From: Jagtesh Chadha <27375+jagtesh@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 12:40:12 +0000
+Subject: [PATCH] decision: reserve packed weights before the fleet split and
+ check container binding
+
+Only the engine knows the packed sizes at placement time. Gateway and plugins cannot adjust the fleet ask.
+
+Radman: candidate
+---
+ core/engine.h           |  1 -
+ core/engine_bringup.cpp | 23 ++++++++++++++++++-----
+ 2 files changed, 18 insertions(+), 6 deletions(-)
+
+diff --git a/core/engine.h b/core/engine.h
+index 2b64f97f9..d9d5505a9 100644
+--- a/core/engine.h
++++ b/core/engine.h
+@@ -484,7 +484,6 @@ private:
+      * of Decision requests (Ctx::select_alt_weights, StepPlan::decision_weights). Only those
+      * weights are held twice: one model stays resident. Null without the flag. */
+     std::unique_ptr<RadFile> decision_;
+-    int64_t decision_bytes_ = 0;                    /* the entries' bytes, held out of the plan */
+     uint64_t decision_salt_ = 0;                    /* its identity in the prefix cache's keys */
+     std::vector<std::vector<void*>> decision_mem_;  /* per rank, the allocations decision_bind made */
+     int open_decision_sidecar();
+diff --git a/core/engine_bringup.cpp b/core/engine_bringup.cpp
+index c5796ed9d..0910bd233 100644
+--- a/core/engine_bringup.cpp
++++ b/core/engine_bringup.cpp
+@@ -992,7 +992,6 @@ int Engine::open_weight_sidecar() {
+  * load's shard walk). */
+ int Engine::open_decision_sidecar() {
+     decision_.reset();
+-    decision_bytes_ = 0;
+     decision_salt_ = 0;
+     if (cfg_.decision_sidecar.empty()) return RAD_OK;
+     const char* path = cfg_.decision_sidecar.c_str();
+@@ -1013,6 +1012,13 @@ int Engine::open_decision_sidecar() {
+                 a_side.c_str(), a_main.c_str());
+         return RAD_E_FORMAT;
+     }
++    int64_t base_bytes = 0;
++    const std::string fp = side->get_s("sidecar.container_fingerprint", "");
++    if (!side->get_i("sidecar.container_bytes", &base_bytes) || base_bytes != file_->size() ||
++        (!fp.empty() && fp != rad_container_fingerprint(*file_))) {
++        RAD_ERR("--decision-sidecar %s: container binding mismatch", path);
++        return RAD_E_FORMAT;
++    }
+     if (side->entry_count() <= 0) {
+         RAD_ERR("--decision-sidecar %s holds no entries", path);
+         return RAD_E_FORMAT;
+@@ -1057,7 +1063,6 @@ int Engine::open_decision_sidecar() {
+         for (unsigned char c : fp) { h ^= c; h *= 0x100000001b3ull; }
+         decision_salt_ = h ? h : 1;
+     }
+-    decision_bytes_ = bytes;
+     decision_ = std::move(side);
+     return RAD_OK;
+ }
+@@ -2771,9 +2776,17 @@ int Engine::plan() {
+          * claiming its bytes back keeps a deployment that offers a vector planning against the
+          * same card as one that does not (VramFacts::held_out). */
+         const int64_t cvec_bytes = control_vector_device_bytes(cvec_);
+-        /* The Decision sidecar's copies too (decision_bind), allocated after load beside the
+-         * model's weights: only the weights it replaces, never a second model. */
+-        for (VramFacts& f : facts) f.held_out = cvec_bytes + decision_bytes_;
++        for (VramFacts& f : facts) f.held_out = cvec_bytes;
++        // held_out credits allocations already deducted from free VRAM. The alternate
++        // planes are still to be allocated. Charge them as fixed device staging in both
++        // the fleet ask and the local split, using the kernel's actual packed sizes.
++        if (decision_) {
++            for (size_t i = 0; i < facts.size(); ++i) {
++                for (const WeightInfo& w : ranks_[i]->program.weights)
++                    if (!w.source.empty() && decision_->find(w.source))
++                        facts[i].staging += w.stored_bytes;
++            }
++        }
+         /* In a fleet of several models the fleet grants this engine its part of each card
+          * (fleet/broker.h); everything after splits the grant as it would the card. The free
+          * reading is taken again after the grant, since making room changed it. */
+-- 
+2.53.0
+

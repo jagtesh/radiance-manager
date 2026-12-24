@@ -3,7 +3,7 @@
 #
 # Every engine build here goes through this script (scripts/build-engine and each agent's own
 # tree): it waits for /tmp/radman-build.lock, so builds queue instead of running side by side.
-# Three full builds at once took over an hour each on 2026-12-04. The lock is for compiling only;
+# The lock is for compiling only;
 # the card has its own lock (/tmp/radiance-gpu-experiments.lock), taken while an engine runs.
 set -eu
 [ $# -ge 1 ] || { echo "usage: build-tree BUILD_DIR [ninja args]" >&2; exit 2; }
@@ -11,11 +11,12 @@ DIR=$1; shift
 ROCM_BIN=${ROCM_BIN:-/opt/rocm/core-10.0/bin}
 PATH="$ROCM_BIN:$PATH"; export PATH
 # Compiles go through ccache where the tree was configured with it (scripts/build-engine does):
-# a kernel file takes 12-27 minutes to compile and is the same in every tree, so a second tree, or
+# a kernel file takes many minutes to compile and is the same in every tree, so a second tree, or
 # a tree whose files a git operation re-stamped, takes its objects from the cache. Paths are
 # hashed relative to build/, so trees laid out alike (SRC beside its build directory) share hits.
-CCACHE_DIR=${CCACHE_DIR:-/path/to/radman/build/ccache}; export CCACHE_DIR
-CCACHE_BASEDIR=/path/to/radman/build; export CCACHE_BASEDIR
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+CCACHE_DIR=${CCACHE_DIR:-$ROOT/build/ccache}; export CCACHE_DIR
+CCACHE_BASEDIR="$ROOT/build"; export CCACHE_BASEDIR
 CCACHE_NOHASHDIR=1; export CCACHE_NOHASHDIR
 CCACHE_MAXSIZE=${CCACHE_MAXSIZE:-20G}; export CCACHE_MAXSIZE
 exec 8>/tmp/radman-build.lock

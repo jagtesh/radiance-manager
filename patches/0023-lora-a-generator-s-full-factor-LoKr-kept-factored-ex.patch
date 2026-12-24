@@ -4,9 +4,8 @@ Date: Fri, 4 Dec 2026 02:32:39 +0000
 Subject: [PATCH] lora: a generator's full-factor LoKr kept factored, exact
 
 A LoKr module stored as two whole factors (lokr_w1 [A, B], lokr_w2 [C, E]) has a delta of rank up
-to rank(W1) rank(W2), far past any slot rank: Krea2's realism adapter is 4 x 1536 a module.
-compose() truncated it by a randomized SVD on the CPU, which for that adapter ran for more than 17
-minutes a stack and would have been lossy. It now never enters the low-rank sum:
+to rank(W1) rank(W2), far past any slot rank: 4 x 1536 a module in one Krea2 adapter.
+compose() truncated it by a randomized SVD on the CPU, which is slow and lossy. It now never enters the low-rank sum:
 
 - declare (lora/lokr.cpp): every full-factor LoKr module of the files --lora / --lora-dir name
   gets a request-slot pool at its site, W1 [S, A, B] f32 and W2 [S, G C, G E] bf16, and the site
@@ -23,10 +22,6 @@ minutes a stack and would have been lossy. It now never enters the low-rank sum:
 The two ops come from a kernel library that declares them (radman's libradium, out of tree);
 without one no pool is declared, a warning names the files, and a request naming a full LoKr is
 refused rather than truncated. Only a complete unsharded source module is admitted.
-
-With libradium ahead of libr4d, krea2's default stack (example_style_v1 0.9 +
-example_style_v2 0.9, 768x768, 8 steps, seed 7) is bit-identical to radium's exact path
-(--lora-fast off); denoise 15.5 s against radium's 14.7 s.
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 Radman: candidate
@@ -505,7 +500,7 @@ index 00000000..7b0d0b66
 +/* lora/lokr.h -- a generator's full-factor LoKr, kept factored.
 + *
 + * A LoKr module whose two factors are stored whole (lokr_w1 [A, B] and lokr_w2 [C, E], no
-+ * low-rank split) is a delta of rank up to rank(W1) rank(W2): 4 x 1536 for Krea2's realism
++ * low-rank split) is a delta of rank up to rank(W1) rank(W2): 4 x 1536 for Krea2's detail
 + * adapters, far past any slot rank. compose() would truncate it by a randomized SVD on the CPU
 + * (minutes a stack, and lossy); here it never enters the low-rank sum. Each module gets its own
 + * request-slot pool holding W1 (times the request's strength) and W2, and the pass computes

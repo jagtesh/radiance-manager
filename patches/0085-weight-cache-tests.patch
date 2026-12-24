@@ -1,5 +1,5 @@
 From 40175ead7f9b47a6f9a337debfec2fd13988a78e Mon Sep 17 00:00:00 2001
-From: radman <radman@localhost>
+From: Jagtesh Chadha <27375+jagtesh@users.noreply.github.com>
 Date: Mon, 14 Dec 2026 17:22:06 +0000
 Subject: [PATCH] tests: patch 0078's cached weights through reuse,
  invalidation, drop and promote
@@ -118,7 +118,7 @@ index b16a11c21..87b592433 100644
 +    CHECK_EQ(w.first_bad(), -1);
 +}
 +
- /* The stale-translation case of the old stack (/path/to/radiance 7f7831c55: gfx1201 on Linux 7.0.14
+ /* The stale-translation case of the previous stack (gfx1201 there
   * kept a decommitted range's translations): range A is written and decommitted, B is committed
   * and takes A's pages (a spare handle on a card), then A is committed again and written. Every
 -- 

@@ -9,7 +9,7 @@ Compute a fast FIPS 180-4 SHA-256 fingerprint (rad_container_fingerprint)
 over a container's header, entry directory, encodings, and sampled payloads,
 write it into sidecar.container_fingerprint in rad-sidecar, and verify it in
 Engine::open_weight_sidecar so identical-size containers (such as base vs
-uncensored variants) cannot accidentally load the wrong weight sidecar. Legacy
+fine-tuned variants) cannot accidentally load the wrong weight sidecar. Legacy
 sidecars lacking sidecar.container_fingerprint still load with a warning.
 
 Also fix World::World() in tests/engine_e2e_test.cpp to resolve recipes from
@@ -286,7 +286,7 @@ index 72083cfa2..4c746c067 100644
 +std::string rad_sha256_hex(const void* data, size_t len);
 +
 +/* Cryptographic fingerprint of an open container's header, weight directory, encodings, and
-+ * sampled payload bytes, distinguishing identical-size containers (e.g., base vs uncensored). */
++ * sampled payload bytes, distinguishing identical-size containers (e.g., base vs fine-tuned). */
 +std::string rad_container_fingerprint(const RadFile& f);
 +
  /* "layer 12 / expert 7" etc., so every diagnostic names a unit the same way. */

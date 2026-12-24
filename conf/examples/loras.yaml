@@ -1,0 +1,18 @@
+# loras.yaml -- each image model's LoRAs and its named stacks (profiles). Read by the gateway only.
+# Every name here is an example. See gateway/README.md, "LoRA profiles".
+
+example-image:
+  loras:                                # NAME: FILE, a file in gateway.yaml's lora-dir
+    detail: example-detail.safetensors
+    edit: example-edit.safetensors
+    watercolor: example-watercolor.safetensors
+
+  base:                                 # merged into every profile
+    detail: 1.0
+
+  profiles:                             # each a stack of LORA: STRENGTH
+    default: {}                         # only `base`
+    edit:
+      edit: 1.0
+    watercolor:
+      watercolor: 0.8

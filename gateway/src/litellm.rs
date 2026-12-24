@@ -53,6 +53,12 @@ fn model_info(m: &Gateway) -> Resp {
     let data: Vec<Value> = crate::listing::cards(m).iter().filter_map(|card| {
         let id = card["id"].as_str()?;
         let target = routes.target(&cfg, id);
+        if target.decision_only {
+            return Some(json!({"model_name": id, "model_info": {
+                "mode": "decision", "supports_vision": cfg.model(&target.model).capabilities_in.iter().any(|s| s == "image"),
+                "supported_output_modalities": ["decision"], "supported_endpoints": ["/v1/decide"]
+            }}));
+        }
         let base = card["parent"].as_str().unwrap_or(&target.model);
         let model = cfg.model(base);
         let (input, output) = (&model.capabilities_in, &model.capabilities_out);

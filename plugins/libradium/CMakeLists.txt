@@ -2,7 +2,7 @@
 #
 # Built against an engine tree or an installed radiance, never inside upstream's tree:
 #   cmake -S plugins/libradium -B build/libradium -G Ninja \
-#         -Dradiance_DIR=/path/to/radman/build/engine -DCMAKE_HIP_COMPILER=/opt/rocm/core-10.0/bin/amdclang++
+#         -Dradiance_DIR=$PWD/build/engine -DCMAKE_HIP_COMPILER=/opt/rocm/core-10.0/bin/amdclang++
 #   scripts/build-tree build/libradium
 # The library lands in build/libradium/radiance_home/kernels/libradium.so; put that home ahead of
 # the engine's in RADIANCE_HOME and name it before libr4d in `server.kernels`.

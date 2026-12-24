@@ -1,16 +1,13 @@
-# radman.service -- the gateway on :8000, which starts and supervises the one engine.
-# Install: cp deploy/radman.service /etc/systemd/system/ && systemctl daemon-reload
-# The previous stack's unit is radiance-manager.service; the two must not run together (one card,
-# one port).
+# radman.service -- an example unit: the gateway, which starts and supervises the one engine.
+# Replace /path/to/radman, set ROCm's bin directory, then copy it to /etc/systemd/system/ and run
+# systemctl daemon-reload.
 [Unit]
 Description=radman: gateway and Radiance engine
-After=network.target gpu-render-link.service remote-encoder-tunnel.service
-Wants=gpu-render-link.service remote-encoder-tunnel.service
-Conflicts=radiance-manager.service   radiance-swift.service example-llm.service    
+After=network.target
 
 [Service]
 WorkingDirectory=/path/to/radman/conf
-Environment="PATH=/opt/rocm/core-10.0/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+Environment="PATH=/opt/rocm/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 Environment=RADIANCE_HOME=/path/to/radman/build/engine/radiance_home
 ExecStartPre=/path/to/radman/build/gateway-target/release/radman-gateway --config /path/to/radman/conf/gateway.yaml --check
 ExecStart=/path/to/radman/build/gateway-target/release/radman-gateway --config /path/to/radman/conf/gateway.yaml

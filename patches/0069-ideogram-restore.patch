@@ -1,5 +1,5 @@
 From 2f6b3b9a34f2bd7238f3cac03c37ca12967443bc Mon Sep 17 00:00:00 2001
-From: radman <radman@localhost>
+From: Jagtesh Chadha <27375+jagtesh@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 23:43:43 +0000
 Subject: [PATCH] engine: clear cached GPU allocations before restoring
  Ideogram

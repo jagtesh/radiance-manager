@@ -80,6 +80,20 @@ fn main() {
             }
         };
         let cfg = gw.cfg();
+        let https = if let Some(tls) = &cfg.tls {
+            match tokio::net::TcpListener::bind(tls.listen).await {
+                Ok(l) => {
+                    gw.log(&format!("HTTPS on {}", tls.listen));
+                    Some(l)
+                }
+                Err(e) => {
+                    gw.log(&format!("cannot listen on {} for HTTPS: {e}", tls.listen));
+                    std::process::exit(1)
+                }
+            }
+        } else {
+            None
+        };
         gw.log(&format!(
             "listening on {listen}: engine {} at http://{}:{}{}, {} routes",
             cfg.engine_binary.display(),
@@ -89,7 +103,7 @@ fn main() {
             cfg.routes.len()
         ));
         let engine = if supervise { tokio::spawn(Engine::supervise(gw.clone())) } else { tokio::spawn(Engine::watch(gw.clone())) };
-        let srv = tokio::spawn(server::serve(gw.clone(), listener));
+        let srv = tokio::spawn(server::serve(gw.clone(), listener, https));
         let mut hup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()).unwrap();
         let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).unwrap();
         let mut int = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt()).unwrap();

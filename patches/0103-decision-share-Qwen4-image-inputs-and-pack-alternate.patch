@@ -1,0 +1,310 @@
+From b199ea4928d5f43d25bfa9ff095caf44f52ee27e Mon Sep 17 00:00:00 2001
+From: Jagtesh Chadha <27375+jagtesh@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 12:37:44 +0000
+Subject: [PATCH 103/103] decision: share Qwen4 image inputs and pack alternate
+ weights with the kernel layout
+
+The gateway and plugins cannot attach media to scored requests or bind prepacked alternate planes. Lower ordered OpenAI image and text parts once per state, share the prepared prefix and test the handler and scheduling. Clear stale admission indices after compacting the waiting queue.
+
+Radman: candidate
+---
+ core/engine_bringup.cpp  | 42 ++++++++++++++++++++++++++---------
+ core/sched/scheduler.cpp |  1 +
+ core/server/oai.cpp      | 47 ++++++++++++++++++++++++++++++++++++++++
+ core/server/oai.h        |  4 ++++
+ core/server/server.cpp   |  9 +++++---
+ tests/sched_test.cpp     | 24 ++++++++++++++++++++
+ tests/systemone_test.cpp | 43 +++++++++++++++++++++++++++++++++++-
+ 7 files changed, 156 insertions(+), 14 deletions(-)
+
+diff --git a/core/engine_bringup.cpp b/core/engine_bringup.cpp
+index 64d70ad0a..c5796ed9d 100644
+--- a/core/engine_bringup.cpp
++++ b/core/engine_bringup.cpp
+@@ -1065,7 +1065,7 @@ int Engine::open_decision_sidecar() {
+ /* Rank `r`'s copy of the Decision weights, after its Ctx is prepared: each declared weight whose
+  * source the sidecar holds gets a card allocation of its stored bytes, filled from the sidecar's
+  * plane, and the Ctx is handed the addresses (Ctx::set_alt_weights), which win over wherever the
+- * planner put the model's own copy. Only a weight stored as the plane is (no relayout, widening,
++ * planner put the model's own copy. Only a weight stored as its planes or via their kernel layout (no widening,
+  * row order or alias), read by a card's kernel, and not served by --lora-fast fp8's merge pool can
+  * take another address: anything else is refused rather than served silently on the base's
+  * values. Every sidecar entry must be bound by some weight. */
+@@ -1086,8 +1086,8 @@ int Engine::decision_bind(Rank& r) {
+         const RadFileEntry* d = w.source.empty() ? nullptr : decision_->find(w.source);
+         if (!d) continue;
+         used[(size_t)(d - &decision_->entry(0))] = 1;
+-        if (!w.identity || w.widen || w.narrow || !w.row_order.empty() || w.alias_of != 0 ||
+-            w.n_sel != 1 || w.replaced_fp8 || w.site == Site::Host) {
++        if (w.widen || w.narrow || !w.row_order.empty() || w.alias_of != 0 ||
++            w.n_sel < 1 || (w.identity && w.n_sel != 1) || w.replaced_fp8 || w.site == Site::Host) {
+             RAD_ERR("--decision-sidecar %s: '%s' (from '%s') is %s; a Decision weight takes the "
+                     "place of a weight a card's kernel reads as its plane", path, w.name.c_str(),
+                     w.source.c_str(),
+@@ -1103,12 +1103,34 @@ int Engine::decision_bind(Rank& r) {
+             rc = RAD_E_FORMAT;
+             break;
+         }
+-        const RadFilePlane& p = decision_->plane(*d, w.sel[0]);
+-        if ((int64_t)p.bytes != w.stored_bytes) {
+-            RAD_ERR("--decision-sidecar %s: '%s' has %lld bytes in its plane, the model's '%s' %lld",
+-                    path, w.source.c_str(), (long long)p.bytes, w.name.c_str(), (long long)w.stored_bytes);
+-            rc = RAD_E_FORMAT;
+-            break;
++        // W8A8 kernels pack codes and scales together. Reuse the selected kernel's
++        // layout hook as the normal load does, with one whole TP1 weight in scratch.
++        RadTensor pt[RAD_ENC_MAX_PLANES];
++        weight_planes(w, pt);
++        for (int k = 0; k < w.n_sel; ++k) {
++            const RadFilePlane& plane = decision_->plane(*d, w.sel[k]);
++            if ((int64_t)plane.bytes != weight_plane_bytes(w, k) ||
++                (w.identity && (int64_t)plane.bytes != w.stored_bytes)) {
++                RAD_ERR("decision sidecar: '%s' plane %d has the wrong size", w.name.c_str(), k);
++                rc = RAD_E_FORMAT;
++                break;
++            }
++            pt[k].data = const_cast<uint8_t*>(decision_->data(plane));
++        }
++        if (rc < 0) break;
++        std::vector<uint8_t> packed;
++        const void* src = pt[0].data;
++        if (!w.identity) {
++            const auto& op = P.ops[(size_t)w.lay_op].bands[(size_t)w.lay_band].dom[w.lay_dom];
++            const auto fn = op.row->info->relayout;
++            packed.resize((size_t)w.stored_bytes);
++            rc = fn ? fn(op.geom.params(), op.geom.n_params(), w.lay_operand, &w.enc, w.sel,
++                         pt, w.n_sel, packed.data(), w.stored_bytes) : RAD_E_UNSUPPORTED;
++            if (rc < 0) {
++                RAD_ERR("decision sidecar: layout failed for '%s': %s", w.name.c_str(), rad_strerror(rc));
++                break;
++            }
++            src = packed.data();
+         }
+         void* dst = rad_dev_alloc(w.stored_bytes, RAD_MEM_DEVICE);
+         if (!dst) {
+@@ -1118,7 +1140,7 @@ int Engine::decision_bind(Rank& r) {
+             break;
+         }
+         mem.push_back(dst);
+-        rc = rad_memcpy_async(dst, decision_->data(p), w.stored_bytes, s);
++        rc = rad_memcpy_async(dst, src, w.stored_bytes, s);
+         if (rc == RAD_OK) rc = rad_stream_sync(s);   /* the mapping's pages, one weight at a time */
+         alt[i] = dst;
+         ++n_bound;
+diff --git a/core/sched/scheduler.cpp b/core/sched/scheduler.cpp
+index f1bd5ced7..d1804d013 100644
+--- a/core/sched/scheduler.cpp
++++ b/core/sched/scheduler.cpp
+@@ -3391,6 +3391,7 @@ const RadBatch* Scheduler::step(int* status) {
+                 waiting_[w++] = waiting_[i];
+             }
+             waiting_.resize(w);
++            took_.clear();   /* its indices referred to the queue before compaction */
+         }
+     }
+ 
+diff --git a/core/server/oai.cpp b/core/server/oai.cpp
+index d1569c4a2..2dbe17fb2 100644
+--- a/core/server/oai.cpp
++++ b/core/server/oai.cpp
+@@ -1862,6 +1862,53 @@ static std::vector<std::pair<size_t, size_t>> slice_spans(
+     return out;
+ }
+ 
++/* Lower ordered OpenAI content parts once, up to the last picture. Text after that
++ * picture is tokenised together with each question, just like a text-only state. */
++int decision_media_prefix(json* state, const std::string& head, const OaiDeps& d,
++                          const OaiLimits& lim, PromptInput* out, ApiError* err) {
++    if (!state->is_array()) return RAD_OK;
++    bool parts = false;
++    for (const auto& p : *state)
++        if (p.is_object() && p.contains("type") &&
++            (p["type"] == "image_url" || p["type"] == "input_image" ||
++             p["type"] == "text" || p["type"] == "input_text")) parts = true;
++    if (!parts) return RAD_OK;  // preserve ordinary JSON state
++    std::vector<std::pair<MediaKind, std::vector<uint8_t>>> media;
++    std::vector<std::pair<size_t, size_t>> spans;
++    std::string rendered = head, text;
++    for (const auto& p : *state) {
++        const std::string type = p.is_object() && p.contains("type") && p["type"].is_string()
++                                     ? p["type"].get<std::string>() : "";
++        if (type == "text" || type == "input_text") {
++            if (!p.contains("text") || !p["text"].is_string()) {
++                *err = err_bad("state[].text", "expected a string");
++                return RAD_E_INVAL;
++            }
++            text += p["text"].get<std::string>();
++            continue;
++        }
++        if (type != "image_url" && type != "input_image") {
++            *err = err_bad("state[].type", "expected text or image_url");
++            return RAD_E_INVAL;
++        }
++        if (text.find(RAD_MEDIA_MARKER) != std::string::npos) {
++            *err = err_bad("state[].text", "contains a reserved media marker");
++            return RAD_E_INVAL;
++        }
++        if (!text.empty()) spans.emplace_back(rendered.size(), rendered.size() + text.size());
++        rendered += text;
++        text.clear();
++        MediaKind kind;
++        std::vector<uint8_t> bytes;
++        RAD_TRY(read_media_part(p, type, "state[]", d, lim, &kind, &bytes, err));
++        media.emplace_back(kind, std::move(bytes));
++        rendered += RAD_MEDIA_MARKER;
++    }
++    *state = std::move(text);
++    if (media.empty()) return RAD_OK;
++    return tokenize_with_media(rendered, d, media, MediaOpts{}, out, err, &spans);
++}
++
+ int tokenize_with_media(const std::string& rendered, const OaiDeps& d,
+                         std::vector<std::pair<MediaKind, std::vector<uint8_t>>>& media,
+                         const MediaOpts& opts, PromptInput* out, ApiError* err,
+diff --git a/core/server/oai.h b/core/server/oai.h
+index d7ba6a2e3..b9d1b3fd9 100644
+--- a/core/server/oai.h
++++ b/core/server/oai.h
+@@ -412,6 +412,10 @@ int decode_media_url(const std::string& url, const std::string& field,
+ int decode_base64_or_data_url(const std::string& s, const std::string& field,
+                               std::vector<uint8_t>* out, ApiError* err,
+                               bool require_data_url = false);
++/* Lower ordered OpenAI content parts once, up to the last picture. Text after that
++ * picture is tokenised together with each question, just like a text-only state. */
++int decision_media_prefix(json* state, const std::string& head, const OaiDeps& d,
++                          const OaiLimits& lim, PromptInput* out, ApiError* err);
+ /* Tokenise a prompt holding one RAD_MEDIA_MARKER per media part, replacing each marker with its
+  * part's processed token run; `media` is consumed in order. */
+ int tokenize_with_media(const std::string& rendered, const OaiDeps& d,
+diff --git a/core/server/server.cpp b/core/server/server.cpp
+index 2da555ab8..b557bae87 100644
+--- a/core/server/server.cpp
++++ b/core/server/server.cpp
+@@ -2690,13 +2690,16 @@ HttpResponse Server::handle_qwen4dec(const HttpRequest& req) {
+                                       "weights (--decision-sidecar)"), req.peer);
+ 
+     const ITokenizer& tok = *deps_.tok;
+-    const std::vector<int32_t> head = tok.encode(kQwen4DecHead, false, /*parse_special=*/true);
++    PromptInput prefix;
++    if (decision_media_prefix(&r.state, kQwen4DecHead, odeps_, lim_, &prefix, &err) < 0)
++        return error_response(err, req.peer);
++    if (!prefix.media) prefix.tokens = tok.encode(kQwen4DecHead, false, /*parse_special=*/true);
+     const std::vector<int32_t> tail = tok.encode(kQwen4DecTail, false, /*parse_special=*/true);
+     const int64_t cap = lim_.max_ctx > 0 ? lim_.max_ctx - 1 : INT64_MAX;
+     std::vector<std::vector<int32_t>> prompts, candidates;
+     std::vector<std::string> names;
+     for (const Qwen4DecQuestion& q : r.questions) {
+-        std::vector<int32_t> t = head;
++        std::vector<int32_t> t = prefix.tokens;
+         const std::vector<int32_t> body = tok.encode(qwen4dec_user_text(r.state, q), false, false);
+         t.insert(t.end(), body.begin(), body.end());
+         t.insert(t.end(), tail.begin(), tail.end());
+@@ -2735,7 +2738,7 @@ HttpResponse Server::handle_qwen4dec(const HttpRequest& req) {
+     for (const auto& p : prompts) input_tokens += (int64_t)p.size() - trunk;
+     std::vector<std::vector<float>> logits;
+     if (auto no = score_prompts(req, weights ? " (qwen4 decision)" : " (qwen4 base)", prompts,
+-                                candidates, names, trunk, nullptr, input_tokens, &logits, weights))
++                                candidates, names, trunk, prefix.media, input_tokens, &logits, weights))
+         return std::move(*no);
+     if (logits.size() != r.questions.size())
+         return error_response(err_internal("scorer returned a mismatched number of question rows"),
+diff --git a/tests/sched_test.cpp b/tests/sched_test.cpp
+index a307fa391..3f8a17c3f 100644
+--- a/tests/sched_test.cpp
++++ b/tests/sched_test.cpp
+@@ -11964,3 +11964,27 @@ TEST(max_in_flight_counts_took_across_multi_admission_with_deferred_running_seq)
+     }
+     CHECK_OK(f.sch.cancel(mm_req));
+ }
++
++TEST(decision_and_base_prompts_use_separate_steps) {
++    Fixture f(32, 64);
++    f.cfg.decision_sidecar = "test.rad";
++    CHECK_OK(f.start());
++    auto decision = f.request(16, 1);
++    decision->decision_weights = true;
++    decision->token_scores = std::make_shared<TokenScores>();
++    decision->token_scores->tokens = {1, 2};
++    const auto a = f.submit(16, 1);
++    const auto b = f.add(std::move(decision));
++    REQUIRE(a && b);
++    bool seen[2] = {};
++    for (int i = 0; i < 2; ++i) {
++        REQUIRE(f.sch.step() != nullptr);
++        const StepPlan& p = f.sch.plan();
++        REQUIRE(p.e.size() == 1);
++        CHECK(p.e.front().seq == (p.decision_weights ? b : a));
++        CHECK(p.e.front().req->decision_weights == p.decision_weights);
++        seen[p.decision_weights] = true;
++        f.commit_plain();
++    }
++    CHECK(seen[0] && seen[1]);
++}
+diff --git a/tests/systemone_test.cpp b/tests/systemone_test.cpp
+index 7a97307e5..36dfee04b 100644
+--- a/tests/systemone_test.cpp
++++ b/tests/systemone_test.cpp
+@@ -6,6 +6,7 @@
+  * itself needs a serve against the model (docs/SYSTEMONE.md).
+  */
+ #include "rad_test.h"
++#include "server_fakes.h"
+ 
+ #include "server/server.h"
+ #include "server/sink.h"
+@@ -315,7 +316,7 @@ struct ScoringScheduler : IScheduler {
+             ++errors;
+         reaped.push_back(id);
+     }
+-    SchedMetrics metrics() const override { return {}; }
++    rad::server::SchedMetrics metrics() const override { return {}; }
+ };
+ 
+ }  /* namespace */
+@@ -432,3 +433,43 @@ TEST(a_failed_first_question_fails_the_call_and_submits_nothing_more) {
+ }
+ 
+ RAD_TEST_MAIN()
++
++TEST(qwen4_decision_shares_images_across_questions_and_selects_its_weights) {
++    ScoringScheduler sched;
++    DictTokenizer tok;
++    FakeMultimodal vision;
++    vision.expand = {901, 902, 903};
++    Deps d;
++    d.sched = &sched;
++    d.tok = &tok;
++    d.mm = &vision;
++    ServerOptions o;
++    o.model_id = "chat";
++    o.decision_type = "qwen4";
++    o.decision_model = "judge";
++    o.decision_sidecar = o.allow_image = true;
++    Server srv(d, o);
++    json b = json::parse(R"({"model":"chat","decision_weights":true,
++        "state":[{"type":"text","text":"Before"},
++                 {"type":"image_url","image_url":{"url":"data:image/png;base64,YWJj"}},
++                 {"type":"text","text":"After"}],
++        "questions":{"present":{"type":"noul","instructions":"Visible?"},
++                     "defect":{"type":"choice","instructions":"Pick one","criteria":{"clean":null,"eyes":null}}}})");
++    auto res = srv.router().call("POST", "/v1/decisions", json_dump(b));
++    REQUIRE_EQ(res.status, 200);
++    const json j = json::parse(res.body);
++    CHECK(j["model"] == "judge");
++    CHECK_NEAR(j["answers"]["present"]["noul"].get<double>(), 0.75, 1e-6);
++    REQUIRE(vision.got.size() == 1);
++    CHECK(vision.got[0].second == std::vector<uint8_t>({'a','b','c'}));
++    b["state"][1]["image_url"]["url"] = "https://example.invalid/x";
++    CHECK_EQ(srv.router().call("POST", "/v1/decisions", json_dump(b)).status, 400);
++    std::lock_guard<std::mutex> lk(sched.mu);
++    REQUIRE(sched.seen.size() == 2);
++    for (const auto& rq : sched.seen) {
++        CHECK(rq.decision_weights);
++        REQUIRE(rq.media && rq.media == sched.seen.front().media);
++        REQUIRE(rq.media->items.size() == 1);
++        CHECK(rq.prompt.at(rq.media->items[0].tok) == 901);
++    }
++}
+-- 
+2.53.0
+

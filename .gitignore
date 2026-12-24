@@ -1,3 +1,8 @@
 build/
 runtime/
 target/
+__pycache__/
+.ruff_cache/
+
+# Your own settings: copy them from conf/examples/.
+/conf/*.yaml

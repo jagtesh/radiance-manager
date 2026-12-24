@@ -1,5 +1,5 @@
 From bfbc12b20ec5aa16fd160dd477c63d5821b4ece7 Mon Sep 17 00:00:00 2001
-From: radman <radman@localhost>
+From: Jagtesh Chadha <27375+jagtesh@users.noreply.github.com>
 Date: Tue, 15 Dec 2026 06:56:25 +0000
 Subject: [PATCH] lora: guard adapter DMA streams, drain/cleanup on failure,
  and validate combined strength

@@ -60,7 +60,7 @@ impl Gateway {
     /// engine's next start.
     pub async fn reload(self: &Arc<Self>) -> Result<String, String> {
         let path = self.cfg().path.clone();
-        let cfg = tokio::task::spawn_blocking(move || config::load(&path)).await.map_err(|e| e.to_string())??;
+        let mut cfg = tokio::task::spawn_blocking(move || config::load(&path)).await.map_err(|e| e.to_string())??;
         let old = self.cfg();
         let mut notes = Vec::new();
         if old.engine != cfg.engine || old.engine_binary != cfg.engine_binary || old.engine_config != cfg.engine_config {
@@ -68,6 +68,10 @@ impl Gateway {
         }
         if old.listen != cfg.listen {
             notes.push("listen changed: it applies at the gateway's next start".to_string());
+        }
+        if old.tls.as_ref().map(|t| t.listen) != cfg.tls.as_ref().map(|t| t.listen) {
+            notes.push("TLS listener changed: it applies at the gateway's next start".to_string());
+            cfg.tls = old.tls.clone();
         }
         notes.extend(cfg.warnings.iter().map(|w| format!("warning: {w}")));
         self.logs.set_cap(cfg.log_ring_lines as usize);

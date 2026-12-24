@@ -54,6 +54,8 @@ pub struct Spec {
     skip: Vec<String>,
     #[serde(default, deserialize_with = "yaml::string")]
     refuse: String,
+    #[serde(default)]
+    decision_only: bool,
 }
 
 fn yes() -> bool {
@@ -81,6 +83,7 @@ pub fn load(cfg: &Config, specs: yaml::Map<Spec>) -> Result<(Vec<(String, Route)
             name: spec.name,
             description: spec.description,
             listed: spec.listed && spec.refuse.is_empty(),
+            decision_only: spec.decision_only,
             refuse: spec.refuse,
         };
         let mut add = |id: String, route: Route| -> Result<(), String> {
@@ -163,6 +166,7 @@ fn substitute(r: &Route, profile: &str) -> Route {
         name: r.name.replace("{profile}", profile),
         description: r.description.replace("{profile}", profile),
         listed: r.listed,
+        decision_only: r.decision_only,
         refuse: r.refuse.replace("{profile}", profile),
     }
 }
@@ -264,38 +268,19 @@ mod tests {
         std::fs::remove_dir_all(&d).unwrap();
     }
 
-    /// conf/gateway.yaml's routes, as checked in, load with conf/loras.yaml.
+    /// conf/examples/gateway.yaml's routes load with conf/examples/loras.yaml.
     #[test]
     fn routes_the_checked_in_routes_load() {
-        let conf = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../conf"));
+        let conf = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../conf/examples"));
         let text = std::fs::read_to_string(conf.join("gateway.yaml")).unwrap();
         let text = text.replace("keys-file: ../runtime/api-keys", "keys-file: \"\"");
         let c = load_text(&conf.join("gateway.yaml"), &text).unwrap();
-        assert!(c.routes.iter().any(|(id, _)| id == "krea2-mid"));
-        assert!(!c.routes.iter().any(|(_, r)| r.model == "radiance-qwen-amd"));
         let route = |id: &str| &c.routes.iter().find(|(x, _)| x == id).unwrap().1;
-        let upscale = crate::routing::Routes::new(&c).target(&c, "Esrgan1.25x");
-        assert_eq!(upscale.model, "esrgan-4x");
-        assert!(upscale.listed && upscale.is_image_edit_preset());
-        assert_eq!(upscale.params.unwrap()["size"], "1.25x");
-        for id in ["krea2", "krea2-hq", "kroma", "kroma-031", "qwen-image", "moss", "ideogram-4.6-dev"] {
-            assert_eq!(c.model(id).default_image_size, "768x768", "{id}");
-        }
-        for (id, r) in &c.routes {
-            for (suffix, size) in [("-mid", "1024x1024"), ("-hi", "1536x1536")] {
-                if id.ends_with(suffix) {
-                    assert_eq!(r.params["size"], size, "{id}");
-                }
-            }
-        }
-        // krea2-edit: the identity edit, listed; krea2-dual refused.
-        assert_eq!((route("krea2-edit").listed, route("krea2-edit").params["mode"].as_str()), (true, Some("identity_edit")));
-        assert!(!route("krea2-dual").listed && route("krea2-dual").refuse.contains("no such sampler"));
-        for id in ["qwen4-35b-a3b-iq4r-df2", "qwen4-35b-a3b-alt-iq4r-df2"] {
-            assert_eq!(c.model(id).reasoning_efforts, ["xhigh"]);
-        }
-        assert!(c.model("inkling-2-mini").reasoning_efforts.is_empty());
-        // Keep the targets in sync with the actual model catalogue.
+        assert_eq!(c.model("example-image").default_image_size, "768x768");
+        assert_eq!(route("example-image-mid").params["size"], "1024x1024");
+        assert_eq!((route("example-image-edit").listed, route("example-image-edit").params["mode"].as_str()), (true, Some("identity_edit")));
+        assert_eq!(c.model("example-chat").reasoning_efforts, ["high", "off", "low"]);
+        assert!(c.model("example-image").reasoning_efforts.is_empty());
         for (id, r) in &c.routes {
             assert!(c.models.iter().any(|(model, _)| model == &r.model), "{id}: {}", r.model);
         }

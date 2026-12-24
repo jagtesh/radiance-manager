@@ -289,10 +289,10 @@ mod tests {
     #[test]
     fn images_the_edit_lora_goes_first_once() {
         assert_eq!(with_edit_lora(None, "e", 1.0).unwrap(), json!([{"name": "e", "weight": 1.0}]));
-        let stack = json!([{"name": "realism", "weight": 0.8}, {"name": "e", "weight": 0.5}, "e:0.3", "other"]);
+        let stack = json!([{"name": "detail", "weight": 0.8}, {"name": "e", "weight": 0.5}, "e:0.3", "other"]);
         assert_eq!(
             with_edit_lora(Some(&stack), "e", 1.0).unwrap(),
-            json!([{"name": "e", "weight": 1.0}, {"name": "realism", "weight": 0.8}, "other"])
+            json!([{"name": "e", "weight": 1.0}, {"name": "detail", "weight": 0.8}, "other"])
         );
         assert!(with_edit_lora(Some(&json!("x")), "e", 1.0).is_err());
     }

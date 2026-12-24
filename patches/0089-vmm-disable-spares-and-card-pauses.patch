@@ -1,5 +1,5 @@
 From 4ceb4583277641442e24d8a8386f8d2055dacd01 Mon Sep 17 00:00:00 2001
-From: radman <radman@localhost>
+From: Jagtesh Chadha <27375+jagtesh@users.noreply.github.com>
 Date: Tue, 15 Dec 2026 06:55:05 +0000
 Subject: [PATCH] paging: disable VMM spare handle recycling by default and
  guard all VMM map transitions
@@ -48,7 +48,7 @@ index 94559b761..2072f6202 100644
 +/* The HIP backend's integrated(device), for keeps_spares; set with the backend.
 + * Discrete cards release decommitted VMM handles by default: recycling unmapped
 + * handles across allocations aliased physical VRAM between separate mappings on
-+ * gfx1201 (ROCm 10.0, kernel 7.0.14). Set RADIANCE_VMEM_SPARES=1 on a
++ * gfx1201 (ROCm 10.0). Set RADIANCE_VMEM_SPARES=1 on a
 + * discrete card to opt back in for driver testing. */
  int (*g_hip_integrated)(int) = nullptr;
  bool keeps_spares(int ord) {
@@ -367,7 +367,7 @@ index 87b592433..5dbcb425a 100644
 +    CHECK_EQ(a.first_bad(), -1);
 +}
 +
- /* The stale-translation case of the old stack (/path/to/radiance 7f7831c55: gfx1201 on Linux 7.0.14
+ /* The stale-translation case of the previous stack (gfx1201 there
   * kept a decommitted range's translations): range A is written and decommitted, B is committed
   * and takes A's pages (a spare handle on a card), then A is committed again and written. Every
 -- 

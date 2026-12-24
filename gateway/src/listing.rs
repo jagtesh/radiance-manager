@@ -174,8 +174,13 @@ fn route_card(gw: &Gateway, known: &[String], live: bool, id: &str, t: &Target, 
     if let Some(len) = ctx(&t.model) {
         card["context_length"] = len;
     }
-    capabilities(&mut card, &spec.capabilities_in, &spec.capabilities_out);
-    reasoning(&mut card, &spec.reasoning_efforts);
+    if t.decision_only {
+        capabilities(&mut card, &spec.capabilities_in, &["decision".into()]);
+        card["supported_endpoints"] = json!(["/v1/decide"]);
+    } else {
+        capabilities(&mut card, &spec.capabilities_in, &spec.capabilities_out);
+        reasoning(&mut card, &spec.reasoning_efforts);
+    }
     Some(card)
 }
 

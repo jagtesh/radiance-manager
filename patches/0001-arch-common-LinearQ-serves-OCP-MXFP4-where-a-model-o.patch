@@ -1,5 +1,5 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
-From: Jagtesh Chadha <radman@localhost>
+From: Jagtesh Chadha <27375+jagtesh@users.noreply.github.com>
 Date: Thu, 3 Dec 2026 18:31:33 +0000
 Subject: [PATCH] arch/common: LinearQ serves OCP MXFP4 where a model opts in
  (Geom::mxfp4)

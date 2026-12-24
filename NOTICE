@@ -1,0 +1,14 @@
+radiance-manager (radman)
+Copyright (c) 2026, Jagtesh Chadha
+
+radiance-manager is under the BSD 3-Clause License (LICENSE), except for these
+parts, which modify or derive from Radiance and stay under the Apache License,
+Version 2.0 (LICENSES/Apache-2.0.txt):
+
+- patches/            changes to the Radiance engine
+- plugins/libradium/  kernels copied or adapted from Radiance's libr4d, modified
+
+Radiance is Copyright 2026 Deadcode and the radiance contributors. Its own
+notice is in LICENSES/NOTICE.radiance.
+
+upstream/ is a git submodule: Radiance itself, under its own licence.

@@ -1,7 +1,7 @@
 //! radman-fake-engine: a stand-in for the upstream engine in the gateway's integration tests (no
 //! GPU). Started as the engine is, `radman-fake-engine --config FILE`; FILE is JSON here:
 //!
-//!   {"port": N, "models": [{"id": "swift", "max_model_len": 8192, "parent": "...", "state": "resident"}],
+//!   {"port": N, "models": [{"id": "textgen", "max_model_len": 8192, "parent": "...", "state": "resident"}],
 //!    "start_ms": 0, "fail_start": "", "api_key": ""}
 //!
 //! It serves /health, /v1/models, /admin/fleet, an echo of every other request (what it received,
